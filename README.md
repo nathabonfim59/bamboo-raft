@@ -5,7 +5,7 @@ as a jailed QEMU/KVM virtual machine and gives agents an HTTP API and a CLI to
 create sandboxes, run commands, move files, SSH in, stop, resume and snapshot
 them.
 
-**Status: 0.2.0, several nodes.** One control plane, any number of KVM
+**Status: 0.3.0, several nodes.** One control plane, any number of KVM
 nodes, and an S3-compatible object store for snapshots. See
 [What works](#what-works) and [Not yet](#not-yet).
 
@@ -20,6 +20,24 @@ nodes, and an S3-compatible object store for snapshots. See
 
 Nodes dial the server; the server never opens connections to nodes. Guests
 never hold platform credentials.
+
+## Install the CLI
+
+Each [release](https://github.com/nathabonfim59/bamboo-raft/releases) carries
+the `bbraft` CLI:
+
+| platform | file |
+|---|---|
+| Debian, Ubuntu | `bbraft_<version>_amd64.deb`, `_arm64.deb`: `sudo apt install ./bbraft_*.deb` |
+| Fedora, RHEL | `bbraft-<version>-1.x86_64.rpm`, `.aarch64.rpm`: `sudo dnf install ./bbraft-*.rpm` |
+| Arch Linux | `bbraft-<version>-1-x86_64.pkg.tar.zst`, `-aarch64`: `sudo pacman -U bbraft-*.pkg.tar.zst` |
+| macOS | `bbraft_<version>_macos_universal.tar.gz`: one binary for Intel and Apple silicon |
+| Windows | `bbraft_<version>_windows_amd64.zip`, `_arm64.zip` |
+
+`checksums.txt` holds the SHA-256 of every file. The macOS and Windows
+binaries are not signed: on macOS, clear the download quarantine with
+`xattr -d com.apple.quarantine bbraft`. The server, node and guest are
+installed with the [Ansible roles](infra/README.md).
 
 ## Build
 
@@ -50,6 +68,8 @@ built from the Markdown below, read in place:
 - [docs/windows-hyperv-node.md](docs/windows-hyperv-node.md): a development
   node in Hyper-V
 - [infra/](infra/README.md): Ansible roles for hosts
+- [infra/usb/](infra/usb/README.md): the install stick, Debian 13 on a new
+  node and onto the tailnet with no typing beyond its name
 - [docs/e2e-smoke.md](docs/e2e-smoke.md): end-to-end tests
 
 ## What works
@@ -82,6 +102,14 @@ built from the Markdown below, read in place:
   share codes another account can deploy (`bbraft snapshot share`). With an
   object store they restore on any node.
 - **`bbraft run --push . -- <cmd>`**: a fresh VM per run.
+- **The CLI on Linux, macOS and Windows**: release packages for Debian,
+  Fedora/RHEL and Arch, a universal macOS binary and Windows builds for amd64
+  and arm64. On Windows, `bbraft ssh` and `scp` need the OpenSSH client
+  (included in Windows 10 and 11). The Windows build is new and less tested
+  than Linux; please report problems.
+- **Install stick for nodes**: a USB stick that installs Debian 13 on a new
+  node and joins it to the tailnet on first boot, with a single-use auth key
+  per node ([infra/usb](infra/usb/README.md)).
 - **Isolation**: every VM runs jailed (own uid, no capabilities,
   no_new_privs, seccomp, private mount/PID/IPC namespaces, read-only chroot,
   cgroup v2 limits) on a TAP with NAT egress. No VM reaches the host, the

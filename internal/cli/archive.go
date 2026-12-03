@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -339,21 +338,15 @@ var errNotGitRepository = errors.New("not a git repository")
 
 // gitFileList runs git ls-files below source and returns the NUL-separated
 // paths. It is an error, not a fallback to a directory walk, when git fails
-// inside a work tree. The child runs in its own process group so cancellation
-// also terminates git's helpers.
+// inside a work tree. On Unix the child runs in its own process group so
+// cancellation also terminates git's helpers (killProcessGroupOnCancel).
 func gitFileList(ctx context.Context, source string) ([]string, error) {
 	childCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	cmd := exec.CommandContext(childCtx, "git", "--no-optional-locks", "-C", source,
 		"ls-files", "-z", "--cached", "--others", "--exclude-standard")
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return err
-		}
-		return nil
-	}
+	killProcessGroupOnCancel(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	cmd.Env = archiveGitEnv()
 

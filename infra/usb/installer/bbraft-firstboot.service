@@ -1,0 +1,18 @@
+[Unit]
+Description=bamboo-raft first boot: join the tailnet with the stick's auth key
+Documentation=https://github.com/nathabonfim59/bamboo-raft/tree/main/infra/usb
+Wants=network-online.target
+After=network-online.target tailscaled.service
+Requires=tailscaled.service
+ConditionPathExists=/var/lib/bbraft-firstboot/tailscale-authkey
+# Keep trying while the network or the coordination server is unreachable.
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/bbraft-firstboot
+Restart=on-failure
+RestartSec=30s
+
+[Install]
+WantedBy=multi-user.target

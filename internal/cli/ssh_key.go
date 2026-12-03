@@ -13,7 +13,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 const (
@@ -87,9 +86,14 @@ func ensureSSHKeyFiles(dir string, files sshKeyFiles) (sshKeyMaterial, error) {
 // or blocking on special files. It validates ownership and material first and
 // only then repairs group/other permissions.
 func readManagedSSHKey(root *os.Root, dir string) (sshKeyMaterial, error) {
-	// O_NONBLOCK makes a FIFO open return instead of blocking; O_NOFOLLOW makes
-	// a symlink fail with ELOOP before its target is touched.
-	file, err := root.OpenFile(sshKeyFileName, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	// On Unix, O_NONBLOCK makes a FIFO open return instead of blocking and
+	// O_NOFOLLOW makes a symlink fail with ELOOP before its target is touched
+	// (sshKeyOpenFlags). Windows has neither flag, so refuseSSHKeySymlink
+	// checks the name first.
+	if err := refuseSSHKeySymlink(root); err != nil {
+		return sshKeyMaterial{}, err
+	}
+	file, err := root.OpenFile(sshKeyFileName, os.O_RDONLY|sshKeyOpenFlags, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return sshKeyMaterial{}, errSSHKeyMissing
@@ -134,8 +138,7 @@ func validateManagedSSHKeyFile(info fs.FileInfo) error {
 	if info.Size() <= 0 || info.Size() > sshKeyMaxBytes {
 		return sshKeyInvalid("existing ssh key file has an invalid size")
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || int(stat.Uid) != os.Geteuid() {
+	if !sshKeyOwnedByCurrentUser(info) {
 		return sshKeyInvalid("existing ssh key file is not owned by the current user")
 	}
 	return nil
@@ -148,13 +151,13 @@ const sshKeyModeMask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeStic
 // repairManagedSSHKeyPermissions chmods an owned single-link key to exactly
 // 0600. A key already at exactly 0600 is left alone, including during the
 // multi-link publication window. A permissive or extra-bit key with another
-// name is refused rather than chmodding through the other link.
+// name is refused rather than chmodding through the other link. Windows has no
+// Unix mode bits to repair (sshKeyHasModeBits).
 func repairManagedSSHKeyPermissions(file *os.File, info fs.FileInfo) error {
-	if info.Mode()&sshKeyModeMask == sshKeyRepairMode {
+	if !sshKeyHasModeBits || info.Mode()&sshKeyModeMask == sshKeyRepairMode {
 		return nil
 	}
-	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || stat.Nlink != 1 {
+	if !sshKeySingleLink(info) {
 		return sshKeyInvalid("existing ssh key has extra permissions and is linked under another name")
 	}
 	if err := file.Chmod(sshKeyRepairMode); err != nil {

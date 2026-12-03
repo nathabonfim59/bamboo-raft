@@ -109,8 +109,9 @@ const summary =
           <div class="bb-track">
             <div class="bb-bar" :style="{ clipPath: `inset(0 calc(100% - ${pct(now)}) 0 0)` }">
               <span
-                v-for="seg in run.segs" :key="seg.label" class="bb-seg" :class="`is-${seg.kind}`"
-                :style="{ width: pct(seg.sec) }"
+                v-for="seg in run.segs" :key="seg.label" class="bb-seg"
+                :class="[`is-${seg.kind}`, { 'is-wide': seg.sec / AXIS >= 0.06 }]"
+                :style="{ width: `calc(${pct(seg.sec)} - 3px)` }"
               ><span v-if="seg.sec / AXIS >= 0.1" class="bb-seg-label">{{ seg.label }}</span></span>
             </div>
             <span
@@ -144,15 +145,17 @@ const summary =
 @media (min-width: 960px) { .bb-tl { padding: 0 64px; margin-bottom: 72px; } }
 .bb-tl-inner { max-width: 1152px; margin: 0 auto; }
 
+/* Each run is a stalk: its phases are segments separated by 3 px node cuts. Setup is neutral
+   grey, the test run is the accent, so the only colour is the part that matters. */
 .bb-card {
-  --setup: #c9892c;
-  --setup-2: #b07824;
-  --boot: var(--vp-c-text-3);
+  --setup: #6b6b68;
+  --setup-2: #7f7f7a;
+  --boot: #a3a8a0;
   border: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg-soft);
-  padding: 20px 24px 12px;
+  background: transparent;
+  padding: 24px 28px 14px;
 }
-.dark .bb-card { --setup: #d9a24a; --setup-2: #c18d3a; }
+.dark .bb-card { --setup: #5d635f; --setup-2: #6c736e; --boot: #3b413d; }
 
 .bb-card-head {
   display: flex;
@@ -194,7 +197,8 @@ const summary =
 }
 
 .bb-track { position: relative; height: 28px; margin-right: 52px; }
-.bb-bar { display: flex; height: 100%; }
+.bb-bar { display: flex; gap: 3px; height: 100%; }
+
 .bb-seg {
   height: 100%;
   flex: none;
@@ -202,16 +206,20 @@ const summary =
   align-items: center;
   justify-content: center;
   overflow: hidden;
-  border-right: 1px solid var(--vp-c-bg-soft);
+  border-radius: 2px;
 }
+.bb-seg.is-wide { border-radius: 0; -webkit-mask: var(--bb-seg-a); mask: var(--bb-seg-a); }
+.bb-seg.is-wide:nth-child(even) { -webkit-mask: var(--bb-seg-b); mask: var(--bb-seg-b); }
 .bb-seg.is-boot { background: var(--boot); }
 .bb-seg.is-setup { background: var(--setup); }
 .bb-seg.is-setup:nth-child(odd) { background: var(--setup-2); }
 .bb-seg.is-test { background: var(--bb-accent); }
+.bb-seg.is-test .bb-seg-label { color: var(--bb-on-accent); }
 .bb-seg-label {
   font-family: var(--bb-mono);
   font-size: 11px;
-  color: #1a1206;
+  font-weight: 500;
+  color: #f9faf7;
   white-space: nowrap;
 }
 
@@ -259,7 +267,7 @@ const summary =
   padding: 0;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 12px;
+  gap: 3px;
 }
 @media (max-width: 767px) { .bb-steps { grid-template-columns: 1fr; } }
 .bb-steps li {
@@ -267,10 +275,13 @@ const summary =
   grid-template-columns: auto 1fr;
   gap: 4px 10px;
   align-items: baseline;
-  padding: 12px 14px;
-  border: 1px solid var(--vp-c-divider);
+  padding: 16px 20px 18px;
+  background: var(--bb-soft);
   min-width: 0;
+  -webkit-mask: var(--bb-seg-a);
+  mask: var(--bb-seg-a);
 }
+.bb-steps li:nth-child(even) { -webkit-mask: var(--bb-seg-b); mask: var(--bb-seg-b); }
 .bb-step-n { font-family: var(--bb-mono); font-weight: 700; color: var(--bb-accent); }
 .bb-step-title { font-weight: 600; font-size: 14px; }
 .bb-steps code {

@@ -58,9 +58,25 @@ export default defineConfig({
   base: '/bamboo-raft/',
   cleanUrls: true,
   lastUpdated: true,
-  head: [['link', { rel: 'icon', type: 'image/svg+xml', href: '/bamboo-raft/favicon.svg' }]],
+  head: [
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/bamboo-raft/favicon.svg' }],
+    ['link', { rel: 'apple-touch-icon', href: '/bamboo-raft/apple-touch-icon.png' }],
+    ['meta', { name: 'theme-color', content: '#24733a' }],
+    ['meta', { property: 'og:image', content: 'https://nathabonfim59.github.io/bamboo-raft/social-card.png' }],
+    ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
+  ],
   buildEnd: ({ outDir }) => copyMarkdown(outDir),
-  vite: { publicDir: join(root, 'docs', 'public') },
+  vite: {
+    publicDir: join(root, 'docs', 'public'),
+    // The brand replaces three default-theme components; the theme's slots and data stay the same.
+    resolve: {
+      alias: [
+        { find: /^.*\/VPHomeHero\.vue$/, replacement: fileURLToPath(new URL('./theme/HomeHero.vue', import.meta.url)) },
+        { find: /^.*\/VPHomeFeatures\.vue$/, replacement: fileURLToPath(new URL('./theme/HomeFeatures.vue', import.meta.url)) },
+        { find: /^.*\/VPFooter\.vue$/, replacement: fileURLToPath(new URL('./theme/BrandFooter.vue', import.meta.url)) },
+      ],
+    },
+  },
   markdown: {
     // Links are written for GitHub, relative to the file. Resolve each one from the file's real
     // location: to the page's URL when the target is a page, otherwise to the file on GitHub.
@@ -82,6 +98,9 @@ export default defineConfig({
     },
   },
   themeConfig: {
+    // The lockup (mark and wordmark, text outlined) replaces the plain site title.
+    logo: { light: '/lockup-light.svg', dark: '/lockup-dark.svg', alt: 'bamboo-raft' },
+    siteTitle: false,
     nav: [
       { text: 'Docs', link: '/server', activeMatch: '^/(agent-install|deploy|server|node|guest-image|windows|infra|cli|api$|e2e)' },
       { text: 'API reference', link: '/api-reference/http/', activeMatch: '^/api-reference/' },
@@ -103,6 +122,7 @@ export default defineConfig({
         text: 'Provision hosts',
         items: [
           { text: 'Infrastructure', link: '/infra/' },
+          { text: 'Install stick for nodes', link: '/infra/usb' },
           { text: 'Role: bbraft_node', link: '/infra/bbraft-node' },
           { text: 'Role: bbraft_server', link: '/infra/bbraft-server' },
           { text: 'Role: postgres', link: '/infra/postgres' },

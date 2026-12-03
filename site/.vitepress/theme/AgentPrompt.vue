@@ -38,36 +38,38 @@ async function copy() {
 </template>
 
 <style scoped>
+/* A ghost button next to the hero actions: the terminal glyph in the accent, no fill, no outline. */
 .bb-agent {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px 16px;
-  margin-top: 16px;
+  gap: 4px 14px;
 }
 .bb-agent-btn {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding: 0 18px;
-  min-height: 40px;
-  border: 1px dashed var(--vp-button-alt-border);
-  font-family: var(--bb-mono);
-  font-size: 13px;
-  color: var(--vp-c-text-1);
+  min-height: 44px;
+  padding: 0 4px;
+  border: 0;
   background: transparent;
+  font-family: var(--bb-mono);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--vp-c-text-1);
   cursor: pointer;
-  transition: border-color 0.2s, color 0.2s;
+  transition: color 0.15s;
 }
 .bb-agent-btn span { color: var(--bb-accent); font-weight: 700; }
-.bb-agent-btn:hover { border-color: var(--bb-accent); border-style: solid; color: var(--bb-accent); }
+.bb-agent-btn:hover { color: var(--bb-accent); }
 .bb-agent-link {
   font-size: 13px;
   color: var(--vp-c-text-2);
   text-decoration: underline;
+  text-decoration-color: var(--vp-c-border);
   text-underline-offset: 3px;
 }
-.bb-agent-link:hover { color: var(--bb-accent); }
+.bb-agent-link:hover { color: var(--bb-accent); text-decoration-color: var(--bb-accent); }
 .sr-only {
   position: absolute;
   width: 1px;

@@ -2,8 +2,11 @@
 
 `bbraft` is the command-line client for bamboo-raft. It speaks the
 `/api/v1` API and the small `/api/bbraft` extensions described
-in [api.md](api.md). Build it with `make build`; `bin/bbraft` is the
-binary used by the compiled tests and the examples below.
+in [api.md](api.md). Install it from a
+[release](https://github.com/nathabonfim59/bamboo-raft/releases) (packages for
+Debian, Fedora/RHEL and Arch, a universal macOS binary, Windows zips; see
+[Install the CLI](../README.md#install-the-cli)) or build it with `make build`;
+`bin/bbraft` is the binary used by the compiled tests and the examples below.
 
 ## Sign in
 

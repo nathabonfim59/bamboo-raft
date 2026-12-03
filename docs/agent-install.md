@@ -87,8 +87,9 @@ PostgreSQL cannot be read.
 Ask the user to do these in the Tailscale admin console, then wait for them.
 The details are in [Before the first run](../infra/README.md#before-the-first-run):
 
-- a `tag:bbraft` tag and a grant to it on `tcp:22`, `tcp:443` (or `tcp:80`)
-  and `tcp:22000-22999`;
+- the tags, groups and grants in
+  [Tailnet policy](../infra/README.md#tailnet-policy): admins reach the
+  hosts on any port, users only the API port and the SSH ingress range;
 - MagicDNS on, and HTTPS certificates on unless they choose HTTP
   ([the trade-off](../infra/README.md#api-access-https-or-http));
 - a tagged, pre-approved, single-use auth key saved to a mode-600 file.

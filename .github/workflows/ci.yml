@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
 
 permissions:
@@ -39,3 +40,28 @@ jobs:
       # Generates the HTTP and Go API reference from api/*.yaml and the Go source, then builds
       # the site; dead links fail the build.
       - run: npm run docs:build
+
+  # On a v* tag, after the checks pass: build the bbraft CLI for Windows (amd64, arm64), macOS
+  # (one universal binary) and Linux (.deb, .rpm and Arch packages, x86_64 and aarch64), and
+  # attach them to the tag's GitHub release. Configuration: .goreleaser.yaml.
+  release:
+    name: Release CLI
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, docs]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          distribution: goreleaser
+          version: v2.20.3
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

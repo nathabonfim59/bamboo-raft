@@ -73,6 +73,9 @@ is a bug.
    has one, the bulk disk's `/dev/disk/by-id/…` path (`ls -l /dev/disk/by-id/`).
 3. Preview with `--check --diff --limit <name>`, then apply.
 
+To install Debian on a new machine and bring it onto the tailnet with no
+typing beyond its name, use the [install stick](usb/README.md).
+
 ## Deploying bamboo-raft (tailnet only)
 
 A bamboo-raft host is reachable **only over Tailscale**. Nothing listens
@@ -89,16 +92,17 @@ object store for remote nodes), see
 
 ### Before the first run
 
-- **Tailnet policy** (admin console): a `tag:bbraft` tag owner, and a grant
-  from your devices to `tag:bbraft` on `tcp:22` and `tcp:443` (`tcp:80`
-  with `tailscale_serve_scheme: http`), plus `tcp:22000-22999` for SSH into
-  sandboxes. Turn on MagicDNS. For HTTPS also turn on HTTPS certificates
-  (DNS settings); the role refuses to publish over HTTPS without them,
-  because `tailscale serve --https` would otherwise wait forever.
-- **Auth key**: tagged `tag:bbraft`, pre-approved, single-use, not
-  ephemeral. Store it in a mode-600 file on your machine and set
-  `tailscale_authkey_file` to its path. It is used once, on the host only
-  through a root-only temporary file that is deleted right after.
+- **Tailnet policy** (admin console): the tags and grants in
+  [Tailnet policy](#tailnet-policy) below. Turn on MagicDNS. For HTTPS also
+  turn on HTTPS certificates (DNS settings); the role refuses to publish
+  over HTTPS without them, because `tailscale serve --https` would otherwise
+  wait forever.
+- **Auth key**: tagged with the host's tags (`tag:bbraft`, plus
+  `tag:bbraft-user` on a host users reach; match `tailscale_tags`),
+  pre-approved, single-use, not ephemeral. Store it in a mode-600 file on
+  your machine and set `tailscale_authkey_file` to its path. It is used
+  once, on the host only through a root-only temporary file that is deleted
+  right after.
 - **Secrets** live as mode-600 files in the gitignored
   `inventory/secrets/` and are read by lookups in `host_vars`: the Postgres
   password, gateway token, node token, API key (`bmb_…`) and the 32-byte
@@ -109,6 +113,108 @@ object store for remote nodes), see
   directory from `make -C images image` (needs root; built on a KVM VM).
 - **Inventory**: hosts in `nodes`; the host that runs Postgres and
   `bbraft-server` also in `control`.
+
+### Tailnet policy
+
+The tailnet policy is the outer wall: it decides who can even open a
+connection to a bamboo-raft host. Keep two audiences apart:
+
+- **Admins** operate the hosts: OpenSSH on `tcp:22`, Ansible, debugging.
+- **Users** only use bamboo-raft: the API (through `tailscale serve`) and
+  `bbraft ssh` into their own sandboxes. They never need a shell on a host.
+
+Two tags express that. A machine can carry both.
+
+| Tag | Meaning | Who reaches it |
+|---|---|---|
+| `tag:bbraft` | a bamboo-raft host; talks to other bamboo-raft hosts | admins (any port), other `tag:bbraft` hosts (internal ports only) |
+| `tag:bbraft-user` | a user-facing host: the API host, and nodes users `bbraft ssh` into | `group:bbraft` on the API port and the SSH ingress range only |
+
+Users see only machines tagged `tag:bbraft-user` in their machine list. A
+host tagged only `tag:bbraft` stays invisible to them. Users don't see each
+other either: no grant goes from `group:bbraft` to `group:bbraft`.
+
+```jsonc
+"groups": {
+  "group:bbraft": ["alice@example.com", "bob@example.com"],
+},
+
+"tagOwners": {
+  "tag:bbraft":      ["autogroup:admin"],
+  "tag:bbraft-user": ["autogroup:admin"],
+},
+
+"grants": [
+  // Users: the API and SSH into sandboxes, nothing else.
+  {
+    "src": ["group:bbraft"],
+    "dst": ["tag:bbraft-user"],
+    "ip":  ["tcp:443", "tcp:22000-22999"],
+  },
+  // Admins: everything on bamboo-raft hosts.
+  {
+    "src": ["autogroup:admin"],
+    "dst": ["tag:bbraft", "tag:bbraft-user"],
+    "ip":  ["*"],
+  },
+  // Hosts among themselves: the node link (and Garage, see below).
+  {
+    "src": ["tag:bbraft"],
+    "dst": ["tag:bbraft"],
+    "ip":  ["tcp:7701"],
+  },
+],
+
+"tests": [
+  {
+    "src":    "alice@example.com",
+    "accept": ["tag:bbraft-user:443", "tag:bbraft-user:22000"],
+    "deny":   ["tag:bbraft-user:22", "tag:bbraft-user:7701", "tag:bbraft-user:5432"],
+  },
+],
+```
+
+Adapt it to your install:
+
+- **API port**: `tcp:443` with `tailscale_serve_scheme: https`, `tcp:80`
+  with `http` ([API access](#api-access-https-or-http)). Change it in the
+  grant and the test.
+- **SSH range**: your `bbraft_node_ssh_port_range`, not the example. It only
+  works if `bbraft_node_ssh_ingress_addr` is the node's tailnet address.
+  Leave the range out if nobody uses `bbraft ssh`.
+- **Admins**: `autogroup:admin` is every tailnet admin. Use a group of your
+  own (`group:bbraft-admins`) to narrow it.
+- **Hosts among themselves**: on a single host every component talks over
+  loopback and this grant allows nothing; keep it for when you add nodes.
+  Nodes that dial the server over the tailnet need `tcp:7701` (your
+  `bbraft_server_node_listen` port), and `tcp:3900` too if they read Garage
+  on the control host over the tailnet. Nodes that reach the server through
+  an SSH tunnel need `tcp:22` instead. See
+  [docs/deploy.md](../docs/deploy.md).
+- **Tags on hosts**: set `tailscale_tags` to the host's tags, for example
+  `["tag:bbraft", "tag:bbraft-user"]` on the single host of this section,
+  and use an auth key allowed to set them. The role applies the tags only
+  when the host first joins. To change the tags of a host already on the
+  tailnet, use the admin console (Machines, Edit ACL tags), not
+  `tailscale set --advertise-tags`, which replaces the whole list.
+
+**Changing an existing policy without locking users out.** Apply it in
+three saves, so users always have a working path:
+
+1. Add the `tagOwners` entries and the new grants. Keep the old rule. Save.
+2. Add `tag:bbraft-user` to the user-facing hosts (admin console).
+3. Delete the old, broader rule. Save. Then use **Preview rules** on one of
+   the users: only the API port and the SSH range on `tag:bbraft-user`
+   hosts should show.
+
+**What the policy does not do.** Every user can reach the whole SSH
+ingress range of a node, so a user can reach the port of another user's
+sandbox. What keeps them out is the sandbox itself: its sshd accepts only
+public keys, and a key reaches its `authorized_keys` only through
+`POST /api/v1/sandboxes/{id}/sshkey`, which finds the sandbox by the caller's
+account. Likewise, every user reaches the same API; each API key acts for
+one account, and sandboxes, snapshots and keys are scoped to it. Give each
+person their own key, with their own `owner`.
 
 ### Order
 

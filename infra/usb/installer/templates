@@ -1,0 +1,15 @@
+Template: bbraft/error
+Type: error
+Description: bamboo-raft: install stopped
+ ${MESSAGE}
+ .
+ No disk was changed. Fix the stick (BBRAFT-CFG partition) and start again.
+
+Template: bbraft/late-error
+Type: error
+Description: bamboo-raft: setup after the install failed
+ ${MESSAGE}
+ .
+ Debian is installed, but the node is not ready: its slot on the stick may
+ not be consumed yet. Switch to the log (Alt+F4) for details, fix the cause
+ and install again.

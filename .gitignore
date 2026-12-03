@@ -13,3 +13,6 @@
 /site/.vitepress/cache/
 /site/.vitepress/dist/
 /docs/api-reference/
+
+# GoReleaser output (.goreleaser.yaml)
+/dist/

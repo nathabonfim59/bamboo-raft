@@ -5,13 +5,12 @@ import '@fontsource-variable/inter'
 import '@fontsource-variable/jetbrains-mono'
 import './style.css'
 import TerminalDemo from './TerminalDemo.vue'
-import AgentPrompt from './AgentPrompt.vue'
 
 export default {
   extends: DefaultTheme,
-  // The terminal demo sits between the hero and the feature cards on the home page.
+  // The terminal demo sits between the hero and the feature cards on the home page. The hero,
+  // the features and the footer are the brand's own components, aliased in config.mts.
   Layout: () => h(DefaultTheme.Layout, null, {
-      'home-hero-actions-after': () => h(AgentPrompt),
       'home-features-before': () => h(TerminalDemo),
     }),
 } satisfies Theme

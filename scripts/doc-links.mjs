@@ -16,6 +16,7 @@ export const defaultBranch = 'main';
 /** Markdown outside docs/ that is published, and the page path it gets (under the site root). */
 const extraPages = new Map([
   ['infra/README.md', 'infra/index.md'],
+  ['infra/usb/README.md', 'infra/usb.md'],
   ['infra/ansible/roles/bbraft_node/README.md', 'infra/bbraft-node.md'],
   ['infra/ansible/roles/bbraft_server/README.md', 'infra/bbraft-server.md'],
   ['infra/ansible/roles/postgres/README.md', 'infra/postgres.md'],

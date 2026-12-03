@@ -1,0 +1,87 @@
+# Release builds of the bbraft CLI (the client only; the server, node and guest
+# are installed with the Ansible roles in infra/ansible). CI runs GoReleaser on
+# every v* tag (.github/workflows/ci.yml, job "release") and uploads:
+#
+#   Windows   bbraft_<version>_windows_{amd64,arm64}.zip
+#   macOS     bbraft_<version>_macos_universal.tar.gz   (one amd64 + arm64 binary)
+#   Linux     .deb (Debian, Ubuntu), .rpm (Fedora, RHEL), .pkg.tar.zst (Arch),
+#             each for x86_64 and aarch64
+#   checksums.txt
+#
+# Try it locally without publishing:
+#   go run github.com/goreleaser/goreleaser/v2@v2.20.3 release --snapshot --clean
+version: 2
+
+project_name: bbraft
+
+builds:
+  - id: linux
+    main: ./cmd/bbraft
+    binary: bbraft
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/nathabonfim59/bamboo-raft/internal/version.Version={{ .Version }}"]
+    goos: [linux]
+    goarch: [amd64, arm64]
+  - id: windows
+    main: ./cmd/bbraft
+    binary: bbraft
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/nathabonfim59/bamboo-raft/internal/version.Version={{ .Version }}"]
+    goos: [windows]
+    goarch: [amd64, arm64]
+  - id: darwin
+    main: ./cmd/bbraft
+    binary: bbraft
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/nathabonfim59/bamboo-raft/internal/version.Version={{ .Version }}"]
+    goos: [darwin]
+    goarch: [amd64, arm64]
+
+# One macOS binary for Intel and Apple silicon, replacing the two thin ones.
+universal_binaries:
+  - id: macos
+    ids: [darwin]
+    name_template: bbraft
+    replace: true
+
+archives:
+  - id: windows
+    ids: [windows]
+    formats: [zip]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_windows_{{ .Arch }}"
+    files: [LICENSE, README.md]
+  - id: macos
+    ids: [macos]
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_macos_universal"
+    files: [LICENSE, README.md]
+
+# Native packages; the Linux binaries ship only inside these.
+nfpms:
+  - id: linux
+    ids: [linux]
+    package_name: bbraft
+    file_name_template: "{{ .ConventionalFileName }}"
+    formats: [deb, rpm, archlinux]
+    vendor: bamboo-raft
+    homepage: https://github.com/nathabonfim59/bamboo-raft
+    maintainer: bamboo-raft maintainers <https://github.com/nathabonfim59/bamboo-raft/issues>
+    description: CLI for bamboo-raft, self-hosted persistent Linux VMs for AI agents.
+    license: MIT
+    section: utils
+    bindir: /usr/bin
+    contents:
+      - src: LICENSE
+        dst: /usr/share/licenses/bbraft/LICENSE
+
+checksum:
+  name_template: checksums.txt
+
+# The release and its notes are written by hand; GoReleaser only attaches files.
+changelog:
+  disable: true
+release:
+  mode: keep-existing
