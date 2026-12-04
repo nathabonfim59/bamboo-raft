@@ -142,7 +142,9 @@ bbraft_node_cpu_nested: auto
 # Extra QEMU CPU feature toggles (-node.cpu-features), each "+name" or
 # "-name". Normally empty: when the host lacks optional nested VMX features
 # (APICv on desktop CPUs) the node turns exactly those off itself and logs a
-# warning. vmx/svm belong to bbraft_node_cpu_nested.
+# warning. A missing feature of the model itself stops the node, which names
+# the toggle: ["-pcid"] on AMD Zen hosts without PCID. vmx/svm belong to
+# bbraft_node_cpu_nested.
 bbraft_node_cpu_features: []
 bbraft_node_boot_timeout: 2m
 

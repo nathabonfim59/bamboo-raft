@@ -373,6 +373,11 @@ func TestRunProbeFailureStopsBeforeManager(t *testing.T) {
 	if !strings.Contains(err.Error(), "CPUID.01H:ECX.pcid [bit 17]") {
 		t.Fatalf("error lost probe diagnostic: %v", err)
 	}
+	// The node does not drop pcid itself, but names the toggle that does
+	// (AMD Zen hosts without PCID).
+	if !strings.Contains(err.Error(), "add -pcid to -node.cpu-features") {
+		t.Fatalf("error does not name the -pcid toggle: %v", err)
+	}
 	if got := s.snapshot(); !equalStrings(got, []string{"hostCPU", "resolveCPU", "checkHost", "probeCPU"}) {
 		t.Fatalf("event order %v: no manager/link may start after probe failure", got)
 	}

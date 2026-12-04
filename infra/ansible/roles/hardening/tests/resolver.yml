@@ -1,0 +1,10 @@
+# tasks/resolver.yml alone, on the controller, in check mode (run.sh): the
+# resolved drop-in is written only where hardening_resolved_stub_path exists.
+- name: Hardening resolver tasks
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Run the role's resolver tasks
+      ansible.builtin.include_role:
+        name: hardening
+        tasks_from: resolver

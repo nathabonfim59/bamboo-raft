@@ -214,7 +214,9 @@ public keys, and a key reaches its `authorized_keys` only through
 `POST /api/v1/sandboxes/{id}/sshkey`, which finds the sandbox by the caller's
 account. Likewise, every user reaches the same API; each API key acts for
 one account, and sandboxes, snapshots and keys are scoped to it. Give each
-person their own key, with their own `owner`.
+person their own key, with their own `owner`: see
+[Accounts and API keys](../docs/accounts.md) for the steps and the limits of
+this model.
 
 ### Order
 

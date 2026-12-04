@@ -1,0 +1,38 @@
+# Renders templates/garage.service.j2 into a temporary file, with loopback and
+# with tailnet binds: a tailnet bind starts after tailscaled and waits for its
+# address. Nothing on the host changes.
+- name: Garage unit and tailnet binds
+  hosts: localhost
+  gather_facts: false
+  vars:
+    garage_user: garage
+    garage_config: /etc/garage.toml
+    garage_data_dir: /var/lib/garage/data
+    garage_meta_dir: /var/lib/garage/meta
+  tasks:
+    - name: Temporary directory
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: garage-unit-test
+      register: garage_test_dir
+
+    - name: Render, read and check each case
+      ansible.builtin.include_tasks: unit-case.yml
+      loop:
+        - name: loopback
+          binds: ["127.0.0.1:3900", "127.0.0.1:3901", "127.0.0.1:3903"]
+          want: []
+        - name: tailnet IPv6 S3, IPv4 RPC, the same IPv4 twice
+          binds: ["[fd7a:115c:a1e0::5]:3900", "100.101.102.103:3901", "100.101.102.103:3903"]
+          want: ["fd7a:115c:a1e0::5", "100.101.102.103"]
+        - name: not tailnet (100.128/10, public, wildcard)
+          binds: ["100.128.0.1:3900", "203.0.113.5:3901", "[::]:3903"]
+          want: []
+      loop_control:
+        loop_var: garage_case
+        label: "{{ garage_case.name }}"
+
+    - name: Remove the temporary directory
+      ansible.builtin.file:
+        path: "{{ garage_test_dir.path }}"
+        state: absent

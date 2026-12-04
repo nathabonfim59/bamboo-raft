@@ -411,7 +411,10 @@ start and every minute, and a round that finds one takes it over.
 
 Each round logs one `gc round finished` line at info level with the manifests
 and chunks marked, chunks kept, chunks and manifests deleted, bytes freed and
-the number of batches.
+the number of batches. A round that cannot finish (the object store or the
+database unreachable, for example while the S3 endpoint moves) logs
+`gc round aborted` at warn with the error, and the next round starts on
+schedule; a single one needs no action.
 
 ## Object storage
 
@@ -436,15 +439,19 @@ A flag given on the command line wins over its `BBRAFT_S3_*` variable. The
 secret access key never comes from a flag: it is read from
 `BBRAFT_S3_SECRET_ACCESS_KEY` or from the file named by
 `-s3.secret-access-key-file`, never both. The file must be a regular file
-with mode `0600` or stricter, and a symlink is refused; one trailing newline
-is ignored. The key is never written to logs, errors or configuration dumps;
+with mode `0600` or stricter (group read is also accepted for systemd's own
+`LoadCredential=` copy, directly inside `$CREDENTIALS_DIRECTORY`), and a
+symlink is refused; one trailing newline is ignored. The key is never written to logs, errors or configuration dumps;
 startup failures name the object store and never the credential.
 
 Startup rules: a bucket needs an access key id and a secret from one of those
 two sources. With no bucket anywhere the object store is off. The endpoint,
 region and bucket are then validated by the object-store implementation when
-the server connects, and a refused endpoint or unreachable bucket fails
-start-up.
+the server connects. A missing bucket or a refused key fails start-up at
+once. A store that cannot be reached (no connection, or a 5xx answer) is
+tried again for up to a minute, so a server that boots before its object
+store (Garage on the same host, say) does not fail; after that minute it
+fails start-up.
 
 **Phase 1 mode.** Without `-s3.bucket` the server runs exactly as before: no
 snapshot uploads, local stop/resume and node-local saved snapshots. Fork and

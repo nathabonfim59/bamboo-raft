@@ -22,3 +22,7 @@ hardening_firewall_rollback_seconds: 300
 
 # The only accounts allowed to log in over SSH.
 hardening_ssh_allow_users: [debian]
+
+# systemd-resolved's stub file, which tells the role resolved is running (no
+# resolved: no LLMNR or mDNS responders to turn off). Changed only by tests.
+hardening_resolved_stub_path: /run/systemd/resolve/stub-resolv.conf

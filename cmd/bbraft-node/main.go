@@ -45,6 +45,10 @@ func main() {
 	// The jailer's re-exec helpers run before flags, environment or
 	// credentials are read; a selected helper never returns.
 	jailer.RunHelperIfSelected()
+	if version.Requested(os.Args[1:]) {
+		fmt.Println("bbraft-node", version.Version)
+		return
+	}
 	if err := run(os.Args[1:], os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "bbraft-node:", err)
 		os.Exit(1)
@@ -308,7 +312,7 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 			evidence, err = d.probeCPU(ctx, cpu, qemu.CPUProbeOptions{})
 		}
 		if err != nil {
-			return fmt.Errorf("enforced CPU %s cannot be realized: %w", cpu.String(), err)
+			return cpuRealizeError(cpu, err)
 		}
 		phase2 = evidence.Phase2
 		log.Info("cpu realized",
@@ -489,7 +493,7 @@ func startJail(ctx context.Context, d deps, o *options, plan *jailPlan, cpu *qem
 		ev, err = probe()
 	}
 	if err != nil {
-		return jailStart{}, closeAll, fmt.Errorf("enforced CPU %s cannot be realized: %w", cpu.String(), err)
+		return jailStart{}, closeAll, cpuRealizeError(*cpu, err)
 	}
 	if ev.Option.String() != cpu.String() || ev.Host != host {
 		return jailStart{}, closeAll, fmt.Errorf("jailed CPU probe evidence %s does not match the requested %s", ev.Option.String(), cpu.String())
@@ -502,4 +506,13 @@ func startJail(ctx context.Context, d deps, o *options, plan *jailPlan, cpu *qem
 		"jailed", true,
 	)
 	return jailStart{jailer: jm, evidence: ev}, closeAll, nil
+}
+
+// cpuRealizeError reports a refused CPU probe, with QEMU's diagnostic and,
+// when it names missing features, the toggle that runs without them.
+func cpuRealizeError(cpu qemu.CPUOption, err error) error {
+	if hint := qemu.MissingFeaturesHint(cpu, err); hint != "" {
+		return fmt.Errorf("enforced CPU %s cannot be realized (%s): %w", cpu.String(), hint, err)
+	}
+	return fmt.Errorf("enforced CPU %s cannot be realized: %w", cpu.String(), err)
 }

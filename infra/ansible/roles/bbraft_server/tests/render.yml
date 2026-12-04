@@ -94,6 +94,13 @@
       ansible.builtin.set_fact:
         bbraft_server_unit_content: "{{ bbraft_server_unit_slurped.content | b64decode }}"
 
+    - name: Loopback listeners do not wait for tailscaled
+      ansible.builtin.assert:
+        that:
+          - "'tailscaled.service' not in bbraft_server_unit_content"
+          - "'ExecStartPre=' not in bbraft_server_unit_content"
+        quiet: true
+
     # These files hold credentials even in the placeholder test data. no_log
     # keeps their contents out of Ansible's result output.
     - name: Read the credential files
@@ -415,6 +422,40 @@
         quiet: true
       vars:
         bbraft_server_tls_content: "{{ bbraft_server_tls_unit.content | b64decode }}"
+
+    # tailscaled sets up its addresses after network-online.target, so a
+    # listener on a tailnet address starts after it and waits for the address.
+    - name: Render listeners on tailnet addresses
+      ansible.builtin.set_fact:
+        bbraft_server_listen: 100.101.102.103:7700
+        bbraft_server_node_listen: "[fd7a:115c:a1e0::5]:7701"
+
+    - name: Render the tailnet unit
+      ansible.builtin.include_role:
+        name: bbraft_server
+        tasks_from: files
+
+    - name: Read the tailnet unit
+      ansible.builtin.slurp:
+        src: "{{ bbraft_server_unit_path }}"
+      register: bbraft_server_tailnet_unit
+
+    - name: The unit starts after tailscaled and waits for each tailnet address
+      ansible.builtin.assert:
+        that:
+          - "'After=network-online.target tailscaled.service garage.service' in bbraft_server_tailnet_content"
+          - "'Wants=network-online.target tailscaled.service' in bbraft_server_tailnet_content"
+          - bbraft_server_tailnet_waits == ['100.101.102.103', 'fd7a:115c:a1e0::5']
+        fail_msg: "tailnet waits {{ bbraft_server_tailnet_waits }}"
+        quiet: true
+      vars:
+        bbraft_server_tailnet_content: "{{ bbraft_server_tailnet_unit.content | b64decode }}"
+        bbraft_server_tailnet_waits: "{{ bbraft_server_tailnet_content | regex_findall('ExecStartPre=.* addr show to ([0-9a-f:.]+) ') }}"
+
+    - name: Back to loopback listeners
+      ansible.builtin.set_fact:
+        bbraft_server_listen: 127.0.0.1:7700
+        bbraft_server_node_listen: 127.0.0.1:7701
 
     # A wildcard API bind has no trusted host, so the role passes the caller's
     # explicit public URL whenever it is set. A separate TLS gateway target

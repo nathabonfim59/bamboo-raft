@@ -1,8 +1,25 @@
 # Managed by bamboo-raft infra/ansible (role garage).
+{#- The bind addresses on the tailnet (100.64.0.0/10, fd7a:115c:a1e0::/48). #}
+{% set ns = namespace(ips=[]) %}
+{% for addr in [garage_s3_bind, garage_rpc_bind, garage_admin_bind] %}
+{%   set host = addr.rsplit(':', 1)[0].strip('[]') | lower %}
+{%   set octets = host.split('.') %}
+{%   if (octets | length == 4 and octets[0] == '100' and octets[1] is match('^[0-9]+$') and 64 <= octets[1] | int <= 127)
+        or host.startswith('fd7a:115c:a1e0:') %}
+{%     if host not in ns.ips %}{% set ns.ips = ns.ips + [host] %}{% endif %}
+{%   endif %}
+{% endfor %}
 [Unit]
 Description=Garage S3 object store
+{% if ns.ips %}
+# A bind address is on the tailnet, which tailscaled sets up some time after
+# network-online.target: start after tailscaled and wait for the address.
+After=network-online.target local-fs.target tailscaled.service
+Wants=network-online.target tailscaled.service
+{% else %}
 After=network-online.target local-fs.target
 Wants=network-online.target
+{% endif %}
 RequiresMountsFor={{ garage_data_dir }} {{ garage_meta_dir }}
 
 [Service]
@@ -10,6 +27,9 @@ Type=simple
 User={{ garage_user }}
 Group={{ garage_user }}
 Environment=RUST_LOG=garage=info
+{% for ip in ns.ips %}
+ExecStartPre=/usr/bin/timeout 80 /bin/sh -c 'until ip -o addr show to {{ ip }} | grep -q .; do sleep 1; done'
+{% endfor %}
 ExecStart=/usr/local/bin/garage -c {{ garage_config }} server
 Restart=on-failure
 RestartSec=5

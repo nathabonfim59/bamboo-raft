@@ -76,27 +76,11 @@
         msg: sshd -t rejected the drop-in; it was removed and sshd was not reloaded
 
 # --- Resolver --------------------------------------------------------------
+# The LLMNR and mDNS responders are systemd-resolved's. A host without
+# resolved has neither, and nothing to restart.
 
-- name: Create the resolved drop-in directory
-  ansible.builtin.file:
-    path: /etc/systemd/resolved.conf.d
-    state: directory
-    owner: root
-    group: root
-    mode: "0755"
-
-- name: Turn off the LLMNR and mDNS responders
-  ansible.builtin.copy:
-    dest: /etc/systemd/resolved.conf.d/bbraft.conf
-    owner: root
-    group: root
-    mode: "0644"
-    content: |
-      # Managed by bamboo-raft infra/ansible (role hardening).
-      [Resolve]
-      LLMNR=no
-      MulticastDNS=no
-  notify: Restart systemd-resolved
+- name: Resolver
+  ansible.builtin.import_tasks: resolver.yml
 
 - name: Apply SSH and resolver changes before the firewall
   ansible.builtin.meta: flush_handlers

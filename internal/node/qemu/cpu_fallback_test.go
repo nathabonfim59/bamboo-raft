@@ -3,6 +3,7 @@ package qemu
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -150,5 +151,43 @@ func TestArgsAndValidateCPUFeatures(t *testing.T) {
 	c.CPUFeatures = []string{"+vmx"}
 	if err := c.Validate(); err == nil {
 		t.Fatal("Validate accepted +vmx in CPUFeatures")
+	}
+}
+
+// TestMissingFeaturesHint: a host without a base-model feature (pcid on AMD
+// Zen 3 laptops) gets the exact toggle to set; the node does not drop it.
+func TestMissingFeaturesHint(t *testing.T) {
+	pcid := errors.New("qemu-system-x86_64: warning: host doesn't support requested feature: CPUID.01H:ECX.pcid [bit 17]\nqemu-system-x86_64: Host doesn't support requested features")
+	for _, tc := range []struct {
+		name   string
+		option CPUOption
+		err    error
+		want   []string // substrings
+		empty  bool
+	}{
+		{"pcid missing", CPUOption{Model: DefaultCPUModel}, pcid,
+			[]string{"lacks pcid of Haswell-noTSX", "add -pcid to -node.cpu-features", "bbraft_node_cpu_features"}, false},
+		{"several missing", CPUOption{Model: DefaultCPUModel},
+			errors.New("warning: host doesn't support requested feature: CPUID.01H:ECX.pcid [bit 17]\nwarning: host doesn't support requested feature: CPUID.07H:EBX.erms [bit 9]"),
+			[]string{"lacks pcid, erms", "add -pcid,-erms"}, false},
+		{"requested with plus", CPUOption{Model: DefaultCPUModel, Features: []string{"+pcid"}}, pcid,
+			[]string{"pcid requested with + in -node.cpu-features"}, false},
+		{"no error", CPUOption{Model: DefaultCPUModel}, nil, nil, true},
+		{"no feature named", CPUOption{Model: DefaultCPUModel}, errors.New("qemu: start: no such file"), nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := MissingFeaturesHint(tc.option, tc.err)
+			if tc.empty != (got == "") {
+				t.Fatalf("hint = %q, want empty %t", got, tc.empty)
+			}
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("hint = %q, want it to contain %q", got, w)
+				}
+			}
+			if slices.Contains(tc.option.Features, "+pcid") && strings.Contains(got, "add -pcid") {
+				t.Errorf("hint suggests dropping a feature the operator requested: %q", got)
+			}
+		})
 	}
 }

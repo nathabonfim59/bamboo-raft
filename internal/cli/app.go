@@ -62,6 +62,11 @@ type Options struct {
 	// automatic JSON output and the delete confirmation prompt.
 	IsTTY func(io.Writer) bool
 
+	// Terminal is the interactive input `bbraft login` prompts on. It
+	// defaults to standard input when that is a terminal, and stays nil
+	// otherwise; tests inject a fake.
+	Terminal Terminal
+
 	// PollInterval and WaitTimeout bound the commands that wait on the API.
 	PollInterval time.Duration
 	WaitTimeout  time.Duration
@@ -215,6 +220,9 @@ func (o Options) withDefaults() Options {
 	if o.IsTTY == nil {
 		o.IsTTY = isTerminal
 	}
+	if o.Terminal == nil {
+		o.Terminal = terminalFor(o.Stdin)
+	}
 	if o.RunProcess == nil {
 		o.RunProcess = runProcess
 	}
@@ -337,7 +345,7 @@ func (a *App) apiClient(ctx context.Context) (APIClient, error) {
 	if cfg.APIKey == "" {
 		return nil, &CLIError{
 			Code:    "not_logged_in",
-			Message: "not signed in: run bbraft login --key-stdin",
+			Message: "not signed in: run bbraft login",
 		}
 	}
 	return NewClient(cfg.APIURL, cfg.APIKey, a.opts.HTTPClient)

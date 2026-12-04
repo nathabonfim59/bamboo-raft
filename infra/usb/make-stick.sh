@@ -19,7 +19,7 @@ usage() {
 	cat <<'EOF'
 usage: make-stick.sh --iso FILE (--device /dev/sdX | --image FILE [--size SIZE])
                      [--sums SHA512SUMS] [--authorized-keys FILE] [--node NAME]...
-                     [--tags tag:bbraft[,tag:...]] [--keymap us] [--yes]
+                     [--tags tag:bbraft[,tag:...]] [--keymap us] [--boot-timeout SECONDS] [--yes]
 
   --iso FILE             Debian 13 amd64 netinst ISO
   --sums FILE            Debian's SHA512SUMS for that ISO (verified if given)
@@ -29,6 +29,8 @@ usage: make-stick.sh --iso FILE (--device /dev/sdX | --image FILE [--size SIZE])
   --node NAME            create the slot nodes/NAME/ (repeatable)
   --tags LIST            default Tailscale tags for every node (tag:bbraft)
   --keymap NAME          console keyboard layout (us)
+  --boot-timeout SECONDS boot the first menu entry (Graphical install) after
+                         SECONDS with no key pressed (default: wait for a key)
   --yes                  do not ask before wiping --device
 EOF
 	exit 2
@@ -36,7 +38,7 @@ EOF
 
 die() { echo "make-stick: $*" >&2; exit 1; }
 
-iso="" sums="" device="" image="" size=2G keys="" tags="tag:bbraft" keymap=us yes=0 nodes=""
+iso="" sums="" device="" image="" size=2G keys="" tags="tag:bbraft" keymap=us yes=0 nodes="" timeout=""
 while [ $# -gt 0 ]; do
 	case $1 in
 	--iso) iso=${2:?}; shift ;;
@@ -48,6 +50,7 @@ while [ $# -gt 0 ]; do
 	--node) nodes="$nodes ${2:?}"; shift ;;
 	--tags) tags=${2:?}; shift ;;
 	--keymap) keymap=${2:?}; shift ;;
+	--boot-timeout) timeout=${2:?}; shift ;;
 	--yes) yes=1 ;;
 	-h | --help) usage ;;
 	*) usage ;;
@@ -60,6 +63,7 @@ done
 if [ -n "$device" ] && [ -n "$image" ]; then usage; fi
 if [ -z "$device" ] && [ -z "$image" ]; then usage; fi
 echo "$keymap" | grep -Eq '^[a-z0-9_-]+$' || die "bad --keymap $keymap"
+[ -z "$timeout" ] || echo "$timeout" | grep -Eq '^[1-9][0-9]{0,3}$' || die "bad --boot-timeout $timeout: 1 to 9999 seconds"
 echo "$tags" | grep -Eq '^tag:[A-Za-z0-9-]+(,tag:[A-Za-z0-9-]+)*$' || die "bad --tags $tags"
 for n in $nodes; do
 	echo "$n" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$' || die "bad --node $n: lowercase letters, digits and dashes"
@@ -93,7 +97,8 @@ trap 'rm -rf "$work"' EXIT INT TERM
 xorriso -osirrox on -indev "$iso" \
 	-extract /install.amd/initrd.gz "$work/initrd.gz" \
 	-extract /install.amd/gtk/initrd.gz "$work/gtk-initrd.gz" \
-	-extract /md5sum.txt "$work/md5sum.txt" 2>"$work/xorriso.log" ||
+	-extract /md5sum.txt "$work/md5sum.txt" \
+	-extract /boot/grub/grub.cfg "$work/grub.cfg" 2>"$work/xorriso.log" ||
 	{ cat "$work/xorriso.log" >&2; die "$iso does not look like a Debian amd64 netinst ISO"; }
 chmod u+w "$work"/*
 
@@ -112,7 +117,12 @@ for rd in initrd.gz gtk-initrd.gz; do
 	gzip -9n <"$work/initrd" >"$work/$rd"
 	rm "$work/initrd"
 done
-for f in ./install.amd/initrd.gz:initrd.gz ./install.amd/gtk/initrd.gz:gtk-initrd.gz; do
+# UEFI boots through GRUB, which reads timeout and default after the whole
+# file, so appending is enough. Without --boot-timeout the menu waits.
+if [ -n "$timeout" ]; then
+	printf '\n# bamboo-raft install stick: boot the first entry unattended.\nset default=0\nset timeout=%s\n' "$timeout" >>"$work/grub.cfg"
+fi
+for f in ./install.amd/initrd.gz:initrd.gz ./install.amd/gtk/initrd.gz:gtk-initrd.gz ./boot/grub/grub.cfg:grub.cfg; do
 	path=${f%%:*} file=${f#*:}
 	sum=$(md5sum "$work/$file" | cut -d' ' -f1)
 	awk -v p="$path" -v s="$sum" '$2 == p { $0 = s "  " p } { print }' "$work/md5sum.txt" >"$work/md5sum.new"
@@ -123,6 +133,7 @@ xorriso -indev "$iso" -outdev "$work/stick.iso" \
 	-map "$work/initrd.gz" /install.amd/initrd.gz \
 	-map "$work/gtk-initrd.gz" /install.amd/gtk/initrd.gz \
 	-map "$work/md5sum.txt" /md5sum.txt \
+	-map "$work/grub.cfg" /boot/grub/grub.cfg \
 	-boot_image any replay 2>"$work/xorriso.log" ||
 	{ cat "$work/xorriso.log" >&2; die "xorriso could not write the new ISO"; }
 isobytes=$(wc -c <"$work/stick.iso")
@@ -168,7 +179,9 @@ cfg=$work/cfg
 mkdir -p "$cfg/nodes"
 printf 'bamboo-raft install config, format 1\n' >"$cfg/.bbraft-cfg"
 printf '%s\n' "$tags" >"$cfg/tailscale-tags"
-if [ -n "$keys" ]; then cp "$keys" "$cfg/authorized_keys"; else : >"$cfg/authorized_keys"; fi
+# Without --authorized-keys the file is left out, so the installer's check
+# says it is missing rather than empty.
+[ -z "$keys" ] || cp "$keys" "$cfg/authorized_keys"
 cat >"$cfg/README.txt" <<'EOF'
 bamboo-raft node install stick: this partition (BBRAFT-CFG) is read by the
 installer. Details: infra/usb/README.md in the bamboo-raft repository.
@@ -176,13 +189,15 @@ installer. Details: infra/usb/README.md in the bamboo-raft repository.
 authorized_keys        SSH public keys for the `debian` user (required)
 tailscale-tags         default tags for every node, e.g. tag:bbraft
 debian-password-hash   optional console password: output of `mkpasswd -m yescrypt`
-nodes/<hostname>/      one slot per machine; at the installer's hostname
-                       question, type <hostname>
+nodes/<name>/          one slot per machine; the machine is named <name>.
+                       With one unused slot the installer takes it; with
+                       several it asks (or boot with bbraft.slot=<name>)
   tailscale-authkey    required: one single-use, pre-approved, tagged auth key
                        (tskey-auth-...). The install moves it to the node and
                        deletes it here.
-  disk                 optional: the target disk, /dev/disk/by-id/...
-                       (absent: the installer asks). It is erased.
+  disk                 optional: the target disk, /dev/disk/by-id/..., or
+                       auto for the only disk besides the stick (absent:
+                       the installer asks). It is erased.
   tailscale-tags       optional: tags for this node only
   installed            written by the install; delete it to reuse the slot
 EOF
@@ -196,5 +211,5 @@ echo
 echo "Stick ready: $target"
 echo "  installer: Debian netinst + bamboo-raft preseed (Tailscale $ts_version)"
 echo "  BBRAFT-CFG: $((sectors / 2048)) MiB, slots:${nodes:- none yet}"
-[ -n "$keys" ] || echo "  add your SSH public keys to authorized_keys before installing"
-echo "  next: put each node's auth key in nodes/<hostname>/tailscale-authkey"
+[ -n "$keys" ] || echo "  warning: no --authorized-keys; create authorized_keys on BBRAFT-CFG with your SSH public keys, or the install stops" >&2
+echo "  next: put each node's auth key in nodes/<name>/tailscale-authkey"

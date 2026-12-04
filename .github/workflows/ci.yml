@@ -24,6 +24,9 @@ jobs:
           go-version-file: go.mod
       # Postgres and KVM integration tests skip here (no BBRAFT_TEST_* variables).
       - run: make check
+      # The one-line installers against a fake local release; podman runs the Alpine and
+      # PowerShell cases.
+      - run: sh scripts/install/test.sh
 
   docs:
     name: Docs
@@ -42,8 +45,9 @@ jobs:
       - run: npm run docs:build
 
   # On a v* tag, after the checks pass: build the bbraft CLI for Windows (amd64, arm64), macOS
-  # (one universal binary) and Linux (.deb, .rpm and Arch packages, x86_64 and aarch64), and
-  # attach them to the tag's GitHub release. Configuration: .goreleaser.yaml.
+  # (one universal binary) and Linux (tar.gz, .deb, .rpm and Arch packages, x86_64 and
+  # aarch64), and attach them and the install.sh/install.ps1 installers to the tag's GitHub
+  # release. Configuration: .goreleaser.yaml.
   release:
     name: Release CLI
     if: startsWith(github.ref, 'refs/tags/v')

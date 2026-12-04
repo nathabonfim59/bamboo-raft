@@ -37,9 +37,14 @@ See docs/server.md for the full list.
   -node.tokens-file path             node token digest file
   -node.gateway-token-file path      internal gateway credential file
   -secrets.master-key-file path      installation master key
+  -version                           print the version and exit (alone)
 `
 
 func main() {
+	if version.Requested(os.Args[1:]) {
+		fmt.Println("bbraft-server", version.Version)
+		return
+	}
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "bbraft-server: %v\n", err)
 		os.Exit(1)

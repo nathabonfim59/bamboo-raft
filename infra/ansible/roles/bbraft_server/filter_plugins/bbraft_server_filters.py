@@ -416,6 +416,34 @@ def bbraft_effective_key_ids(keys):
     return [key.get("id") or key.get("owner") for key in keys]
 
 
+# Tailscale's address ranges: IPv4 in the CGNAT block, IPv6 in its ULA prefix.
+_TAILNET_NETWORKS = (
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fd7a:115c:a1e0::/48"),
+)
+
+
+def bbraft_tailnet_addresses(addrs):
+    """Return the tailnet IPs that host:port listen addresses bind, sorted.
+
+    The unit waits for these to appear on the host before starting: tailscaled
+    configures them some time after network-online.target. Hostnames,
+    wildcards and other addresses are not waited for.
+    """
+    found = set()
+    for addr in addrs:
+        if not addr:
+            continue
+        host = _split_host(addr)
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            continue
+        if any(ip in net for net in _TAILNET_NETWORKS):
+            found.add(ip)
+    return [str(ip) for ip in sorted(found, key=lambda ip: (ip.version, ip))]
+
+
 class FilterModule:
     """Expose the filters to Jinja."""
 
@@ -436,4 +464,5 @@ class FilterModule:
             "bbraft_nonnegative_int": bbraft_nonnegative_int,
             "bbraft_systemd_abs_path": bbraft_systemd_abs_path,
             "bbraft_effective_key_ids": bbraft_effective_key_ids,
+            "bbraft_tailnet_addresses": bbraft_tailnet_addresses,
         }

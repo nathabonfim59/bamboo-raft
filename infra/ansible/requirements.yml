@@ -5,3 +5,5 @@ collections:
     version: ">=1.6.0"
   - name: community.general   # parted, filesystem
     version: ">=9.0.0"
+  - name: community.postgresql  # postgres role: postgresql_user, _db, _query
+    version: "5.1.1"

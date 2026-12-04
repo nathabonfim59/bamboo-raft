@@ -7,10 +7,20 @@
 # " and \ and rejects
 # line breaks. ReadWritePaths uses bbraft_systemd_unit_quote, which keeps a
 # literal $ (no environment expansion outside ExecStart) and escapes %.
+{% set bbraft_server_tailnet_ips = [bbraft_server_listen, bbraft_server_node_listen, bbraft_server_gateway_listen] | bbraft_tailnet_addresses %}
 [Unit]
 Description=bbraft control plane
-After=network-online.target
+# After= only orders: garage.service (the object store, when it runs on this
+# host) starts first, and nothing is pulled in where it does not exist.
+{% if bbraft_server_tailnet_ips %}
+# A listener binds a tailnet address, which tailscaled sets up some time after
+# network-online.target: start after tailscaled and wait for the address.
+After=network-online.target tailscaled.service garage.service
+Wants=network-online.target tailscaled.service
+{% else %}
+After=network-online.target garage.service
 Wants=network-online.target
+{% endif %}
 
 [Service]
 Type=simple
@@ -20,13 +30,17 @@ UMask=0027
 {% if bbraft_server_s3_enabled | bool %}
 # The environment file holds only the non-secret S3 settings. The secret is a
 # systemd credential: %d expands to the service's private credential directory,
-# where systemd places a 0400 copy owned by the service user. systemd does not
+# where systemd places a private copy the service user can read (0440 through
+# a POSIX ACL; the binary accepts group read only in that directory). systemd does not
 # unquote EnvironmentFile= or LoadCredential=, so both paths stay verbatim
 # (bbraft_systemd_abs_path doubles % and refuses an unsafe path).
 EnvironmentFile={{ bbraft_server_s3_env_file | bbraft_systemd_abs_path }}
 LoadCredential=s3-secret-access-key:{{ bbraft_server_s3_secret_file | bbraft_systemd_abs_path }}
 Environment=BBRAFT_S3_SECRET_ACCESS_KEY_FILE=%d/s3-secret-access-key
 {% endif %}
+{% for ip in bbraft_server_tailnet_ips %}
+ExecStartPre=/usr/bin/timeout 80 /bin/sh -c 'until ip -o addr show to {{ ip }} | grep -q .; do sleep 1; done'
+{% endfor %}
 ExecStart={{ bbraft_server_binary_path | bbraft_systemd_exec_quote }} \
     -roles {{ bbraft_server_roles | bbraft_systemd_exec_quote }} \
     -server.listen {{ bbraft_server_listen | bbraft_systemd_exec_quote }} \

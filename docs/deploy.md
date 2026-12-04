@@ -125,6 +125,14 @@ Garage on the control host, set `garage_s3_bind` to the same IPv6 address
 (port 3900), allow `tcp:3900`, and use that endpoint in the nodes' S3
 settings.
 
+tailscaled sets up the tailnet address some time after the network is up. When
+a listener is on a tailnet address, the `bbraft_server` and `garage` roles
+order their unit after `tailscaled.service` and add an `ExecStartPre=` that
+waits up to 80 seconds for the address, so a reboot does not start with a
+failed bind. Moving Garage to a new address while the server still uses the
+old endpoint can log one `gc round aborted` warning; the next round runs
+normally.
+
 ### Option 3: a private network you already have
 
 A provider's private network (a VLAN or vRack with RFC 1918 addresses) or

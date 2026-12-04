@@ -17,8 +17,9 @@ know what the agent will ask you for.
 
 - **A KVM host** for the sandboxes: Linux x86-64, Debian 13, with `/dev/kvm`,
   `/dev/vhost-vsock`, `/dev/vhost-net` and `/dev/net/tun`, systemd 254 or
-  newer and cgroup v2. One host runs the control plane, PostgreSQL and the
-  node in 0.1.0. See [node requirements](node.md#requirements).
+  newer and cgroup v2. One host can run the control plane, PostgreSQL and
+  a node; more nodes can be added later ([Adding a node](deploy.md#adding-a-node-step-by-step)).
+  See [node requirements](node.md#requirements).
 - **A machine to deploy from** (your laptop): git, [mise](https://mise.jdx.dev)
   and SSH access to the host as a sudo user.
 - **A Tailscale tailnet.** A host is reachable only over the tailnet; nothing

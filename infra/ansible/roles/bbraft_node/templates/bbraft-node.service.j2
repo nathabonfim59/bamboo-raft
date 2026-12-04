@@ -15,7 +15,9 @@
 # <service cgroup>/vms. The node process itself lives in <service>/supervisor.
 [Unit]
 Description=bbraft node agent
-After=network-online.target
+# After= only orders: garage.service (the object store, when it runs on this
+# host) starts first, and nothing is pulled in where it does not exist.
+After=network-online.target garage.service
 Wants=network-online.target
 RequiresMountsFor={{ bbraft_node_data_dir | bbraft_node_systemd_unit_quote }} {{ bbraft_node_image_dir | bbraft_node_systemd_unit_quote }}
 

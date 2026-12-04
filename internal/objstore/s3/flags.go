@@ -1,7 +1,8 @@
 // Object-store flags shared by every binary (-s3.*), each with a
 // BBRAFT_S3_* environment fallback. The secret access key never comes from a
 // flag value: it is read from BBRAFT_S3_SECRET_ACCESS_KEY or from a file
-// (regular, mode 0600 or stricter).
+// (regular, mode 0600 or stricter; group read is also accepted for systemd's
+// own LoadCredential= copy in $CREDENTIALS_DIRECTORY).
 package s3
 
 import (
@@ -10,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -141,7 +143,8 @@ func (f *Flags) Config(getenv func(string) (string, bool)) (cfg Config, configur
 	}
 	switch {
 	case secretFile != "":
-		secret, err := readSecretFile(secretFile)
+		credDir, _ := getenv("CREDENTIALS_DIRECTORY")
+		secret, err := readSecretFile(secretFile, credDir)
 		if err != nil {
 			errs = append(errs, err)
 		}
@@ -187,7 +190,15 @@ func envName(flagName string) string {
 // permissions. The descriptor itself is validated, not the path: O_NOFOLLOW
 // refuses a symlink swapped in after any lstat, O_NONBLOCK keeps a FIFO or
 // device from blocking the open, and the read is bounded.
-func readSecretFile(path string) (string, error) {
+//
+// The mode must be 0600 or stricter, with one exception: a file directly
+// inside credDir, the CREDENTIALS_DIRECTORY systemd sets for a unit with
+// LoadCredential=, may also be group-readable. For a unit with User=, systemd
+// grants the service user read on its private copy through a POSIX ACL, and
+// stat reports the ACL mask in the group bits, so the copy shows as 0440
+// although only the service user can read it. Group write and any bit for
+// others are refused there too.
+func readSecretFile(path, credDir string) (string, error) {
 	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
@@ -204,7 +215,11 @@ func readSecretFile(path string) (string, error) {
 	if !info.Mode().IsRegular() {
 		return "", fmt.Errorf("secret file %s is not a regular file", path)
 	}
-	if perm := info.Mode().Perm(); perm&^0o600 != 0 {
+	allowed := os.FileMode(0o600)
+	if inCredentialsDirectory(path, credDir) {
+		allowed |= 0o040
+	}
+	if perm := info.Mode().Perm(); perm&^allowed != 0 {
 		return "", fmt.Errorf("secret file %s has mode %04o; must be 0600 or stricter", path, perm)
 	}
 	if info.Size() > maxSecretBytes {
@@ -222,6 +237,16 @@ func readSecretFile(path string) (string, error) {
 		return "", fmt.Errorf("secret file %s is empty", path)
 	}
 	return secret, nil
+}
+
+// inCredentialsDirectory reports whether path names a file directly inside
+// credDir, systemd's credentials directory for this process. A relative or
+// empty credDir never matches.
+func inCredentialsDirectory(path, credDir string) bool {
+	if credDir == "" || !filepath.IsAbs(credDir) || !filepath.IsAbs(path) {
+		return false
+	}
+	return filepath.Dir(filepath.Clean(path)) == filepath.Clean(credDir)
 }
 
 // trimNewline removes one trailing newline (and its carriage return) from a

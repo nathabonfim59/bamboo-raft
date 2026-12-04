@@ -2,18 +2,22 @@
 
 `bbraft` is the command-line client for bamboo-raft. It speaks the
 `/api/v1` API and the small `/api/bbraft` extensions described
-in [api.md](api.md). Install it from a
-[release](https://github.com/nathabonfim59/bamboo-raft/releases) (packages for
-Debian, Fedora/RHEL and Arch, a universal macOS binary, Windows zips; see
-[Install the CLI](../README.md#install-the-cli)) or build it with `make build`;
-`bin/bbraft` is the binary used by the compiled tests and the examples below.
+in [api.md](api.md). Install it with the one-line installer or from a
+[release](https://github.com/nathabonfim59/bamboo-raft/releases) (see
+[Install the CLI](../README.md#install-the-cli)), or build it with
+`make build`; `bin/bbraft` is the binary used by the compiled tests and the
+examples below. New users: [Get started](get-started.md).
 
 ## Sign in
 
 ```sh
-# One installation key from your provider. The key is read from stdin and
-# stored in ~/.config/bbraft/config.json with mode 0600.
-bin/bbraft login --key-stdin
+# In a terminal: asks for the API URL and the key (not shown as you type),
+# checks them against the server and saves them in
+# ~/.config/bbraft/config.json with mode 0600.
+bin/bbraft login
+
+# Scripts and agents: the key on stdin.
+bin/bbraft login --api-url https://bbraft.example.ts.net --key-stdin <api-key
 
 # Or select the endpoint and key explicitly. BBRAFT_API_URL and
 # BBRAFT_API_KEY override the saved configuration; --api-url overrides the URL again.
@@ -101,7 +105,7 @@ invalid usage. Cancellation is transport-specific: a foreground `exec`
 
 | Command | Purpose |
 |---|---|
-| `login --key-stdin` | Verify and save an API key. |
+| `login [--key-stdin]` | Verify and save the API URL and key: asked in a terminal, or the key read from stdin. |
 | `new [--type small\|default\|large\|xlarge] [--ttl N] [--name NAME] [--from NAME\|CODE] [--fail-fast]` | Create a sandbox, or restore a saved snapshot or share code (`bsh_...`). |
 | `new --from NAME\|CODE --count N [...]` | Create `N` sandboxes (`1` to `1000`) from a saved snapshot or share code in one batch and print each id without waiting; cannot be combined with `--fail-fast`. |
 | `list [--all] [--json]` | List owner-scoped sandboxes. |

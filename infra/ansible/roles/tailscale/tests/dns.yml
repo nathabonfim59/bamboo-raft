@@ -1,0 +1,12 @@
+# tasks/dns.yml alone, on the controller. run.sh points
+# tailscale_resolved_stub_path at a missing file to play a host without
+# systemd-resolved, and puts fake tailscale and resolvectl on PATH that
+# record any call.
+- name: Tailscale DNS on a host without systemd-resolved
+  hosts: localhost
+  gather_facts: false
+  tasks:
+    - name: Run the role's DNS tasks
+      ansible.builtin.include_role:
+        name: tailscale
+        tasks_from: dns

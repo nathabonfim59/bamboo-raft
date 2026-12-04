@@ -1,0 +1,19 @@
+# tasks/version.yml alone, on the controller, with a fake dpkg-query on PATH
+# (run.sh) that reports TAILSCALE_TEST_INSTALLED. Asserts tailscale_keep_newer
+# against the `want` extra variable.
+- name: Tailscale version against the pin
+  hosts: localhost
+  gather_facts: false
+  vars:
+    tailscale_version: "1.104.5"
+  tasks:
+    - name: Run the role's version tasks
+      ansible.builtin.include_role:
+        name: tailscale
+        tasks_from: version
+
+    - name: Check the decision
+      ansible.builtin.assert:
+        that:
+          - (tailscale_keep_newer | bool) == (want | bool)
+        fail_msg: "installed '{{ tailscale_installed_version.stdout }}': keep_newer={{ tailscale_keep_newer }}, want {{ want }}"

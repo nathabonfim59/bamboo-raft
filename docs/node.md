@@ -36,7 +36,10 @@ host needs:
   supported in Phase 1.
 - A CPU that supports the fixed `Haswell-noTSX` model; another fixed named
   model may be configured, but `host` and `max` are rejected because they
-  tie a VM to one machine. Nested virtualization is exposed to guests on
+  tie a VM to one machine. Some AMD Zen CPUs (Zen 3 laptop and client parts)
+  lack its PCID: `/proc/cpuinfo` shows `invpcid` but no `pcid`. Such a host
+  needs `-node.cpu-features=-pcid` (role: `bbraft_node_cpu_features:
+  ["-pcid"]`); the startup error names the toggle. Nested virtualization is exposed to guests on
   Intel hosts only; see `-node.cpu-nested`.
 - `net.ipv4.ip_forward=1`: the node creates the bridge and TAPs, owns its
   nftables tables and NATs guest egress. It verifies IPv4 forwarding at
@@ -88,7 +91,9 @@ role to `/etc/bbraft-node-v1/s3.env` and
 `/etc/bbraft-node-v1/s3-secret-access-key` with `no_log`). In both modes the
 unit loads non-secret settings with `EnvironmentFile=`, reads the secret
 through `LoadCredential=s3-secret-access-key:<secret file>` (systemd exposes
-a `0400` service-owned copy under `%d`) and sets
+a private copy under `%d`: `0400` for the root node; `0440` through an ACL
+for a unit with a non-root `User=`, which the check accepts only inside
+systemd's `CREDENTIALS_DIRECTORY`) and sets
 `Environment=BBRAFT_S3_SECRET_ACCESS_KEY_FILE=%d/s3-secret-access-key` after
 `EnvironmentFile=`, so the secret never appears in an environment file, the
 unit or a log. When S3 is enabled, the unit also renders
@@ -99,7 +104,9 @@ unit or a log. When S3 is enabled, the unit also renders
 Every flag has a `BBRAFT_*` fallback: dots and dashes become underscores,
 upper-cased (`-node.data-dir` ⇄ `BBRAFT_NODE_DATA_DIR`). An explicit flag
 always wins; a malformed numeric or duration env value is a startup error
-unless the matching flag is set.
+unless the matching flag is set. `bbraft-node -version`, alone on the command
+line, prints the version and exits (so do `bbraft-server` and
+`bbraft-guest`); it reads no flag or environment.
 
 | Flag | Env | Default | Meaning |
 |---|---|---|---|
@@ -189,7 +196,11 @@ operator did not request explicitly, the node appends `-<name>` for each,
 logs a `WARN` naming them (`dropped=vmx-apicv-register,...`) and probes
 once more. Guests keep nested virtualization, only without those
 accelerations. A missing feature of the fixed model itself (for example
-`pcid`) is never dropped: the node stops, as before. The resulting toggles
+`pcid`) is never dropped: the node stops, and its error names the features
+and the `-node.cpu-features` toggle that runs without them (`-pcid`). Setting
+it is the operator's choice: guests on that node then see the model without
+the feature, which matters to nothing that moves by disk (resume, fork), only
+to software that checks for it. The resulting toggles
 are used for every VM this node process launches.
 
 `-node.cpu-allow-host` is a dev/test-only opt-in for test runs that must
@@ -273,6 +284,14 @@ That node runs about 7 `small` or 3 `default` sandboxes at a time.
   the kernel's OOM killer picks a QEMU. Keep `memory_overcommit` at `1` where
   sandboxes run memory-heavy jobs (builds, tests with databases), or give the
   host more RAM.
+- **Size swap with `memory_overcommit`.** Swap is what absorbs the promise
+  beyond RAM before the OOM killer acts, and capacity does not count it.
+  Give the host at least `MemTotal * (memory_overcommit - 1)` of swap: about
+  10 GiB for the 20 GiB example above (28 GiB promised), 16 GiB for a 32 GiB
+  host at `1.5`. The install stick lays out a fixed 4 GiB swap partition, and
+  the `swap` role only sets priorities on existing swap, so add a swap file
+  on such a node before raising the ratio. Busy guests in swap are slow; the
+  point is to survive a burst, not to run in it.
 - **Disk overcommit bets on usage.** With ratio `4`, the data filesystem
   fills before admission refuses anything if guests write more than about a
   quarter of their logical size on average (large builds, container images,

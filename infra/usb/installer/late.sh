@@ -1,8 +1,9 @@
 #!/bin/sh
 # preseed/late_command (debian-installer, busybox sh; the new system is at
-# /target): SSH access for `debian`, the pinned Tailscale package, the
-# first-boot service that joins the tailnet, and then the stick's slot is
-# consumed: its auth key is deleted and nodes/<host>/installed written.
+# /target): the slot's name as the hostname, SSH access for `debian`, the
+# pinned Tailscale package, the first-boot service that joins the tailnet,
+# and then the stick's slot is consumed: its auth key is deleted and
+# nodes/<host>/installed written.
 
 set -u
 
@@ -23,10 +24,19 @@ fail() {
 	exit 1
 }
 
-[ -s "$state/host" ] || fail "no node slot (early.sh did not run)"
+# early.sh writes host last, and only when its check passed in this boot.
+[ -s "$state/host" ] || fail "no checked node slot (the check before partitioning did not pass in this installer run)"
 host=$(cat "$state/host")
+echo "$host" | grep -Eq '^[a-z0-9]([a-z0-9-]*[a-z0-9])?$' || fail "bad slot name '$host'"
 # shellcheck disable=SC1091
 . /bbraft/tailscale.env
+
+# --- Hostname: the slot's name -------------------------------------------
+# The installer used a placeholder (preseed.cfg), never a name from DHCP.
+printf '%s\n' "$host" >/target/etc/hostname
+sed -i '/^127\.0\.1\.1[[:space:]]/d' /target/etc/hosts
+printf '127.0.1.1\t%s\n' "$host" >>/target/etc/hosts
+[ ! -f /target/etc/mailname ] || printf '%s\n' "$host" >/target/etc/mailname
 
 # --- SSH, sudo -----------------------------------------------------------
 install -d -m 0700 /target/home/debian/.ssh
@@ -66,6 +76,15 @@ sed -i 's/^deb cdrom:/# deb cdrom:/' /target/etc/apt/sources.list
 in-target apt-get update || fail "apt-get update failed (Tailscale repository or Debian mirror unreachable?)"
 in-target apt-get install -y "tailscale=$TAILSCALE_VERSION" || fail "install tailscale=$TAILSCALE_VERSION"
 in-target apt-mark hold tailscale || fail "hold tailscale"
+
+# --- systemd-resolved ----------------------------------------------------
+# The tailscale and hardening roles configure resolved, so the node has it
+# from the start. Last of the apt steps: from here /etc/resolv.conf is the
+# stub, which nothing answers until the node boots. DHCP's DNS servers reach
+# resolved through its resolvconf (dhcpcd's hook calls it).
+in-target apt-get install -y systemd-resolved || fail "install systemd-resolved"
+ln -sfn ../run/systemd/resolve/stub-resolv.conf /target/etc/resolv.conf
+in-target systemctl enable systemd-resolved.service || fail "enable systemd-resolved.service"
 
 # --- First boot: join the tailnet ----------------------------------------
 install -d -m 0700 /target/var/lib/bbraft-firstboot

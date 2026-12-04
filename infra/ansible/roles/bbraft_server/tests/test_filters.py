@@ -458,5 +458,36 @@ class PositiveIntTest(unittest.TestCase):
             FILTERS.bbraft_positive_int("\u0667\u0662\u0660\u0660")
 
 
+class TailnetAddressesTest(unittest.TestCase):
+    def test_tailnet_addresses_only(self):
+        self.assertEqual(
+            FILTERS.bbraft_tailnet_addresses(
+                [
+                    "127.0.0.1:7700",
+                    "[fd7a:115c:a1e0::1234]:7701",
+                    "100.101.102.103:7702",
+                    "[::]:7703",
+                    "0.0.0.0:7704",
+                    "203.0.113.5:7705",
+                    "100.128.0.1:7706",
+                    "node.example.ts.net:7707",
+                    "",
+                ]
+            ),
+            ["100.101.102.103", "fd7a:115c:a1e0::1234"],
+        )
+
+    def test_same_address_once_and_normalized(self):
+        self.assertEqual(
+            FILTERS.bbraft_tailnet_addresses(
+                ["[FD7A:115C:A1E0:0::1]:1", "[fd7a:115c:a1e0::1]:2"]
+            ),
+            ["fd7a:115c:a1e0::1"],
+        )
+
+    def test_none(self):
+        self.assertEqual(FILTERS.bbraft_tailnet_addresses(["127.0.0.1:7700"]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

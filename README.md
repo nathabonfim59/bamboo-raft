@@ -5,7 +5,7 @@ as a jailed QEMU/KVM virtual machine and gives agents an HTTP API and a CLI to
 create sandboxes, run commands, move files, SSH in, stop, resume and snapshot
 them.
 
-**Status: 0.3.0, several nodes.** One control plane, any number of KVM
+**Status: 0.3.1, several nodes.** One control plane, any number of KVM
 nodes, and an S3-compatible object store for snapshots. See
 [What works](#what-works) and [Not yet](#not-yet).
 
@@ -23,11 +23,32 @@ never hold platform credentials.
 
 ## Install the CLI
 
-Each [release](https://github.com/nathabonfim59/bamboo-raft/releases) carries
-the `bbraft` CLI:
+Linux and macOS:
+
+```sh
+curl -fsSL https://github.com/nathabonfim59/bamboo-raft/releases/latest/download/install.sh | sh
+```
+
+Windows (PowerShell):
+
+```powershell
+irm https://github.com/nathabonfim59/bamboo-raft/releases/latest/download/install.ps1 | iex
+```
+
+Then `bbraft login` asks for the API URL and key your admin gave you; see
+[Get started](docs/get-started.md). The installers check the download against
+the release's `checksums.txt` and put one file in place: `~/.local/bin/bbraft`
+(`/usr/local/bin` as root; `--dir` and `--version X.Y.Z` after `sh -s --`), or
+`%LOCALAPPDATA%\Programs\bbraft\bbraft.exe`, added to your PATH. Read them
+first if you prefer: they are short, in
+[scripts/install](scripts/install/install.sh). They need v0.3.1 or later.
+
+Or pick a file from a
+[release](https://github.com/nathabonfim59/bamboo-raft/releases) yourself:
 
 | platform | file |
 |---|---|
+| Linux, any distribution | `bbraft_<version>_linux_amd64.tar.gz`, `_arm64.tar.gz`: one static binary |
 | Debian, Ubuntu | `bbraft_<version>_amd64.deb`, `_arm64.deb`: `sudo apt install ./bbraft_*.deb` |
 | Fedora, RHEL | `bbraft-<version>-1.x86_64.rpm`, `.aarch64.rpm`: `sudo dnf install ./bbraft-*.rpm` |
 | Arch Linux | `bbraft-<version>-1-x86_64.pkg.tar.zst`, `-aarch64`: `sudo pacman -U bbraft-*.pkg.tar.zst` |
@@ -69,7 +90,7 @@ built from the Markdown below, read in place:
   node in Hyper-V
 - [infra/](infra/README.md): Ansible roles for hosts
 - [infra/usb/](infra/usb/README.md): the install stick, Debian 13 on a new
-  node and onto the tailnet with no typing beyond its name
+  node and onto the tailnet with no typing (one pick from a list when the stick holds several nodes)
 - [docs/e2e-smoke.md](docs/e2e-smoke.md): end-to-end tests
 
 ## What works

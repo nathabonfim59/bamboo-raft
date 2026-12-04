@@ -1,0 +1,26 @@
+- name: Render the unit ({{ garage_case.name }})
+  ansible.builtin.template:
+    src: "{{ playbook_dir }}/../templates/garage.service.j2"
+    dest: "{{ garage_test_dir.path }}/garage.service"
+    mode: "0644"
+  vars:
+    garage_s3_bind: "{{ garage_case.binds[0] }}"
+    garage_rpc_bind: "{{ garage_case.binds[1] }}"
+    garage_admin_bind: "{{ garage_case.binds[2] }}"
+
+- name: Read the unit ({{ garage_case.name }})
+  ansible.builtin.slurp:
+    src: "{{ garage_test_dir.path }}/garage.service"
+  register: garage_test_unit
+
+- name: Check the waits ({{ garage_case.name }})
+  ansible.builtin.assert:
+    that:
+      - garage_test_waits == garage_case.want
+      - ('tailscaled.service' in garage_test_content) == (garage_case.want | length > 0)
+      - "'ExecStart=/usr/local/bin/garage -c /etc/garage.toml server' in garage_test_content"
+    fail_msg: "{{ garage_case.name }}: waits {{ garage_test_waits }}, want {{ garage_case.want }}"
+    quiet: true
+  vars:
+    garage_test_content: "{{ garage_test_unit.content | b64decode }}"
+    garage_test_waits: "{{ garage_test_content | regex_findall('ExecStartPre=.* addr show to ([0-9a-f:.]+) ') }}"

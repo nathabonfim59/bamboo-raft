@@ -3,7 +3,9 @@ Type: error
 Description: bamboo-raft: install stopped
  ${MESSAGE}
  .
- No disk was changed. Fix the stick (BBRAFT-CFG partition) and start again.
+ No disk was changed, and the install cannot go on from here. Fix the
+ stick (BBRAFT-CFG partition) if needed, then restart the machine
+ (Ctrl+Alt+Del) and boot the stick again.
 
 Template: bbraft/late-error
 Type: error
@@ -13,3 +15,10 @@ Description: bamboo-raft: setup after the install failed
  Debian is installed, but the node is not ready: its slot on the stick may
  not be consumed yet. Switch to the log (Alt+F4) for details, fix the cause
  and install again.
+
+Template: bbraft/slot
+Type: select
+Choices: ${CHOICES}
+Description: bamboo-raft: which node is this machine?
+ The stick has an unused slot for each of these nodes. The one you pick
+ names this machine and gives it that slot's Tailscale key.

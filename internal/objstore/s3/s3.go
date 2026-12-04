@@ -50,6 +50,10 @@ const (
 	maxErrorBody = 64 << 10
 	// defaultRetryBase is the first backoff step; it doubles per attempt.
 	defaultRetryBase = 100 * time.Millisecond
+	// defaultStartupWait bounds how long New keeps probing a store it cannot
+	// reach: at boot the store (Garage on a tailnet address, say) may come up
+	// after the process that uses it.
+	defaultStartupWait = 60 * time.Second
 	// maxPresignExpiry is S3's limit for presigned URLs.
 	maxPresignExpiry = 7 * 24 * time.Hour
 )
@@ -110,9 +114,10 @@ type Store struct {
 	endpoint    url.URL
 	virtualHost bool
 
-	// now and retryBase are overridable in tests.
-	now       func() time.Time
-	retryBase time.Duration
+	// now, retryBase and startupWait are overridable in tests.
+	now         func() time.Time
+	retryBase   time.Duration
+	startupWait time.Duration
 
 	// conditionalUnsupported records that the service rejected
 	// If-None-Match: * at least once; later puts use HEAD then PUT.
@@ -126,7 +131,9 @@ func (s *Store) Config() Config { return s.cfg }
 var _ objstore.Store = (*Store)(nil)
 
 // New checks the configuration, connects and (with CreateBucket) creates
-// the bucket.
+// the bucket. A store that cannot be reached (no connection, or a 5xx or 429
+// answer) is probed again for up to a minute before New gives up; a refusal
+// (no bucket, access denied) fails at once.
 func New(ctx context.Context, cfg Config) (*Store, error) {
 	s, err := newStore(cfg, nil)
 	if err != nil {
@@ -137,7 +144,7 @@ func New(ctx context.Context, cfg Config) (*Store, error) {
 			return nil, err
 		}
 	}
-	if err := s.probeBucket(ctx); err != nil {
+	if err := s.probeBucketUntilReachable(ctx); err != nil {
 		return nil, err
 	}
 	return s, nil
@@ -166,6 +173,7 @@ func newStore(cfg Config, client *http.Client) (*Store, error) {
 		virtualHost: virtualHost,
 		now:         time.Now,
 		retryBase:   defaultRetryBase,
+		startupWait: defaultStartupWait,
 	}, nil
 }
 
@@ -898,31 +906,50 @@ type createBucketConfiguration struct {
 	LocationConstraint string   `xml:"LocationConstraint"`
 }
 
-// probeBucket checks that the bucket exists and we may use it.
-func (s *Store) probeBucket(ctx context.Context) error {
+// probeBucketUntilReachable runs probeBucket until it gets an answer that is
+// not transient, or startupWait has passed since the first try.
+func (s *Store) probeBucketUntilReachable(ctx context.Context) error {
+	deadline := s.now().Add(s.startupWait)
+	for attempt := 1; ; attempt++ {
+		unreachable, err := s.probeBucket(ctx)
+		if err == nil || !unreachable || ctx.Err() != nil || !s.now().Before(deadline) {
+			return err
+		}
+		if s.sleepRetry(ctx, attempt) != nil {
+			return err
+		}
+	}
+}
+
+// probeBucket checks that the bucket exists and we may use it. unreachable
+// reports a failure that may pass: no connection, or a transient status.
+func (s *Store) probeBucket(ctx context.Context) (unreachable bool, err error) {
 	req, err := s.newRequest(ctx, http.MethodHead, "", nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	resp, err := s.do(ctx, req, emptyPayloadHash, false)
 	if err != nil {
-		return fmt.Errorf("s3: probe bucket %q: %w", s.cfg.Bucket, err)
+		return true, fmt.Errorf("s3: probe bucket %q: %w", s.cfg.Bucket, err)
 	}
 	defer resp.Body.Close()
+	if retryableStatus(resp.StatusCode) {
+		return true, s.apiErrorFrom("probe bucket", "", resp)
+	}
 	switch {
 	case resp.StatusCode/100 == 2:
-		return nil
+		return false, nil
 	case resp.StatusCode == http.StatusNotFound:
-		return fmt.Errorf("s3: bucket %q does not exist; create it or set s3.create-bucket", s.cfg.Bucket)
+		return false, fmt.Errorf("s3: bucket %q does not exist; create it or set s3.create-bucket", s.cfg.Bucket)
 	case resp.StatusCode == http.StatusForbidden:
-		return fmt.Errorf("s3: bucket %q: access denied; check the access key and its bucket permissions", s.cfg.Bucket)
+		return false, fmt.Errorf("s3: bucket %q: access denied; check the access key and its bucket permissions", s.cfg.Bucket)
 	case resp.StatusCode == http.StatusMovedPermanently:
 		region := resp.Header.Get("X-Amz-Bucket-Region")
 		if region != "" {
-			return fmt.Errorf("s3: bucket %q is in region %q; set s3.region to it", s.cfg.Bucket, region)
+			return false, fmt.Errorf("s3: bucket %q is in region %q; set s3.region to it", s.cfg.Bucket, region)
 		}
 	}
-	return s.apiErrorFrom("probe bucket", "", resp)
+	return false, s.apiErrorFrom("probe bucket", "", resp)
 }
 
 // List implements objstore.Store.

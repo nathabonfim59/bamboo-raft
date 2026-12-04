@@ -1,0 +1,27 @@
+# Imported by main.yml; tests/run.sh runs it alone. Sets tailscale_keep_newer.
+#
+# tailscale_version is a minimum: a newer package (installed by hand, or by a
+# run with a newer pin) stays, since apt would refuse the downgrade, and a
+# forced one would restart tailscaled under the SSH session.
+
+- name: Read the installed Tailscale version
+  ansible.builtin.command:
+    argv: [dpkg-query, -W, "-f=${Version}", tailscale]
+  register: tailscale_installed_version
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Is the installed Tailscale newer than the pin?
+  ansible.builtin.set_fact:
+    tailscale_keep_newer: >-
+      {{ tailscale_installed_version.rc == 0
+         and tailscale_installed_version.stdout | length > 0
+         and tailscale_installed_version.stdout is version(tailscale_version, '>') }}
+
+- name: Keep a newer Tailscale than the pin
+  ansible.builtin.debug:
+    msg: >-
+      Tailscale {{ tailscale_installed_version.stdout }} is newer than the pinned
+      {{ tailscale_version }}; keeping it.
+  when: tailscale_keep_newer | bool

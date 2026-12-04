@@ -4,9 +4,12 @@
 #
 #   Windows   bbraft_<version>_windows_{amd64,arm64}.zip
 #   macOS     bbraft_<version>_macos_universal.tar.gz   (one amd64 + arm64 binary)
-#   Linux     .deb (Debian, Ubuntu), .rpm (Fedora, RHEL), .pkg.tar.zst (Arch),
+#   Linux     bbraft_<version>_linux_{amd64,arm64}.tar.gz (for install.sh),
+#             .deb (Debian, Ubuntu), .rpm (Fedora, RHEL), .pkg.tar.zst (Arch),
 #             each for x86_64 and aarch64
 #   checksums.txt
+#   install.sh, install.ps1  (scripts/install; one-line installers that read
+#             checksums.txt, so .../releases/latest/download/install.sh works)
 #
 # Try it locally without publishing:
 #   go run github.com/goreleaser/goreleaser/v2@v2.20.3 release --snapshot --clean
@@ -48,6 +51,11 @@ universal_binaries:
     replace: true
 
 archives:
+  - id: linux
+    ids: [linux]
+    formats: [tar.gz]
+    name_template: "{{ .ProjectName }}_{{ .Version }}_linux_{{ .Arch }}"
+    files: [LICENSE, README.md]
   - id: windows
     ids: [windows]
     formats: [zip]
@@ -59,7 +67,7 @@ archives:
     name_template: "{{ .ProjectName }}_{{ .Version }}_macos_universal"
     files: [LICENSE, README.md]
 
-# Native packages; the Linux binaries ship only inside these.
+# Native packages for Linux, next to the tar.gz archives.
 nfpms:
   - id: linux
     ids: [linux]
@@ -85,3 +93,6 @@ changelog:
   disable: true
 release:
   mode: keep-existing
+  extra_files:
+    - glob: ./scripts/install/install.sh
+    - glob: ./scripts/install/install.ps1

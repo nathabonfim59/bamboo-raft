@@ -232,6 +232,59 @@ func TestFlagsConfigSecretFile(t *testing.T) {
 	}
 }
 
+// TestFlagsConfigSecretFileCredentialsDirectory covers the copy systemd
+// makes for LoadCredential=. For a unit with User=, systemd grants the
+// service user read through a POSIX ACL, so stat reports the ACL mask in the
+// group bits and the copy shows as 0440. Group read is accepted only for a
+// file directly inside the CREDENTIALS_DIRECTORY systemd set for this
+// process; everywhere else, and for any other extra bit, 0600 still holds.
+func TestFlagsConfigSecretFileCredentialsDirectory(t *testing.T) {
+	same := func(d string) string { return d }
+	tests := []struct {
+		name    string
+		perm    os.FileMode
+		credDir func(secretDir string) string // CREDENTIALS_DIRECTORY; "" leaves it unset
+		wantErr string
+	}{
+		{name: "0440 in credentials directory accepted", perm: 0o440, credDir: same},
+		{name: "0440 with trailing slash on the directory accepted", perm: 0o440, credDir: func(d string) string { return d + "/" }},
+		{name: "0400 in credentials directory accepted", perm: 0o400, credDir: same},
+		{name: "0440 without credentials directory refused", perm: 0o440, credDir: func(string) string { return "" }, wantErr: "0600 or stricter"},
+		{name: "0440 in another directory refused", perm: 0o440, credDir: func(string) string { return t.TempDir() }, wantErr: "0600 or stricter"},
+		{name: "0440 in the parent of the credentials directory refused", perm: 0o440, credDir: func(d string) string { return filepath.Join(d, "sub") }, wantErr: "0600 or stricter"},
+		{name: "0440 in a subdirectory of the credentials directory refused", perm: 0o440, credDir: filepath.Dir, wantErr: "0600 or stricter"},
+		{name: "relative credentials directory ignored", perm: 0o440, credDir: func(string) string { return "." }, wantErr: "0600 or stricter"},
+		{name: "group write in credentials directory refused", perm: 0o460, credDir: same, wantErr: "0600 or stricter"},
+		{name: "world read in credentials directory refused", perm: 0o444, credDir: same, wantErr: "0600 or stricter"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := writeSecret(t, testSecret, tt.perm)
+			env := map[string]string{}
+			if d := tt.credDir(filepath.Dir(path)); d != "" {
+				env["CREDENTIALS_DIRECTORY"] = d
+			}
+			f := flagsFrom(t, "-s3.bucket=b", "-s3.access-key-id="+testAccessKeyID, "-s3.secret-access-key-file="+path)
+			cfg, configured, err := f.Config(lookupEnv(env))
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("Config error = %v, want one containing %q", err, tt.wantErr)
+				}
+				if strings.Contains(err.Error(), testSecret) {
+					t.Errorf("error leaks the secret: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Config: %v", err)
+			}
+			if !configured || cfg.SecretAccessKey != testSecret {
+				t.Errorf("configured = %t, secret = %s", configured, cfg)
+			}
+		})
+	}
+}
+
 // TestFlagsConfigSecretFileEnvironment covers the secret file path from the
 // environment and the flag's precedence over it.
 func TestFlagsConfigSecretFileEnvironment(t *testing.T) {

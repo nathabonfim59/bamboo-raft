@@ -36,6 +36,10 @@ func main() {
 	if guest.FileHelperRequested() {
 		os.Exit(guest.FileHelperMain())
 	}
+	if version.Requested(os.Args[1:]) {
+		fmt.Println("bbraft-guest", version.Version)
+		return
+	}
 	if err := run(os.Args[1:], os.Stderr); err != nil {
 		fmt.Fprintln(os.Stderr, "bbraft-guest:", err)
 		os.Exit(1)

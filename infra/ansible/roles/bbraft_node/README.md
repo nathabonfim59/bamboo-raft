@@ -160,9 +160,11 @@ Environment=BBRAFT_S3_SECRET_ACCESS_KEY_FILE=%d/s3-secret-access-key
 
 `Environment=` comes after `EnvironmentFile=` so the credential path wins.
 systemd copies the secret to the unit's credential directory as a `0400`
-file owned by the service, which is the only form the node's
+file owned by the service (root), which the node's
 `BBRAFT_S3_SECRET_ACCESS_KEY_FILE` opens: a regular file, mode `0600` or
-stricter, no symlink. No secret value is ever placed in an environment file,
+stricter, no symlink. (A unit with a non-root `User=` gets its copy as `0440`,
+read granted through an ACL; the check accepts that only inside the
+`CREDENTIALS_DIRECTORY` systemd sets for the service.) No secret value is ever placed in an environment file,
 the unit, or a log.
 
 `bbraft_node_chunk_cache_bytes` (default `8589934592`, 8 GiB; binary default)
@@ -218,8 +220,14 @@ none of these directives or the flag, keeping Phase 1's unit unchanged.
 
 `bbraft_node_cpu_features` (default `[]`) renders `-node.cpu-features` as a
 comma-joined list of `+name`/`-name` QEMU feature toggles; `vmx`/`svm` are
-refused (they belong to `bbraft_node_cpu_nested`). It is rarely needed: the
-node already turns off nested VMX features the host lacks.
+refused (they belong to `bbraft_node_cpu_nested`). The node already turns off
+nested VMX features the host lacks, but never a feature of the model itself.
+The common case is **AMD Zen hosts without PCID** (some Zen 3 laptop and
+client CPUs: `/proc/cpuinfo` lists `invpcid` but not `pcid`). The node then
+stops at startup with `host doesn't support requested feature:
+CPUID.01H:ECX.pcid` and names the toggle; set
+`bbraft_node_cpu_features: ["-pcid"]`. Guests run without PCID, which only
+costs some TLB-flush speed.
 
 Quote `on` and `off` in YAML (`bbraft_node_cpu_nested: "on"`); unquoted YAML
 1.1 booleans are rejected because the binary flag expects the literal strings.

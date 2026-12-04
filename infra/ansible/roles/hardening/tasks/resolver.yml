@@ -1,0 +1,30 @@
+# Imported by main.yml; tests/run.sh runs it alone.
+
+- name: Does the host run systemd-resolved?
+  ansible.builtin.stat:
+    path: "{{ hardening_resolved_stub_path }}"
+  register: hardening_resolved_stub
+
+- name: Turn off resolved's LLMNR and mDNS responders
+  when: hardening_resolved_stub.stat.exists
+  block:
+    - name: Create the resolved drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/resolved.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Turn off the LLMNR and mDNS responders
+      ansible.builtin.copy:
+        dest: /etc/systemd/resolved.conf.d/bbraft.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # Managed by bamboo-raft infra/ansible (role hardening).
+          [Resolve]
+          LLMNR=no
+          MulticastDNS=no
+      notify: Restart systemd-resolved

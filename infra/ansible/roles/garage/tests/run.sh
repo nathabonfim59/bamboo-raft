@@ -24,6 +24,11 @@ play() {
 
 echo "== syntax check =="
 play "$here/render.yml" --syntax-check
+play "$here/unit.yml" --syntax-check
+
+echo "== unit: tailnet binds wait for tailscaled =="
+play "$here/unit.yml" >/dev/null
+echo "ok: tailnet binds start after tailscaled and wait for their addresses"
 
 echo "== credential render =="
 play "$here/render.yml"

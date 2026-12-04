@@ -63,3 +63,37 @@ func NestedFallback(option CPUOption, probeErr error) (toggles, dropped []string
 	}
 	return toggles, missing, true
 }
+
+// MissingFeaturesHint returns a sentence for a failed probe of option that
+// names the features this host lacks and how to run without them, or "" when
+// the failure names none. The node never drops a base-model feature by
+// itself (the fixed model stays honest); the operator decides, for example
+// -pcid on AMD Zen hosts that have no PCID. Features the operator requested
+// with "+" are named as such: dropping them is a configuration change.
+func MissingFeaturesHint(option CPUOption, probeErr error) string {
+	if probeErr == nil {
+		return ""
+	}
+	missing := MissingCPUFeatures(probeErr.Error())
+	if len(missing) == 0 {
+		return ""
+	}
+	var toggles, requested []string
+	for _, name := range missing {
+		if slices.Contains(option.Features, "+"+name) {
+			requested = append(requested, name)
+			continue
+		}
+		toggles = append(toggles, "-"+name)
+	}
+	var b strings.Builder
+	b.WriteString("this host lacks " + strings.Join(missing, ", ") + " of " + option.Model)
+	if len(toggles) > 0 {
+		b.WriteString("; to run guests without them, add " + strings.Join(toggles, ",") +
+			" to -node.cpu-features (BBRAFT_NODE_CPU_FEATURES; role: bbraft_node_cpu_features), or choose another -node.cpu-model")
+	}
+	if len(requested) > 0 {
+		b.WriteString("; " + strings.Join(requested, ", ") + " requested with + in -node.cpu-features")
+	}
+	return b.String()
+}

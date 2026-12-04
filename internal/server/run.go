@@ -198,8 +198,9 @@ func (o Options) storeOpener(cfg *config.Config) StoreOpener {
 
 // openObjectStore resolves the installation's object store: an injected store
 // wins, no configured bucket means Phase 1 mode (nil), and otherwise it
-// connects to the configured S3 bucket. A failed connection fails start-up;
-// the error never carries credentials.
+// connects to the configured S3 bucket. A store that cannot be reached is
+// retried for up to a minute (s3.New), then fails start-up; a refusal fails
+// at once. The error never carries credentials.
 func openObjectStore(ctx context.Context, cfg *config.Config, injected objstore.Store) (objstore.Store, error) {
 	if injected != nil {
 		return injected, nil

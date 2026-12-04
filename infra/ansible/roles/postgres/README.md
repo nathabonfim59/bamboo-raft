@@ -13,17 +13,13 @@ The role is not wired into `site.yml` yet: the shared playbook, inventory and
 
 `tasks/main.yml` and `tasks/database.yml` use
 `community.postgresql.postgresql_query`, `postgresql_user` and
-`postgresql_db`. That collection is not in the shared `requirements.yml`, so
-install the role-local file into the same `.collections` directory:
+`postgresql_db`. The shared `infra/ansible/requirements.yml` pins it (5.1.1,
+tested on ansible-core 2.22.0), so the usual install covers it:
 
 ```sh
 cd infra/ansible
-mise exec -- ansible-galaxy collection install -r roles/postgres/requirements.yml
+mise exec -- ansible-galaxy collection install -r requirements.yml
 ```
-
-Syntax-checked with `community.postgresql` 5.1.1 on ansible-core 2.22.0. The
-role-local `requirements.yml` pins that exact version; the lead can move the
-dependency into the shared `requirements.yml` when wiring the role.
 
 ## Variables
 

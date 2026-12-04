@@ -57,12 +57,16 @@
   ansible.builtin.meta: end_role
   when: ansible_check_mode and not tailscale_installed.stat.exists
 
+- name: Compare the installed Tailscale with the pin
+  ansible.builtin.import_tasks: version.yml
+
 - name: Install the pinned Tailscale version
   ansible.builtin.apt:
     name: "tailscale={{ tailscale_version }}"
     state: present
     update_cache: "{{ tailscale_repo is changed }}"
     cache_valid_time: 3600
+  when: not (tailscale_keep_newer | bool)
 
 - name: Hold Tailscale at the pinned version
   ansible.builtin.dpkg_selections:

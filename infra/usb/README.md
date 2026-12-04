@@ -1,7 +1,8 @@
 # Install stick for nodes
 
-A USB stick that installs Debian 13 on a new node with no typing beyond its
-name, and brings it onto the tailnet on first boot. From there the node is
+A USB stick that installs Debian 13 on a new node with no typing (or, with
+several nodes on one stick, one pick from a list), and brings it onto the
+tailnet on first boot. From there the node is
 an ordinary Ansible host ([infra/README.md](../README.md)).
 
 The stick has two parts:
@@ -14,15 +15,22 @@ The stick has two parts:
 
 ## What an install does
 
-1. You boot the stick and pick **Install** (or Graphical install).
-2. The installer asks for the **hostname**. Type the node's slot name: the
-   name of a folder in `nodes/`.
+1. You boot the stick and pick **Install** (or Graphical install). A stick
+   made with `--boot-timeout SECONDS` starts Graphical install by itself.
+2. The installer picks the node's **slot**, a folder in `nodes/`: the only
+   one not used yet, or the one you pick from a list when there are
+   several. To name it in advance, add `bbraft.slot=<name>` to the boot
+   line (press `e` at the boot menu). The machine is named after the slot;
+   whatever name the network's DHCP offers is ignored.
 3. Before touching any disk it checks the slot: it exists, it holds a valid
    auth key, it was not used before, `authorized_keys` holds a key, and the
    slot's `disk` (if set) exists and is not the stick. Any problem stops the
-   install with a message, and no disk is changed.
-4. If the slot names no `disk`, the installer asks which disk to use. **That
-   disk is erased** and laid out as:
+   install on a **bamboo-raft: install stopped** screen that comes back
+   until you restart the machine: no disk is changed, and there is no way
+   on to partitioning. Fix the stick, restart and boot it again.
+4. If the slot names no `disk`, the installer asks which disk to use. The
+   stick is in that list too: **don't pick it**. **The disk you pick is
+   erased** and laid out as:
 
    | Partition | Size | Mount |
    |---|---|---|
@@ -32,6 +40,8 @@ The stick has two parts:
    | ext4 | the rest | `/var/lib/bbraft` (node data and guest images) |
 
 5. It installs Debian with SSH, sudo and Python, then:
+   - names the machine after the slot, and installs systemd-resolved (the
+     `tailscale` and `hardening` roles configure it);
    - creates the user `debian` with your SSH keys, passwordless sudo and no
      password (unless the stick has `debian-password-hash`);
    - sets sshd to keys only and no root login;
@@ -47,7 +57,9 @@ The stick has two parts:
    its tailnet name and address. If the tailnet is unreachable, the service
    keeps retrying every 30 seconds.
 
-The machine must boot in **UEFI** mode.
+The machine must boot in **UEFI** mode, and the installer needs the internet
+(the Debian mirror and `pkgs.tailscale.com`) through a network with DHCP. On
+a direct cable with no DHCP server, provide DHCP, a gateway and DNS first.
 
 ## Make the stick
 
@@ -67,10 +79,11 @@ sudo infra/usb/make-stick.sh \
 |---|---|
 | `--device /dev/sdX` | the stick. It must be removable or USB; the script shows its model and serial and asks you to type the name before erasing it |
 | `--image FILE [--size 2G]` | write an image file instead (no root needed) |
-| `--authorized-keys FILE` | SSH public keys for `debian` (or add them to the stick later) |
+| `--authorized-keys FILE` | SSH public keys for `debian` (or create `authorized_keys` on the stick later: the install stops without it) |
 | `--node NAME` | create the slot `nodes/NAME/` (repeat it; or create folders later) |
 | `--tags LIST` | default Tailscale tags, `tag:bbraft` unless set |
 | `--keymap NAME` | console keyboard layout, `us` unless set |
+| `--boot-timeout SECONDS` | boot Graphical install after SECONDS without a key press. With one unused slot and a `disk` file, the install then needs no one at the console; a machine that boots the stick by mistake installs too, so use it only on a stick you keep track of |
 
 ## Fill in the stick
 
@@ -83,7 +96,8 @@ debian-password-hash     optional console password (mkpasswd -m yescrypt)
 nodes/
   node2/
     tailscale-authkey    one tskey-auth-... key (required)
-    disk                 optional: /dev/disk/by-id/... of the target disk
+    disk                 optional: /dev/disk/by-id/... of the target disk,
+                         or auto for the only disk besides the stick
     tailscale-tags       optional: tags for this node only
 ```
 
@@ -95,9 +109,12 @@ ephemeral, with a short expiry. Paste it into `nodes/<name>/tailscale-authkey`.
 (see [Tailnet policy](../README.md#tailnet-policy)); a node only the server
 talks to keeps `tag:bbraft`. The auth key must allow the same tags.
 
-**Disk.** Without `disk`, the installer lists the disks and you pick one. To
-name it in advance, boot the installer once, switch to a shell (Alt+F2) and
-run `ls -l /dev/disk/by-id/`; use the whole-disk path, not a `-part` one.
+**Disk.** Without `disk`, the installer lists the disks and you pick one.
+`auto` takes the only disk besides the stick, and stops the install if
+there are more. To name the disk exactly, use its `/dev/disk/by-id/` path
+(the whole disk, not a `-part` one). A stopped install lists the disks it
+found by id, and so does the installer's log (Alt+F4) on every run; or boot
+the installer, switch to a shell (Alt+F2) and run `ls -l /dev/disk/by-id/`.
 
 **The stick holds secrets** until each slot is used: the auth keys. Keep it
 like a key. A used slot keeps only the `installed` note; an unused key can
@@ -105,6 +122,20 @@ be revoked in the admin console at any time.
 
 To install a machine again, delete `nodes/<name>/installed` and put a new
 auth key in the slot.
+
+## Recovering a failed install
+
+**Restart the installer** (Ctrl+Alt+Del) and boot the stick again. Don't try
+to fix the installer from its shell: `debconf-set` there changes the
+database but not the values the running installer already holds, and the
+check before partitioning runs only once per boot. To look at the stick by
+hand from the installer shell (Alt+F2), mount it as FAT:
+`mount -t vfat /dev/sdX3 /mnt` (`ls -l /dev/disk/by-label/` shows which
+partition is `BBRAFT-CFG`).
+
+If an install stopped after Debian was installed (a **setup after the install
+failed** screen), the slot may already be consumed; check for
+`nodes/<name>/installed` and the auth key on the stick before trying again.
 
 ## After the install
 
@@ -134,7 +165,9 @@ Then add the node's token to the server
 ISO, installs a UEFI QEMU VM from it with a fake auth key, boots the result
 and checks SSH, sudo, sshd, the mounts, the pinned Tailscale and the
 first-boot attempt, then checks that a second install on the used slot
-stops before touching the disk. It needs root, `/dev/kvm` and internet on
+stops for good before touching the disk, and that a slot with no `disk`
+asks for one. [`test/early-test.sh`](test/early-test.sh) checks the slot
+rules of the check before partitioning in a second, without a VM. It needs root, `/dev/kvm` and internet on
 a throwaway Debian VM:
 
 ```sh

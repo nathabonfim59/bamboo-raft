@@ -102,7 +102,7 @@ export default defineConfig({
     logo: { light: '/lockup-light.svg', dark: '/lockup-dark.svg', alt: 'bamboo-raft' },
     siteTitle: false,
     nav: [
-      { text: 'Docs', link: '/server', activeMatch: '^/(agent-install|deploy|server|node|guest-image|windows|infra|cli|api$|e2e)' },
+      { text: 'Docs', link: '/server', activeMatch: '^/(get-started|agent-install|accounts|deploy|server|node|guest-image|windows|infra|cli|api$|e2e)' },
       { text: 'API reference', link: '/api-reference/http/', activeMatch: '^/api-reference/' },
       { text: 'Releases', link: `${repositoryUrl}/releases` },
     ],
@@ -114,6 +114,7 @@ export default defineConfig({
           { text: 'Control plane', link: '/server' },
           { text: 'KVM node', link: '/node' },
           { text: 'Several nodes', link: '/deploy' },
+          { text: 'Accounts and API keys', link: '/accounts' },
           { text: 'Guest image', link: '/guest-image' },
           { text: 'Hyper-V dev node', link: '/windows-hyperv-node' },
         ],
@@ -131,6 +132,7 @@ export default defineConfig({
       {
         text: 'Use it',
         items: [
+          { text: 'Get started', link: '/get-started' },
           { text: 'CLI', link: '/cli' },
           { text: 'API behavior', link: '/api' },
         ],

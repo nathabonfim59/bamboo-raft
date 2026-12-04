@@ -1,7 +1,10 @@
 # Tailscale: the only way to reach a bamboo-raft host once the hardening
 # role closes the public interface.
 
-# Pinned package version from pkgs.tailscale.com/stable (Debian trixie).
+# Pinned package version from pkgs.tailscale.com/stable (Debian trixie): the
+# minimum. A host with an older or no Tailscale gets this version; a newer
+# one installed by hand is kept (never downgraded: tailscaled carries the
+# SSH session the role runs over) and held where it is.
 tailscale_version: "1.104.5"
 
 # Controller path to a file holding one tagged, pre-approved, single-use auth
@@ -38,8 +41,12 @@ tailscale_keyring_sha256: 3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6
 
 # --- DNS (tag tailscale_dns) ------------------------------------------------
 # Make Tailscale's resolver the host's primary DNS server for every name
-# (tasks/dns.yml). false removes the drop-in again.
+# (tasks/dns.yml). Needs systemd-resolved. false removes the drop-in again,
+# and on a host without systemd-resolved leaves DNS alone entirely.
 tailscale_dns_primary: true
 tailscale_dns_servers: ["100.100.100.100"]
 # Names that must resolve afterwards; the role adds the host's tailnet name.
 tailscale_dns_check_names: [deb.debian.org, pkgs.tailscale.com]
+# systemd-resolved's stub file, which tells the role resolved is running.
+# Changed only by the role's tests.
+tailscale_resolved_stub_path: /run/systemd/resolve/stub-resolv.conf

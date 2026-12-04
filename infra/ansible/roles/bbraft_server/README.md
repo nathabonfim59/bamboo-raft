@@ -181,9 +181,15 @@ Environment=BBRAFT_S3_SECRET_ACCESS_KEY_FILE=%d/s3-secret-access-key
 ```
 
 systemd reads the environment file and the source secret as root, then hands
-the service a private `0400` copy of the secret under `%d`; the binary's
-`-s3.secret-access-key-file` check accepts that mode. The secret value never
-appears in `ExecStart`, the environment file or the unit.
+the service a private copy of the secret under `%d`. Because the unit runs
+with `User=bbraft-server`, systemd grants that user read through a POSIX ACL,
+so `stat` shows the copy as `0440` (the group bits are the ACL mask); a chmod
+on the host cannot change it, since systemd recreates the copy on every
+start. The binary's `-s3.secret-access-key-file` check accepts group read
+only for a file directly inside the `CREDENTIALS_DIRECTORY` systemd sets for
+the service, and still refuses group write and any bit for others; anywhere
+else it requires `0600` or stricter. The secret value never appears in
+`ExecStart`, the environment file or the unit.
 
 systemd does **not** unquote `EnvironmentFile=` or `LoadCredential=`: a quoted
 path is logged as `path is not absolute, ignoring` or `Credential source ...
