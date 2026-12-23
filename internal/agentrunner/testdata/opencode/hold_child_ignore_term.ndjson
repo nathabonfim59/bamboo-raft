@@ -1,0 +1,5 @@
+# hand-written: a turn that never ends, with a child that ignores SIGTERM.
+#child-ignore-term
+{"type":"step-start","sessionID":"ses_h7","part":{"id":"prt_s","sessionID":"ses_h7","messageID":"msg_h7","type":"step-start"}}
+{"type":"text","sessionID":"ses_h7","part":{"id":"prt_7","sessionID":"ses_h7","messageID":"msg_h7","type":"text","text":"Busy"}}
+#hold

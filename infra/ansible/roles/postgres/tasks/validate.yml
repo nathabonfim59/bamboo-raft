@@ -22,6 +22,8 @@
       - postgres_cluster is string
       - postgres_cluster is match('^[A-Za-z0-9_-]+$')
       - postgres_port | postgres_positive_int <= 65535
+      - postgres_max_connections | postgres_positive_int >= 10
+      - postgres_max_connections | postgres_positive_int <= 262143
       - postgres_unix_socket is string
       - postgres_unix_socket | length > 0
       - postgres_unix_socket is not search("\\n")
@@ -29,7 +31,8 @@
     fail_msg: >-
       invalid PostgreSQL settings: user/database must be simple SQL
       identifiers, version must be 17 or newer, cluster must contain only
-      letters, digits, underscore or dash, and the port must be 1-65535
+      letters, digits, underscore or dash, the port must be 1-65535 and
+      max_connections 10-262143
     quiet: true
 
 # postgres_listen_addresses is interpolated into a single-quoted PostgreSQL

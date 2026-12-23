@@ -22,6 +22,11 @@
     # kt_s3_attempts units get an object store.
     bbraft_node_s3: "{{ kt_s3 if kt_name in kt_s3_attempts else {} }}"
     bbraft_node_s3_secret_access_key: "{{ kt_s3_secret_access_key if kt_name in kt_s3_attempts else '' }}"
+    # Likewise for the memory budget; the swap is plain on the test VM, so the
+    # attempts with a budget carry the role's explicit override.
+    bbraft_node_memory_snapshots_max: "{{ kt_memory_snapshots_max if kt_name in kt_memory_attempts else 0 }}"
+    bbraft_node_swap: plain
+    bbraft_node_allow_plain_swap: "{{ kt_name in kt_memory_attempts }}"
 
 # public: the role defaults and validate's normalized facts stay visible to
 # the template task below.
@@ -51,4 +56,6 @@
            'stageDir': '/var/lib/bbraft-kt-stage-' ~ kt_a,
            'binaryPath': bbraft_node_binary_path,
            'binarySha256': kt_binary_sha256,
+           'memory': kt_name in kt_memory_attempts,
+           'memorySnapshotsMax': (kt_memory_snapshots_max | string) if kt_name in kt_memory_attempts else '',
            'unitPath': bbraft_node_unit_path}}) }}

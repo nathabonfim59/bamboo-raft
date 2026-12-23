@@ -1,0 +1,10 @@
+# hand-written: a new process resumes the thread of model_turn.jsonl (its answer names the thread's model) and answers one turn.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_m","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_m2","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_m","turn":{"id":"turn_m2","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_m2","clientId":null,"content":[{"type":"text","text":"second","text_elements":[]}]},"threadId":"thr_m","turnId":"turn_m2"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_m2","text":""},"threadId":"thr_m","turnId":"turn_m2"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_m","turnId":"turn_m2","itemId":"msg_m2","delta":"Two"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_m2","text":"Two"},"threadId":"thr_m","turnId":"turn_m2"}}
+{"method":"turn/completed","params":{"threadId":"thr_m","turn":{"id":"turn_m2","items":[],"status":"completed","error":null}}}

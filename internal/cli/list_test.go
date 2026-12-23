@@ -13,7 +13,7 @@ func TestListSendsStateFilterAndDecodesDTO(t *testing.T) {
 		if r.URL.Path != api.PathSandboxes {
 			t.Errorf("path = %q", r.URL.Path)
 		}
-		if got, want := r.URL.Query().Get("state"), "ready,cloning,idle,running"; got != want {
+		if got, want := r.URL.Query().Get("state"), "ready,idle,running"; got != want {
 			t.Errorf("state = %q, want %q", got, want)
 		}
 		if got := r.URL.Query().Get("limit"); got != "100" {
@@ -125,7 +125,7 @@ func TestListAPIURLFlagOverridesEnvironment(t *testing.T) {
 func TestListFilteredFollowsCursor(t *testing.T) {
 	var pages atomic.Int64
 	env := cliTestNew(t, func(w http.ResponseWriter, r *http.Request) {
-		if got, want := r.URL.Query().Get("state"), "ready,cloning,idle,running"; got != want {
+		if got, want := r.URL.Query().Get("state"), "ready,idle,running"; got != want {
 			t.Errorf("state = %q, want %q", got, want)
 		}
 		switch pages.Add(1) {

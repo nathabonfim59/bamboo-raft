@@ -215,6 +215,7 @@ func startHarness(t *testing.T, cfg guest.Config, home, tmp string, fz *fakeFree
 	if err != nil {
 		t.Fatalf("guest.New: %v", err)
 	}
+	guest.SkipHelperExitSleep(svc)
 	lis := bufconn.Listen(1 << 20)
 	g := grpc.NewServer()
 	svc.Register(g)

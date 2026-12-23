@@ -11,15 +11,21 @@ import (
 // gRPC and HTTP only.
 type Role string
 
-// The Phase 0.5 roles. "all" (RolesAll) selects every one in the same
-// process, using the same network clients as separate processes.
+// The server roles. "all" (RolesAll) selects every one in the same process,
+// using the same network clients as separate processes; [Load] leaves the edge
+// out of "all" when no -edge.domain is configured.
 const (
 	RoleAPI       Role = "api"       // public /api/v1 + /api/bbraft
 	RoleLifecycle Role = "lifecycle" // job queue workers, placement, reaper
 	RoleNodeHub   Role = "nodehub"   // nodelink listener + internal node gateway
+	RoleEdge      Role = "edge"      // public HTTPS names of hosted ports
+	RoleWebhooks  Role = "webhooks"  // webhook fan-out and delivery
+	RoleLogs      Role = "logs"      // command output collector, spool mover, sweeps, retention
+	RoleAIProxy   Role = "aiproxy"   // AI credentials proxy listener
 )
 
-// RolesAll is the -roles value that selects every role.
+// RolesAll is the -roles value that selects every role. [ParseRoles] leaves
+// the aiproxy role out of it; [Load] adds it when -aiproxy.listen is set.
 const RolesAll = "all"
 
 // Roles is the set of roles this process runs.
@@ -33,13 +39,13 @@ func ParseRoles(s string) (Roles, error) {
 		return nil, fmt.Errorf("config: roles must not be empty")
 	}
 	if s == RolesAll {
-		return Roles{RoleAPI: true, RoleLifecycle: true, RoleNodeHub: true}, nil
+		return Roles{RoleAPI: true, RoleLifecycle: true, RoleNodeHub: true, RoleEdge: true, RoleWebhooks: true, RoleLogs: true}, nil
 	}
 	roles := Roles{}
 	for _, name := range strings.Split(s, ",") {
 		role := Role(strings.TrimSpace(name))
 		switch role {
-		case RoleAPI, RoleLifecycle, RoleNodeHub:
+		case RoleAPI, RoleLifecycle, RoleNodeHub, RoleEdge, RoleWebhooks, RoleLogs, RoleAIProxy:
 			if roles[role] {
 				return nil, fmt.Errorf("config: duplicate role %q", name)
 			}
@@ -47,8 +53,8 @@ func ParseRoles(s string) (Roles, error) {
 		case RolesAll:
 			return nil, fmt.Errorf("config: %q cannot mix with other roles", RolesAll)
 		default:
-			return nil, fmt.Errorf("config: unknown role %q (want %s, %s, %s or %s)",
-				name, RoleAPI, RoleLifecycle, RoleNodeHub, RolesAll)
+			return nil, fmt.Errorf("config: unknown role %q (want %s, %s, %s, %s, %s, %s, %s or %s)",
+				name, RoleAPI, RoleLifecycle, RoleNodeHub, RoleEdge, RoleWebhooks, RoleLogs, RoleAIProxy, RolesAll)
 		}
 	}
 	return roles, nil

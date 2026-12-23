@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -466,10 +467,12 @@ type fakeGuestDialer struct {
 	services []*guest.Service
 	conns    []*grpc.ClientConn
 	servers  []*grpc.Server
+	// started has the id of every detached process that a guest was asked for.
+	started map[uint32]bool
 }
 
 func newFakeGuestDialer(*testing.T) *fakeGuestDialer {
-	return &fakeGuestDialer{guest: map[uint32]guestv1.GuestServer{}}
+	return &fakeGuestDialer{guest: map[uint32]guestv1.GuestServer{}, started: map[uint32]bool{}}
 }
 
 func (d *fakeGuestDialer) register(cid uint32, g guestv1.GuestServer) {
@@ -489,7 +492,10 @@ func (d *fakeGuestDialer) Dial(ctx context.Context, cid uint32) (*grpc.ClientCon
 		return nil, fmt.Errorf("test: no guest for cid %d", cid)
 	}
 	lis := bufconn.Listen(1 << 20)
-	srv := grpc.NewServer(grpc.MaxRecvMsgSize(8<<20), grpc.MaxSendMsgSize(nodelink.MaxResponseBytes))
+	// stop shuts the guest service down after its server: no handler may be
+	// left in it then, also not one whose call was cancelled.
+	srv := grpc.NewServer(grpc.MaxRecvMsgSize(8<<20), grpc.MaxSendMsgSize(nodelink.MaxResponseBytes), grpc.WaitForHandlers(true),
+		grpc.UnaryInterceptor(d.noteStart))
 	guestv1.RegisterGuestServer(srv, g)
 	d.mu.Lock()
 	d.servers = append(d.servers, srv)
@@ -516,11 +522,24 @@ func (d *fakeGuestDialer) addService(s *guest.Service) {
 	d.mu.Unlock()
 }
 
+// noteStart remembers the detached processes, for stop.
+func (d *fakeGuestDialer) noteStart(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	if r, ok := req.(*guestv1.StartProcessRequest); ok {
+		d.mu.Lock()
+		d.started[r.GetProcessId()] = true
+		d.mu.Unlock()
+	}
+	return handler(ctx, req)
+}
+
+// stop ends the guests and, as the power-off of a VM does, every process they
+// started: these guests are this host, so nothing else would end them.
 func (d *fakeGuestDialer) stop(t *testing.T) {
 	d.mu.Lock()
 	servers := slices.Clone(d.servers)
 	conns := slices.Clone(d.conns)
 	services := slices.Clone(d.services)
+	started := slices.Collect(maps.Keys(d.started))
 	d.mu.Unlock()
 	for _, c := range conns {
 		c.Close()
@@ -529,6 +548,14 @@ func (d *fakeGuestDialer) stop(t *testing.T) {
 		s.Stop()
 	}
 	for _, s := range services {
+		for _, id := range started {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_, err := s.KillProcess(ctx, &guestv1.KillProcessRequest{ProcessId: id, GraceSeconds: 1})
+			cancel()
+			if err != nil && status.Code(err) != codes.NotFound { // another guest's, or never started
+				t.Errorf("end process %d of a fake guest: %v", id, err)
+			}
+		}
 		if err := s.Shutdown(context.Background()); err != nil {
 			t.Errorf("guest Shutdown: %v", err)
 		}
@@ -548,6 +575,9 @@ type harness struct {
 	// dev/test user-networking mode. A reopened manager (stopStartReopen)
 	// reuses it so restart tests see the same durable network state.
 	net VMNetwork
+	// bootGuest starts a new in-process guest agent for a VM's launch config,
+	// as a boot or a machine reset does; a no-op with stubGuest.
+	bootGuest func(qemu.Config)
 }
 
 type harnessOptions struct {
@@ -593,7 +623,7 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 	dialer := newFakeGuestDialer(t)
 	dialer.fallback = opts.fallback
 	freezer := &countingFreezer{}
-	launcher.onStart = func(cfg qemu.Config) {
+	bootGuest := func(cfg qemu.Config) {
 		home := filepath.Join(cfg.WorkDir, "guest", "home", "user")
 		tmp := filepath.Join(cfg.WorkDir, "guest", "tmp")
 		if err := os.MkdirAll(home, 0o755); err != nil {
@@ -607,6 +637,13 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		if opts.stubGuest {
 			return
 		}
+		// A boot starts with the RAM of a new machine: the environment of
+		// the boot before is gone.
+		envDir := filepath.Join(cfg.WorkDir, "guest", "env")
+		if err := os.RemoveAll(envDir); err != nil {
+			t.Errorf("clear fake environment store: %v", err)
+			return
+		}
 		svc, err := guest.New(guest.Config{
 			Version:     "test",
 			UID:         os.Getuid(),
@@ -615,6 +652,8 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 			HomeRoot:    home,
 			TmpRoot:     tmp,
 			Freezer:     freezer,
+			EnvDir:      envDir,
+			EnvMounter:  nodeEnvPlainDir{},
 		})
 		if err != nil {
 			t.Errorf("guest.New: %v", err)
@@ -627,6 +666,7 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		}
 		dialer.register(cfg.VsockCID, registered)
 	}
+	launcher.onStart = bootGuest
 	if opts.prepare != nil {
 		opts.prepare(t, dataDir, imageDir)
 	}
@@ -691,7 +731,8 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		// The network New really ran with, so a reopened manager reconciles
 		// what this manager actually owned (a configure hook may replace the
 		// option).
-		net: cfg.Network,
+		net:       cfg.Network,
+		bootGuest: bootGuest,
 	}
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -751,11 +792,18 @@ type fakeQMPServer struct {
 	cont        int
 	contErr     error
 	startPaused bool
-	paused      bool
-	powerdown   int
+	// machines, when non-nil, replaces the query-machines reply.
+	machines []any
+	// ioError reports query-status "io-error" (a rerror=stop pause) until
+	// the first cont.
+	ioError   bool
+	paused    bool
+	powerdown int
 	// onPowerdown runs when system_powerdown arrives (under mu); StopVM
 	// tests use it to emulate a guest honoring the ACPI request.
 	onPowerdown func()
+	// powerdownErr makes QEMU refuse system_powerdown.
+	powerdownErr error
 	// reboots lists every set-action reboot value in arrival order, and
 	// resets counts system_reset commands; resetErr makes system_reset fail.
 	// order records set-action and system_reset as they arrive, so a reset
@@ -880,6 +928,9 @@ func (s *fakeQMPServer) handle(conn net.Conn) {
 		if s.p2.prelaunch && s.cont == 0 {
 			status = "prelaunch"
 		}
+		if s.ioError && s.cont == 0 {
+			status = "io-error"
+		}
 		if r, qerr, ok := s.p2.handleLocked(req.Execute, req.Arguments); ok {
 			s.mu.Unlock()
 			msg := map[string]any{"return": r, "id": req.ID}
@@ -900,6 +951,11 @@ func (s *fakeQMPServer) handle(conn net.Conn) {
 			s.powerdown++
 			if s.onPowerdown != nil {
 				s.onPowerdown()
+			}
+			if err := s.powerdownErr; err != nil {
+				s.mu.Unlock()
+				writeQMPError(conn, req.ID, err.Error())
+				continue
 			}
 		case "cont":
 			if s.contErr != nil {
@@ -923,6 +979,17 @@ func (s *fakeQMPServer) handle(conn net.Conn) {
 			result = map[string]any{"running": status == "running", "status": status}
 		case "query-cpus-fast":
 			result = []any{map[string]any{"cpu-index": 0, "thread-id": 4242, "qom-path": "/machine/unattached/device[0]"}}
+		case "query-machines":
+			result = []any{
+				map[string]any{"name": "pc-q35-9.2", "is-default": false, "cpu-max": 288},
+				map[string]any{"name": "pc-q35-10.0", "alias": "q35", "is-default": true, "cpu-max": 4096},
+				map[string]any{"name": "pc-i440fx-10.0", "alias": "pc", "cpu-max": 255},
+			}
+			s.mu.Lock()
+			if s.machines != nil {
+				result = s.machines
+			}
+			s.mu.Unlock()
 		case "query-block":
 			result = []any{map[string]any{
 				"device":    "rootdisk",

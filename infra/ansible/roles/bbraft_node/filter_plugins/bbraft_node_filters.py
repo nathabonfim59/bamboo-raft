@@ -97,13 +97,33 @@ def _parse_ip(host, addr):
     return mapped if mapped is not None else ip
 
 
-def bbraft_node_server_addr_valid(addr):
-    """Return True for a server address the node's checkServerAddr accepts."""
+def bbraft_node_server_addr_valid(addr, use_tls=False):
+    """Return True for a server address the node's checkServerAddr accepts.
+
+    With ``use_tls`` the certificate authenticates the server, so any host is
+    allowed, including DNS names and public IPs. Both modes refuse the
+    wildcard address, which names no server, and a malformed host:port. The
+    plaintext mode keeps the phase 2a rule: localhost, a loopback or a private
+    literal IP only.
+    """
+    tls = use_tls if isinstance(use_tls, bool) else str(use_tls).strip().lower() in ("1", "true", "yes")
     host = _split_host(addr)
     if host == "":
         raise ValueError(
             f"server.addr {addr!r}: a host is required; the wildcard address is not usable"
         )
+    if tls:
+        try:
+            ip = ipaddress.ip_address(host)
+        except ValueError:
+            # A DNS name: the node resolves it and the certificate must name it.
+            return True
+        mapped = getattr(ip, "ipv4_mapped", None)
+        if (mapped if mapped is not None else ip).is_unspecified:
+            raise ValueError(
+                f"server.addr {addr!r}: the wildcard address is not usable"
+            )
+        return True
     if host.lower() == "localhost":
         return True
     ip = _parse_ip(host, addr)
@@ -349,17 +369,16 @@ def bbraft_node_uint(value):
     return number
 
 
-def bbraft_node_go_duration(value):
-    """Validate a positive Go duration string and return it unchanged.
+def _go_duration_ns(value, allow_zero):
+    """Return the exact int64 nanoseconds of a Go duration string.
 
-    Accepts the units Go accepts (``ns``, ``us``, ``µs``, ``μs``, ``ms``, ``s``,
-    ``m``, ``h``) with compound and fractional forms such as ``1h30m`` and
-    ``1.5h``. The arithmetic is exact integer nanoseconds (no float rounding)
-    and the total must fit Go's int64 duration, so an oversized value cannot
-    reach ``flag.Duration`` as a silently wrapped number. Zero, sub-nanosecond
-    totals, signs, bare numbers and unknown units are rejected.
+    ``allow_zero`` accepts the two spellings Go's ``time.ParseDuration``
+    returns for zero (``0`` and ``0s``); otherwise the duration must be
+    positive, so ``0s`` cannot silently reach a flag that needs a bound.
     """
     text = str(value)
+    if allow_zero and text in ("0", "0s"):
+        return 0
     if not text or text[0] in "+-":
         raise ValueError(f"duration {text!r} must be positive")
     pos = 0
@@ -380,9 +399,107 @@ def bbraft_node_go_duration(value):
         if nanos > _MAX_INT64 - total:
             raise ValueError(f"duration {text!r} overflows int64 nanoseconds")
         total += nanos
-    if pos != len(text) or total <= 0:
+    if pos != len(text):
         raise ValueError(f"duration {text!r} must be a positive Go duration")
-    return text
+    if total <= 0:
+        raise ValueError(
+            f"duration {text!r} must be a {'non-negative' if allow_zero else 'positive'} Go duration"
+        )
+    return total
+
+
+def bbraft_node_go_duration(value):
+    """Validate a positive Go duration string and return it unchanged.
+
+    Accepts the units Go accepts (``ns``, ``us``, ``µs``, ``μs``, ``ms``, ``s``,
+    ``m``, ``h``) with compound and fractional forms such as ``1h30m`` and
+    ``1.5h``. The arithmetic is exact integer nanoseconds (no float rounding)
+    and the total must fit Go's int64 duration, so an oversized value cannot
+    reach ``flag.Duration`` as a silently wrapped number. Zero, sub-nanosecond
+    totals, signs, bare numbers and unknown units are rejected.
+    """
+    _go_duration_ns(value, allow_zero=False)
+    return str(value)
+
+
+def bbraft_node_go_duration_range(value, minimum, maximum):
+    """Validate a Go duration inside an inclusive range and return it unchanged.
+
+    The node's duration flags take a ``flag.Duration`` and each has its own
+    bounds (``-node.read-order-window`` is 0..10m, so zero is valid there).
+    Both bounds must themselves be Go durations; zero is accepted only when
+    the lower bound is zero, and the value is compared in exact nanoseconds.
+    """
+    low = _go_duration_ns(minimum, allow_zero=True)
+    high = _go_duration_ns(maximum, allow_zero=True)
+    if low > high:
+        raise ValueError(f"duration bounds {str(minimum)!r}..{str(maximum)!r} are descending")
+    total = _go_duration_ns(value, allow_zero=(low == 0))
+    if not low <= total <= high:
+        raise ValueError(
+            f"duration {str(value)!r} is outside {str(minimum)!r}..{str(maximum)!r}"
+        )
+    return str(value)
+
+
+_HEALTH_MIN_NS = _DURATION_UNIT_NS["s"]
+_HEALTH_MAX_NS = 5 * _DURATION_UNIT_NS["m"]
+
+
+def bbraft_node_health_interval_valid(value):
+    """Return True for a Go duration inside the node's 1s..5m probe window.
+
+    Mirrors the ``-node.health-interval`` bound in cmd/bbraft-node
+    (node.MinHealthInterval..MaxHealthInterval): any positive Go duration
+    between one second and five minutes inclusive, such as ``1s``, ``15s``,
+    ``90s`` or ``2m30s``.
+    """
+    nanos = _go_duration_ns(value, allow_zero=False)
+    if not _HEALTH_MIN_NS <= nanos <= _HEALTH_MAX_NS:
+        raise ValueError(f"health interval {value!r} is outside 1s..5m")
+    return True
+
+
+def _port_range_bounds(value):
+    """Return the (min, max) of an inclusive min-max port range, or raise."""
+    text = str(value)
+    match = _PORT_RANGE.fullmatch(text)
+    if not match:
+        raise ValueError(f"port range {text!r} is not an inclusive min-max range")
+    return int(match.group(1)), int(match.group(2))
+
+
+def bbraft_node_port_ranges_disjoint(a, b):
+    """Return True when two inclusive min-max port ranges share no port."""
+    a_min, a_max = _port_range_bounds(a)
+    b_min, b_max = _port_range_bounds(b)
+    return a_max < b_min or b_max < a_min
+
+
+_PORT_MARK = re.compile(r"(0[xX][0-9a-fA-F]+|[0-9]+)\Z", re.ASCII)
+
+
+def bbraft_node_port_mark_valid(value):
+    """Return True for a non-zero 32-bit port mark, decimal or 0x hex text.
+
+    Mirrors cmd/bbraft-node parsePortMark: a decimal or ``0x``/``0X`` hex
+    string (the binary's flag is a string parsed at startup), non-zero and at
+    most 0xffffffff. Non-strings, empty hex digits, signs and surrounding
+    whitespace are rejected.
+    """
+    if not isinstance(value, str) or not _PORT_MARK.fullmatch(value):
+        raise ValueError(
+            f"port mark {value!r}: want a non-zero 32-bit number, decimal or 0x hex"
+        )
+    digits, base = (value[2:], 16) if value.lower().startswith("0x") else (value, 10)
+    mark = int(digits, base)
+    if mark > 0xFFFFFFFF:
+        raise ValueError(
+            f"port mark {value!r}: want a non-zero 32-bit number, decimal or 0x hex"
+        )
+    if mark == 0:
+        raise ValueError(f"port mark {value!r} must not be zero")
+    return True
 
 
 def bbraft_node_ratio(value):
@@ -787,9 +904,13 @@ class FilterModule:
             "bbraft_node_addr_in_prefixes": bbraft_node_addr_in_prefixes,
             "bbraft_node_prefixes_overlap": bbraft_node_prefixes_overlap,
             "bbraft_node_ssh_port_range_valid": bbraft_node_ssh_port_range_valid,
+            "bbraft_node_port_ranges_disjoint": bbraft_node_port_ranges_disjoint,
+            "bbraft_node_port_mark_valid": bbraft_node_port_mark_valid,
+            "bbraft_node_health_interval_valid": bbraft_node_health_interval_valid,
             "bbraft_node_uint": bbraft_node_uint,
             "bbraft_node_ratio": bbraft_node_ratio,
             "bbraft_node_go_duration": bbraft_node_go_duration,
+            "bbraft_node_go_duration_range": bbraft_node_go_duration_range,
             "bbraft_node_byte_length": bbraft_node_byte_length,
             "bbraft_node_is_int": bbraft_node_is_int,
             "bbraft_node_mode_has": bbraft_node_mode_has,

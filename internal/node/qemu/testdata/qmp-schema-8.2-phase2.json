@@ -606,7 +606,8 @@
    "qcow2",
    "raw",
    "copy-before-write",
-   "snapshot-access"
+   "snapshot-access",
+   "nbd"
   ],
   "members": [
    {
@@ -623,6 +624,9 @@
    },
    {
     "name": "snapshot-access"
+   },
+   {
+    "name": "nbd"
    }
   ],
   "name": "27"
@@ -679,6 +683,10 @@
    {
     "case": "qcow2",
     "type": "29"
+   },
+   {
+    "case": "nbd",
+    "type": "49"
    }
   ],
   "name": "30"
@@ -1124,5 +1132,94 @@
   "name": "BLOCK_EXPORT_DELETED",
   "meta-type": "event",
   "arg-type": "48"
+ },
+ {
+  "meta-type": "object",
+  "members": [
+   {
+    "name": "server",
+    "type": "35"
+   },
+   {
+    "name": "export",
+    "type": "str",
+    "default": null
+   },
+   {
+    "name": "reconnect-delay",
+    "type": "int",
+    "default": null
+   }
+  ],
+  "name": "49"
+ },
+ {
+  "meta-type": "enum",
+  "values": [
+   "report",
+   "ignore",
+   "enospc",
+   "stop",
+   "auto"
+  ],
+  "members": [
+   {
+    "name": "report"
+   },
+   {
+    "name": "ignore"
+   },
+   {
+    "name": "enospc"
+   },
+   {
+    "name": "stop"
+   },
+   {
+    "name": "auto"
+   }
+  ],
+  "name": "50"
+ },
+ {
+  "meta-type": "object",
+  "members": [
+   {
+    "name": "job-id",
+    "type": "str",
+    "default": null
+   },
+   {
+    "name": "device",
+    "type": "str"
+   },
+   {
+    "name": "base-node",
+    "type": "str",
+    "default": null
+   },
+   {
+    "name": "backing-file",
+    "type": "str",
+    "default": null
+   },
+   {
+    "name": "speed",
+    "type": "int",
+    "default": null
+   },
+   {
+    "name": "on-error",
+    "type": "50",
+    "default": null
+   }
+  ],
+  "name": "51"
+ },
+ {
+  "name": "block-stream",
+  "meta-type": "command",
+  "arg-type": "51",
+  "ret-type": "0"
  }
 ]

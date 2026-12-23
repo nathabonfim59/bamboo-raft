@@ -1079,12 +1079,85 @@ func TestFilesUnaryResponseValidation(t *testing.T) {
 	for i := range 10001 {
 		many = append(many, fileTestInfo(fmt.Sprintf("/home/user/f%05d", i), nodev1.FileType_FILE_TYPE_REGULAR))
 	}
+	searchAnswer := func(res *nodev1.SearchFilesResponse) *fileTestStubClient {
+		return &fileTestStubClient{searchFn: func(context.Context, *nodev1.SearchFilesRequest) (*nodev1.SearchFilesResponse, error) {
+			return res, nil
+		}}
+	}
+	findAnswer := func(res *nodev1.FindInFilesResponse) *fileTestStubClient {
+		return &fileTestStubClient{findFn: func(context.Context, *nodev1.FindInFilesRequest) (*nodev1.FindInFilesResponse, error) {
+			return res, nil
+		}}
+	}
+	replaceAnswer := func(results ...*nodev1.ReplaceResult) *fileTestStubClient {
+		return &fileTestStubClient{replaceFn: func(context.Context, *nodev1.ReplaceInFilesRequest) (*nodev1.ReplaceInFilesResponse, error) {
+			return &nodev1.ReplaceInFilesResponse{Results: results}, nil
+		}}
+	}
+	manyPaths := make([]string, 0, 10001)
+	for i := range 10001 {
+		manyPaths = append(manyPaths, fmt.Sprintf("/home/user/f%05d", i))
+	}
+	manyMatches := make([]*nodev1.FindMatch, 0, 1001)
+	for range 1001 {
+		manyMatches = append(manyMatches, &nodev1.FindMatch{Path: "/home/user/a.txt", Line: 1, Content: "beta"})
+	}
+	errorLines := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = "/home/user/x: permission denied"
+		}
+		return out
+	}
 	tests := []struct {
 		name   string
 		op     string
 		client *fileTestStubClient
 		status int
 	}{
+		{"search nil", "searchFiles", searchAnswer(nil), http.StatusBadGateway},
+		{"search outside the path", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{Paths: []string{"/tmp/a.py"}}), http.StatusBadGateway},
+		{"search the path itself", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{Paths: []string{"/home/user"}}), http.StatusBadGateway},
+		{"search not canonical", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{Paths: []string{"/home/user/x/../a.py"}}), http.StatusBadGateway},
+		{"search relative", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{Paths: []string{"a.py"}}), http.StatusBadGateway},
+		{"search too many paths", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{Paths: manyPaths}), http.StatusBadGateway},
+		{"search too many errors", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{Errors: errorLines(101)}), http.StatusBadGateway},
+		{"search ok", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{
+			Paths: manyPaths[:10000], Truncated: true, Errors: errorLines(100)}), http.StatusOK},
+		{"search empty ok", "searchFiles", searchAnswer(&nodev1.SearchFilesResponse{}), http.StatusOK},
+
+		{"find nil", "findInFiles", findAnswer(nil), http.StatusBadGateway},
+		{"find nil match", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{Matches: []*nodev1.FindMatch{nil}}), http.StatusBadGateway},
+		{"find line zero", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{
+			Matches: []*nodev1.FindMatch{{Path: "/home/user/a.txt", Line: 0, Content: "x"}}}), http.StatusBadGateway},
+		{"find outside", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{
+			Matches: []*nodev1.FindMatch{{Path: "/tmp/a.txt", Line: 1, Content: "x"}}}), http.StatusBadGateway},
+		{"find long line", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{
+			Matches: []*nodev1.FindMatch{{Path: "/home/user/a.txt", Line: 1, Content: strings.Repeat("é", 501)}}}), http.StatusBadGateway},
+		{"find too many matches", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{Matches: manyMatches}), http.StatusBadGateway},
+		{"find too many errors", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{Errors: errorLines(101)}), http.StatusBadGateway},
+		{"find ok", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{
+			Matches: manyMatches[:1000], Truncated: true, Errors: errorLines(100)}), http.StatusOK},
+		{"find line of 500 characters ok", "findInFiles", findAnswer(&nodev1.FindInFilesResponse{
+			Matches: []*nodev1.FindMatch{{Path: "/home/user/a.txt", Line: 1, Content: strings.Repeat("é", 500)}}}), http.StatusOK},
+
+		{"replace no results", "replaceInFiles", replaceAnswer(), http.StatusBadGateway},
+		{"replace nil response", "replaceInFiles", &fileTestStubClient{replaceFn: func(context.Context, *nodev1.ReplaceInFilesRequest) (*nodev1.ReplaceInFilesResponse, error) {
+			return nil, nil
+		}}, http.StatusBadGateway},
+		{"replace too many results", "replaceInFiles", replaceAnswer(
+			&nodev1.ReplaceResult{Path: "a.txt", Ok: true}, &nodev1.ReplaceResult{Path: "a.txt", Ok: true}), http.StatusBadGateway},
+		{"replace nil result", "replaceInFiles", replaceAnswer(nil), http.StatusBadGateway},
+		{"replace wrong path", "replaceInFiles", replaceAnswer(&nodev1.ReplaceResult{Path: "b.txt", Ok: true}), http.StatusBadGateway},
+		{"replace ok with an error", "replaceInFiles", replaceAnswer(&nodev1.ReplaceResult{Path: "a.txt", Ok: true, Error: "failed"}), http.StatusBadGateway},
+		{"replace failed without an error", "replaceInFiles", replaceAnswer(&nodev1.ReplaceResult{Path: "a.txt"}), http.StatusBadGateway},
+		{"replace unknown error", "replaceInFiles", replaceAnswer(&nodev1.ReplaceResult{Path: "a.txt", Error: "boom"}), http.StatusBadGateway},
+		{"replace failed with replacements", "replaceInFiles", replaceAnswer(
+			&nodev1.ReplaceResult{Path: "a.txt", Error: "failed", Replacements: 2}), http.StatusBadGateway},
+		{"replace ok", "replaceInFiles", replaceAnswer(&nodev1.ReplaceResult{Path: "a.txt", Ok: true, Replacements: 3}), http.StatusOK},
+		{"replace ok without occurrence", "replaceInFiles", replaceAnswer(&nodev1.ReplaceResult{Path: "a.txt", Ok: true}), http.StatusOK},
+		{"replace per-path error", "replaceInFiles", replaceAnswer(&nodev1.ReplaceResult{Path: "a.txt", Error: "is_symlink"}), http.StatusOK},
+
 		{"delete nil", "deleteFile", &fileTestStubClient{deleteFn: func(context.Context, *nodev1.DeleteFileRequest) (*nodev1.DeleteFileResponse, error) {
 			return nil, nil
 		}}, http.StatusBadGateway},
@@ -1177,6 +1250,9 @@ func TestFilesUnaryResponseValidation(t *testing.T) {
 					"getFileInfo":        api.TypeFileInfo,
 					"createFolder":       api.TypeFolderCreated,
 					"setFilePermissions": api.TypeFilePermissionsSet,
+					"searchFiles":        api.TypeFileSearch,
+					"findInFiles":        api.TypeFileFind,
+					"replaceInFiles":     api.TypeFileReplaced,
 				}[test.op])
 				return
 			}
@@ -1366,6 +1442,30 @@ func fileTestOperationStub(op string, fn func(context.Context) (any, error)) *fi
 			}
 			return value.(*nodev1.FileInfo), nil
 		}
+	case "searchFiles":
+		client.searchFn = func(ctx context.Context, _ *nodev1.SearchFilesRequest) (*nodev1.SearchFilesResponse, error) {
+			value, err := wrapped(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return value.(*nodev1.SearchFilesResponse), nil
+		}
+	case "findInFiles":
+		client.findFn = func(ctx context.Context, _ *nodev1.FindInFilesRequest) (*nodev1.FindInFilesResponse, error) {
+			value, err := wrapped(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return value.(*nodev1.FindInFilesResponse), nil
+		}
+	case "replaceInFiles":
+		client.replaceFn = func(ctx context.Context, _ *nodev1.ReplaceInFilesRequest) (*nodev1.ReplaceInFilesResponse, error) {
+			value, err := wrapped(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return value.(*nodev1.ReplaceInFilesResponse), nil
+		}
 	}
 	return client
 }
@@ -1392,6 +1492,12 @@ func fileTestSuccessValue(op string) any {
 		return &nodev1.MoveFileResponse{Source: "/home/user/a.txt", Destination: "/home/user/b.txt"}
 	case "setFilePermissions":
 		return fileTestInfo("/home/user/a.txt", nodev1.FileType_FILE_TYPE_REGULAR)
+	case "searchFiles":
+		return &nodev1.SearchFilesResponse{Paths: []string{"/home/user/a.py"}}
+	case "findInFiles":
+		return &nodev1.FindInFilesResponse{Matches: []*nodev1.FindMatch{{Path: "/home/user/a.txt", Line: 1, Content: "beta"}}}
+	case "replaceInFiles":
+		return &nodev1.ReplaceInFilesResponse{Results: []*nodev1.ReplaceResult{{Path: "a.txt", Ok: true, Replacements: 1}}}
 	}
 	panic("unknown file operation " + op)
 }

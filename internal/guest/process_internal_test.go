@@ -13,9 +13,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/guestv1"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
@@ -233,3 +237,78 @@ type noopFreezer struct{}
 
 func (noopFreezer) Freeze() error { return nil }
 func (noopFreezer) Thaw() error   { return nil }
+
+// procGivenUpContext is a caller that gave up: the first look at it reports
+// to asked and waits for release, which holds a start at that point.
+type procGivenUpContext struct {
+	context.Context
+	once           sync.Once
+	asked, release chan struct{}
+}
+
+func (c *procGivenUpContext) Err() error {
+	c.once.Do(func() {
+		close(c.asked)
+		<-c.release
+	})
+	return c.Context.Err()
+}
+
+// TestStartProcessCanceledCaller: a start whose caller gave up before it was
+// served spawns nothing, leaves no state and frees the id, also for a second
+// caller that already waits for the same id.
+func TestStartProcessCanceledCaller(t *testing.T) {
+	vm := newEnvironVM(t)
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	start := func(ctx context.Context, what string) (*nodev1.Process, error) {
+		return vm.svc.StartProcess(ctx, &guestv1.StartProcessRequest{ProcessId: 7, Command: "echo " + what + " >> started"})
+	}
+
+	if p, err := start(canceled, "canceled"); status.Code(err) != codes.Canceled {
+		t.Errorf("a canceled start returned %v, %v; want CANCELED", p, err)
+	}
+	if got := vm.sh("ls -A .bbraft/processes 2>/dev/null || true"); got != "" {
+		t.Errorf("state left: %q", got)
+	}
+	if _, err := vm.svc.GetProcess(t.Context(), &guestv1.GetProcessRequest{ProcessId: 7}); status.Code(err) != codes.NotFound {
+		t.Errorf("GetProcess: %v, want NOT_FOUND", err)
+	}
+
+	first := &procGivenUpContext{Context: canceled, asked: make(chan struct{}), release: make(chan struct{})}
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := start(first, "canceled")
+		firstErr <- err
+	}()
+	select {
+	case <-first.asked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the start never looked at its context")
+	}
+	if vm.svc.lookupProc(7) == nil {
+		t.Error("the id is not reserved while the context is checked")
+	}
+	second := make(chan error, 1)
+	go func() {
+		_, err := start(t.Context(), "second")
+		second <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // let the second caller wait for the id
+	close(first.release)
+	if err := <-firstErr; status.Code(err) != codes.Canceled {
+		t.Errorf("first caller: %v, want CANCELED", err)
+	}
+	if err := <-second; err != nil {
+		t.Fatalf("second caller: %v", err)
+	}
+	p := vm.svc.lookupProc(7)
+	select {
+	case <-p.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the process did not end")
+	}
+	if got := vm.sh("cat started"); got != "second\n" {
+		t.Errorf("started: %q", got)
+	}
+}

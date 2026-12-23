@@ -68,6 +68,18 @@ func (s *Store) SandboxAny(ctx context.Context, owner uuid.UUID, id string) (San
 	return sbx, nil
 }
 
+// SandboxIDExists reports whether a sandbox row of any owner, deleted or not,
+// has id. Reconciliation and the warm pool ask it before deleting a pool VM by
+// id: an id that is a sandbox's (a create took the pool VM) names the
+// sandbox's VM, which is never deleted as a pool VM.
+func (s *Store) SandboxIDExists(ctx context.Context, id string) (bool, error) {
+	var ok bool
+	if err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes WHERE id = $1)`, id).Scan(&ok); err != nil {
+		return false, fmtError("sandbox id exists", err)
+	}
+	return ok, nil
+}
+
 // SandboxesOnNode lists every sandbox row currently associated with nodeID,
 // including deleted rows, oldest first. Reconciliation compares this durable
 // ownership set with the node's ListVMs answer; anything it does not know is
@@ -126,10 +138,12 @@ func (s *Store) NodeIDs(ctx context.Context) ([]string, error) {
 // running under worker and token with a live lease, and while the sandbox
 // still matches the expected version and from-states. The job row is locked
 // FOR SHARE for the transaction, so a concurrent claim cannot retire the
-// lease mid-move. A Hydrated move also records the job's source generation as
-// the sandbox's restore source in the same transaction as hydrated_at, so the
-// chunk collector keeps that generation until the sandbox has data of its
-// own. A sandbox guard mismatch answers ErrConflict/ErrNotFound; a
+// lease mid-move. A Restored (or Hydrated) move also records the job's source
+// generation as the sandbox's restore source (a job without one keeps the
+// source admission recorded), so the chunk collector keeps
+// that generation while the restore hydrates and until the sandbox has data
+// of its own; a Hydrated move also sets hydrated_at and clears
+// hydration_pending. A sandbox guard mismatch answers ErrConflict/ErrNotFound; a
 // lost claim answers [ErrJobNotLeased]. A stale boot completion therefore
 // cannot move a deleted or re-owned sandbox.
 func (s *Store) TransitionSandboxJob(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, p TransitionParams) (Sandbox, error) {
@@ -144,26 +158,46 @@ func (s *Store) TransitionSandboxJob(ctx context.Context, jobID uuid.UUID, worke
 	}
 	var out Sandbox
 	err := s.runTx(ctx, "transition sandbox for job", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if p.To == StateArchived {
+			if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+				return err
+			}
+		}
+
 		if err := validateFollowUpJob(&p); err != nil {
 			return err
 		}
 		if err := lockJobFenceTx(ctx, tx, jobID, worker, token, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
+		previous, err := lockSandboxStateTx(ctx, tx, p.Owner, p.SandboxID)
+		if err != nil {
+			return err
+		}
+		if p.DiskScrubbed {
+			if err := scrubbedDiskTx(ctx, tx, p.SandboxID); err != nil {
+				return err
+			}
+		}
 		row := tx.QueryRow(ctx, `
 			UPDATE sandboxes SET
 				state = $3, version = version + 1, error_reason = $4,
 				ssh_endpoint = CASE WHEN $3 IN ('ready', 'idle', 'running') THEN ssh_endpoint ELSE NULL END,
 				ssh_host_key = CASE WHEN $3 IN ('ready', 'idle', 'running') THEN ssh_host_key ELSE NULL END,
-				hydrated_at = CASE WHEN $7 THEN now() ELSE hydrated_at END,
-				restore_source_generation_id = CASE WHEN $7
-					THEN (SELECT source_generation_id FROM jobs WHERE id = $8)
+				hydrated_at = CASE WHEN $7 THEN COALESCE($10::timestamptz, now()) ELSE hydrated_at END,
+				hydration_pending = hydration_pending AND NOT $7,
+				restore_source_generation_id = CASE WHEN $9
+					THEN COALESCE((SELECT source_generation_id FROM jobs WHERE id = $8),
+						restore_source_generation_id)
 					ELSE restore_source_generation_id END,
+				good_generation_id = CASE WHEN $3 = 'ready' THEN NULL ELSE good_generation_id END,
+				kept_disk_unsaved = kept_disk_unsaved AND $3 <> 'ready',
 				updated_at = now()
 			WHERE id = $1 AND owner_id = $6 AND version = $2 AND state = ANY($5) AND deleted_at IS NULL
 			RETURNING `+sandboxCols,
-			p.SandboxID, p.ExpectedVersion, p.To, p.ErrorReason, statesToStrings(p.FromStates), p.Owner, p.Hydrated, jobID)
-		var err error
+			p.SandboxID, p.ExpectedVersion, p.To, p.ErrorReason, statesToStrings(p.FromStates), p.Owner, p.Hydrated, jobID,
+			p.Restored || p.Hydrated, hydratedAtArg(p))
 		out, err = scanSandbox(row)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return transitionError(ctx, tx, p)
@@ -171,8 +205,14 @@ func (s *Store) TransitionSandboxJob(ctx context.Context, jobID uuid.UUID, worke
 		if err != nil {
 			return fmtError("transition sandbox for job", err)
 		}
-		if err := insertEventTx(ctx, tx, out, p.Event); err != nil {
+		if err := insertStateEventTx(ctx, tx, out, previous, p.Event); err != nil {
 			return err
+		}
+		if p.To == StateArchived {
+			// Zero data retention: no writer of the archived state keeps a sandbox.
+			if out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false); err != nil {
+				return err
+			}
 		}
 		if p.Hydrated {
 			if err := insertEventTx(ctx, tx, out, EventInput{Type: EventSandboxHydrated}); err != nil {
@@ -306,7 +346,7 @@ func (s *Store) ActiveSandboxDeletion(ctx context.Context, owner uuid.UUID, sand
 // dedicated connection outside the Store pool: no SQL transaction is held
 // across an RPC. Provisioning holds it from the canonical recheck through
 // CreateVM and any compensation; deletion acquires it before final cleanup
-// and CompleteDeletion. A lost connection releases the lock server-side and
+// and the node step's erase. A lost connection releases the lock server-side and
 // closes Done, so the attempt cancels instead of acting without the guard.
 //
 // The guard is not a substitute for job lease fencing: every state change

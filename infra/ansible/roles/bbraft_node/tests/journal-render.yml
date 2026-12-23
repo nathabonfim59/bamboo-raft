@@ -1,0 +1,95 @@
+# Addition d: the Phase 4 role renders the unit of a Phase 3 inventory (tests/
+# vars.yml sets no output journal variable) exactly as the Phase 3 role did,
+# plus the two output journal flags and nothing else.
+#
+# The reference is fixtures/phase3-unit.service, a golden render made by the
+# role as it was before Phase 4: the role tree of private main at d58f022
+# ("Merge p3-b: node and guest tests without idle waits", 2026-12-14), the last
+# Phase 3 state of infra/ansible/roles/bbraft_node. Made with this playbook:
+#
+#   git show d58f022:infra/ansible/roles/bbraft_node/templates/bbraft-node.service.j2 >/tmp/phase3.j2
+#   ansible-playbook -i inventory.yml journal-render.yml \
+#     -e bbraft_node_journal_template=/tmp/phase3.j2 \
+#     -e bbraft_node_journal_write_golden=$PWD/fixtures/phase3-unit.service
+#
+# The golden is never regenerated from today's template: it is the evidence
+# of what Phase 3 rendered. With the paths left at their role defaults no host
+# detail is in it; values are the placeholders of vars.yml.
+#
+# bbraft_node_journal_template exists so run.sh can prove that the comparison
+# fails when a third line differs (a copy of the template with one more change).
+- name: The Phase 4 unit differs from the Phase 3 render by the journal flags only
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    bbraft_node_binary_src: "{{ playbook_dir }}/fixtures/bbraft-node"
+    bbraft_node_manage_service: false
+    bbraft_node_journal_template_path: "{{ bbraft_node_journal_template | default(playbook_dir ~ '/../templates/bbraft-node.service.j2') }}"
+  tasks:
+    - name: Validate the Phase 3 inventory with today's role
+      ansible.builtin.include_role:
+        name: bbraft_node
+        tasks_from: validate
+        public: true
+
+    - name: Temporary output
+      ansible.builtin.tempfile:
+        state: file
+        suffix: bbraft-node-journal.service
+      register: bbraft_node_journal_tmp
+
+    - name: Render the unit
+      ansible.builtin.template:
+        src: "{{ bbraft_node_journal_template_path }}"
+        dest: "{{ bbraft_node_journal_tmp.path }}"
+        mode: "0600"
+
+    - name: Read the render and the golden
+      ansible.builtin.slurp:
+        src: "{{ item }}"
+      loop:
+        - "{{ bbraft_node_journal_tmp.path }}"
+        - "{{ bbraft_node_journal_golden_path }}"
+      register: bbraft_node_journal_files
+      when: bbraft_node_journal_write_golden is not defined
+      vars:
+        bbraft_node_journal_golden_path: "{{ playbook_dir }}/fixtures/phase3-unit.service"
+
+    - name: Keep the render as the golden (only when making it)
+      ansible.builtin.copy:
+        src: "{{ bbraft_node_journal_tmp.path }}"
+        dest: "{{ bbraft_node_journal_write_golden }}"
+        mode: "0644"
+      when: bbraft_node_journal_write_golden is defined
+
+    - name: The only differences from the Phase 3 render are the two journal flags
+      ansible.builtin.assert:
+        that:
+          - bbraft_node_journal_new_lines | length == 2
+          - bbraft_node_journal_new_lines[0][:-1] == '    -node.output-journal-max "4294967296" '
+          - bbraft_node_journal_new_lines[1][:-1] == '    -node.output-journal-max-per-sandbox "0" '
+          # Both end in the continuation character the Phase 3 flags end in.
+          - bbraft_node_journal_new_lines[0][-1:] == bbraft_node_journal_cont
+          - bbraft_node_journal_new_lines[1][-1:] == bbraft_node_journal_cont
+          - bbraft_node_journal_golden | select('search', 'output-journal') | list | length == 0
+          - bbraft_node_journal_rest == bbraft_node_journal_golden
+        fail_msg: >-
+          the unit rendered from a Phase 3 inventory differs from
+          fixtures/phase3-unit.service by more than the two output journal
+          flags (lines that differ are listed by diff of the two)
+        quiet: true
+      vars:
+        bbraft_node_journal_cont: "{{ (bbraft_node_journal_golden | select('search', 'node.health-interval') | first)[-1:] }}"
+        bbraft_node_journal_now: "{{ (bbraft_node_journal_files.results[0].content | b64decode).splitlines() }}"
+        bbraft_node_journal_golden: "{{ (bbraft_node_journal_files.results[1].content | b64decode).splitlines() }}"
+        bbraft_node_journal_new_lines: "{{ bbraft_node_journal_now | select('search', 'output-journal') | list }}"
+        bbraft_node_journal_rest: "{{ bbraft_node_journal_now | reject('search', 'output-journal') | list }}"
+      when: bbraft_node_journal_write_golden is not defined
+
+    - name: Remove the temporary output
+      ansible.builtin.file:
+        path: "{{ bbraft_node_journal_tmp.path }}"
+        state: absent

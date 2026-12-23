@@ -472,6 +472,10 @@ func (p *Plugin) saveGeneration(ctx context.Context, job db.Job, lease *lifecycl
 		// final offline generation is the latest. A source with none cannot
 		// be saved.
 		latest, ok, err := p.store.LatestGeneration(ctx, job.OwnerID, sbx.ID)
+		if errors.Is(err, db.ErrNewestSnapshotDeleted) {
+			// Its owner deleted it; no older generation stands in.
+			return p.failSnapshot(ctx, job, snap, "no_generation")
+		}
 		if err != nil {
 			return retry("generation read failed", p.backoff(job.Attempts))
 		}

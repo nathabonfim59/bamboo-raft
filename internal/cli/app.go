@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -70,6 +71,10 @@ type Options struct {
 	// PollInterval and WaitTimeout bound the commands that wait on the API.
 	PollInterval time.Duration
 	WaitTimeout  time.Duration
+
+	// BusyRetryUnit is how long one second of a sandbox_busy answer's
+	// retryAfterSeconds lasts. Zero means one second; tests make it short.
+	BusyRetryUnit time.Duration
 
 	// Commands are extra command factories registered after the core tree.
 	Commands []CommandFactory
@@ -129,6 +134,9 @@ type App struct {
 	root *cobra.Command
 
 	flags globalFlags
+
+	// shellWarned records that the invalid shell id warning was printed.
+	shellWarned bool
 }
 
 // globalFlags are the persistent flags shared by every command.
@@ -163,7 +171,7 @@ func NewApp(opts Options) *App {
 	})
 	root.PersistentFlags().StringVar(&a.flags.apiURL, "api-url", "", "API endpoint (env: BBRAFT_API_URL)")
 	root.PersistentFlags().BoolVar(&a.flags.json, "json", false, "print JSON for machines instead of text for people")
-	root.PersistentPreRunE = func(*cobra.Command, []string) error {
+	root.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
 		if a.flags.apiURL != "" {
 			if err := ValidateAPIURL(a.flags.apiURL); err != nil {
 				return &UsageError{Err: fmt.Errorf("--api-url: %w", err)}
@@ -171,7 +179,16 @@ func NewApp(opts Options) *App {
 		}
 		a.out.ExplicitJSON = a.flags.json
 		a.out.JSON = a.flags.json || !a.out.IsTTY
-		return nil
+		// "current" in the sandbox position becomes this shell's current
+		// sandbox. Cobra hands the same slice to the command's RunE, so the
+		// command sees the id.
+		path := strings.TrimPrefix(cmd.CommandPath(), root.Name())
+		all, _ := cmd.Flags().GetBool("all")
+		ctx := cmd.Context()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return a.resolveSandboxArg(ctx, strings.TrimSpace(path), all, args)
 	}
 
 	a.root = root
@@ -191,10 +208,21 @@ func NewApp(opts Options) *App {
 		newRenameCommand(a),
 		newSSHCommand(a),
 		newSCPCommand(a),
+		newForwardCommand(a),
 		newDeleteCommand(a),
 		newSnapshotCommand(a),
 		newSnapshotsCommand(a),
+		newHostCommand(a),
+		newDesktopCommand(a),
+		newBrowserCommand(a),
+		newPortCommand(a),
 	)
+	root.AddCommand(newEventsCommand(a), newWebhookCommand(a), newLimitsCommand(a), newAPIKeyCommand(a))
+	root.AddCommand(newEnvCommand(a), newSecretsCommand(a), newGitCommand(a), newRepoCommand(a))
+	root.AddCommand(newHistoryCommand(a), newPsCommand(a), newTelemetryCommand(a))
+	root.AddCommand(newDataRetentionCommand(a), newDeletionCommand(a))
+	root.AddCommand(newPromptCommand(a), newConversationsCommand(a), newSteerCommand(a), newInterruptCommand(a))
+	root.AddCommand(newModelsCommand(a), newAgentsCommand(a), newShellInitCommand(a), newAICommand(a))
 	for _, factory := range opts.Commands {
 		if factory != nil {
 			root.AddCommand(factory(a))
@@ -231,6 +259,9 @@ func (o Options) withDefaults() Options {
 	}
 	if o.WaitTimeout <= 0 {
 		o.WaitTimeout = DefaultWaitTimeout
+	}
+	if o.BusyRetryUnit <= 0 {
+		o.BusyRetryUnit = time.Second
 	}
 	return o
 }

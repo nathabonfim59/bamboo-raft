@@ -32,6 +32,7 @@ mise exec -- ansible-galaxy collection install -r requirements.yml
 | `postgres_database` | `bbraft` | database owned by the role, created when absent |
 | `postgres_listen_addresses` | `127.0.0.1` | drop-in `listen_addresses`; loopback by default |
 | `postgres_port` | `5432` | drop-in `port`; positive decimal integer 1-65535 (floats and non-decimal strings are rejected, never truncated) |
+| `postgres_max_connections` | `200` | drop-in `max_connections`, 10 to 262143. `bbraft-server` with every role on one host can hold about 153 connections at 8 CPUs (more with more CPUs), and its role refuses to run when PostgreSQL allows fewer; PostgreSQL's own default of 100 is not enough, and 200 is not enough on large hosts that run every role: set 300 or more ([Database connections](../../../../docs/server.md#database-connections)) |
 | `postgres_unix_socket` | `/var/run/postgresql` | socket directory used by the version probe and the user/database modules |
 | `postgres_service` | `postgresql` | systemd unit started and enabled |
 | `postgres_group` | `postgres` | group that reads the drop-in |
@@ -43,7 +44,7 @@ mise exec -- ansible-galaxy collection install -r requirements.yml
 The drop-in also pins `password_encryption = 'scram-sha-256'`. Existing
 password hashes keep working.
 
-Changing `postgres_port` or `postgres_listen_addresses` restarts the cluster
+Changing `postgres_port`, `postgres_listen_addresses` or `postgres_max_connections` restarts the cluster
 before the version probe and before the role/database modules connect. The
 probe and `community.postgresql` tasks use `postgres_unix_socket` and
 `postgres_port`, so an override reaches the intended cluster rather than the
@@ -91,12 +92,13 @@ The suite checks:
 - `--syntax-check` of the full role, validation and render plays
 - task order: validation runs before the apt task, and the pending config
   restart runs before the version probe and the user/database modules
-- exact rendered `listen_addresses`, `port`, `password_encryption` and mode
-- a custom loopback address/port pair renders literally
+- exact rendered `listen_addresses`, `port`, `max_connections`, `password_encryption` and mode
+- a custom loopback address/port pair and `max_connections` render literally
 - an ASCII-decimal string port is accepted
 - rejection of an empty password, port 0, a float port, a non-decimal port,
-  PostgreSQL 16, an invalid SQL identifier and a quote in
-  `listen_addresses`
+  PostgreSQL 16, an invalid SQL identifier, a quote in
+  `listen_addresses` and a `max_connections` below 10, above 262143, a float or
+  empty
 - a verbose validation/render pass that prints no database password
   placeholder
 

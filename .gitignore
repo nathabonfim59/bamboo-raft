@@ -16,3 +16,7 @@
 
 # GoReleaser output (.goreleaser.yaml)
 /dist/
+
+# Python bytecode (deploy/dev/e2e-p4-tool.py and the like)
+__pycache__/
+*.pyc

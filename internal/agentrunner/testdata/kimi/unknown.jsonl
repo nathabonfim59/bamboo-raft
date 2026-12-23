@@ -1,0 +1,18 @@
+# hand-written: unknown methods, lines that are not messages, other kinds of update, another session's update, a request of the agent (fs) and a line over 64 MiB are all passed over.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session_k1","configOptions":[{"type":"select","id":"model","category":"model","currentValue":"mock","options":[{"value":"mock","name":"mock-model"},{"value":"other","name":"other-model"}]},{"type":"select","id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}
+{"jsonrpc":"2.0","method":"foo/bar","params":{"x":1}}
+not json
+[1,2]
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"plan","entries":[{"content":"a","status":"pending"}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"session_info_update","title":"T"}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"usage_update","used":1,"size":2}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"totally_new","content":[1,2,3],"status":{"a":1}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_other","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Elsewhere"}}}}
+{"jsonrpc":"2.0","id":"srv-1","method":"fs/read_text_file","params":{"sessionId":"session_k1","path":"/etc/passwd"}}
+#wait-raw srv-1
+#long-line 67108864
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"After"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

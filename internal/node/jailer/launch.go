@@ -120,6 +120,7 @@ func (m *Manager) Start(ctx context.Context, spec LaunchSpec) (*Child, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	spec.machine = m.machine
 	if _, err := spec.validate(); err != nil {
 		return nil, err
 	}
@@ -433,6 +434,11 @@ func (m *Manager) ownFiles(ctx context.Context, spec LaunchSpec, record Record) 
 	if err := m.chownFile(spec.SerialLog, record.UID); err != nil {
 		return fmt.Errorf("jailer: own serial log: %w", err)
 	}
+	if spec.Lazy {
+		if err := m.ownLazySocket(spec, record.UID); err != nil {
+			return err
+		}
+	}
 	if len(spec.Disks) == 0 {
 		return nil
 	}
@@ -443,6 +449,31 @@ func (m *Manager) ownFiles(ctx context.Context, spec LaunchSpec, record Record) 
 	}
 	if err := m.chownFile(overlay, record.UID); err != nil {
 		return fmt.Errorf("jailer: own writable overlay: %w", err)
+	}
+	return nil
+}
+
+// ownLazySocket hands the node's lazy.sock to the attempt uid, so QEMU (which
+// needs write access to connect) can reach the export. It opens the entry
+// through the pinned control directory as an O_PATH descriptor without
+// following a link, requires the inode Start validated (same dev and inode),
+// still a 0600 node-owned socket, and chowns that descriptor, never the name:
+// a replacement of the name after the check cannot receive the chown. Any
+// change refuses the start.
+func (m *Manager) ownLazySocket(spec LaunchSpec, uid uint32) error {
+	sock, err := OpenLazySocket(spec.ControlDir)
+	if err != nil {
+		return fmt.Errorf("jailer: lazy socket changed before it was handed over: %w", err)
+	}
+	defer sock.Close()
+	if err := sock.check(uint32(os.Geteuid())); err != nil {
+		return fmt.Errorf("jailer: lazy socket changed before it was handed over: %w", err)
+	}
+	if sock.identity() != inodeIdentity(spec.LazySocket) {
+		return fmt.Errorf("jailer: %s was replaced after validation", LazySocketName)
+	}
+	if err := m.chownLazy(sock, uid); err != nil {
+		return fmt.Errorf("jailer: own %s: %w", LazySocketName, err)
 	}
 	return nil
 }

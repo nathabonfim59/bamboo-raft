@@ -210,3 +210,118 @@ func (b *boundClient) SnapshotVM(ctx context.Context, in *nodev1.SnapshotVMReque
 func (b *boundClient) ResetVM(ctx context.Context, in *nodev1.ResetVMRequest, opts ...grpc.CallOption) (*nodev1.VM, error) {
 	return b.inner.ResetVM(b.bind(ctx), in, opts...)
 }
+
+// OpenPort forwards through the gateway with this client's binding.
+func (b *boundClient) OpenPort(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[nodev1.PortFrame, nodev1.PortFrame], error) {
+	return b.inner.OpenPort(b.bind(ctx), opts...)
+}
+
+// GuestCalls forwards through the gateway with this client's binding.
+func (b *boundClient) GuestCalls(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[nodev1.GuestCallResult, nodev1.GuestCall], error) {
+	return b.inner.GuestCalls(b.bind(ctx), opts...)
+}
+
+// PublishPort forwards through the gateway with this client's binding.
+func (b *boundClient) PublishPort(ctx context.Context, in *nodev1.PublishPortRequest, opts ...grpc.CallOption) (*nodev1.PublishedPort, error) {
+	return b.inner.PublishPort(b.bind(ctx), in, opts...)
+}
+
+// UnpublishPort forwards through the gateway with this client's binding.
+func (b *boundClient) UnpublishPort(ctx context.Context, in *nodev1.UnpublishPortRequest, opts ...grpc.CallOption) (*nodev1.UnpublishPortResponse, error) {
+	return b.inner.UnpublishPort(b.bind(ctx), in, opts...)
+}
+
+// EnsureDesktop forwards through the gateway with this client's binding.
+func (b *boundClient) EnsureDesktop(ctx context.Context, in *nodev1.EnsureDesktopRequest, opts ...grpc.CallOption) (*nodev1.Desktop, error) {
+	return b.inner.EnsureDesktop(b.bind(ctx), in, opts...)
+}
+
+// CollectOutput forwards through the gateway with this client's binding.
+func (b *boundClient) CollectOutput(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[nodev1.OutputAck, nodev1.OutputEvent], error) {
+	return b.inner.CollectOutput(b.bind(ctx), opts...)
+}
+
+// ReadCommandOutput forwards through the gateway with this client's binding.
+func (b *boundClient) ReadCommandOutput(ctx context.Context, in *nodev1.ReadCommandOutputRequest, opts ...grpc.CallOption) (*nodev1.ReadCommandOutputResponse, error) {
+	return b.inner.ReadCommandOutput(b.bind(ctx), in, opts...)
+}
+
+// ApplyEnvironment forwards through the gateway with this client's binding.
+func (b *boundClient) ApplyEnvironment(ctx context.Context, in *nodev1.ApplyEnvironmentRequest, opts ...grpc.CallOption) (*nodev1.ApplyEnvironmentResponse, error) {
+	return b.inner.ApplyEnvironment(b.bind(ctx), in, opts...)
+}
+
+// ListProcesses forwards through the gateway with this client's binding.
+func (b *boundClient) ListProcesses(ctx context.Context, in *nodev1.ListProcessesRequest, opts ...grpc.CallOption) (*nodev1.ProcessList, error) {
+	return b.inner.ListProcesses(b.bind(ctx), in, opts...)
+}
+
+// SandboxStats forwards through the gateway with this client's binding.
+func (b *boundClient) SandboxStats(ctx context.Context, in *nodev1.SandboxStatsRequest, opts ...grpc.CallOption) (*nodev1.SandboxStatsResponse, error) {
+	return b.inner.SandboxStats(b.bind(ctx), in, opts...)
+}
+
+// EraseSandbox forwards through the gateway with this client's binding.
+func (b *boundClient) EraseSandbox(ctx context.Context, in *nodev1.EraseSandboxRequest, opts ...grpc.CallOption) (*nodev1.EraseSandboxResponse, error) {
+	return b.inner.EraseSandbox(b.bind(ctx), in, opts...)
+}
+
+// DropChunks forwards through the gateway with this client's binding.
+func (b *boundClient) DropChunks(ctx context.Context, in *nodev1.DropChunksRequest, opts ...grpc.CallOption) (*nodev1.DropChunksResponse, error) {
+	return b.inner.DropChunks(b.bind(ctx), in, opts...)
+}
+
+// SuspendVM forwards through the gateway with this client's binding.
+func (b *boundClient) SuspendVM(ctx context.Context, in *nodev1.SuspendVMRequest, opts ...grpc.CallOption) (*nodev1.VM, error) {
+	return b.inner.SuspendVM(b.bind(ctx), in, opts...)
+}
+
+// DropMemory forwards through the gateway with this client's binding.
+func (b *boundClient) DropMemory(ctx context.Context, in *nodev1.DropMemoryRequest, opts ...grpc.CallOption) (*nodev1.DropMemoryResponse, error) {
+	return b.inner.DropMemory(b.bind(ctx), in, opts...)
+}
+
+// AssignVM forwards through the gateway with this client's binding.
+func (b *boundClient) AssignVM(ctx context.Context, in *nodev1.AssignVMRequest, opts ...grpc.CallOption) (*nodev1.VM, error) {
+	return b.inner.AssignVM(b.bind(ctx), in, opts...)
+}
+
+// OpenInspector forwards through the gateway with this client's binding.
+func (b *boundClient) OpenInspector(ctx context.Context, in *nodev1.OpenInspectorRequest, opts ...grpc.CallOption) (*nodev1.Inspector, error) {
+	return b.inner.OpenInspector(b.bind(ctx), in, opts...)
+}
+
+// CloseInspector forwards through the gateway with this client's binding.
+func (b *boundClient) CloseInspector(ctx context.Context, in *nodev1.CloseInspectorRequest, opts ...grpc.CallOption) (*nodev1.CloseInspectorResponse, error) {
+	return b.inner.CloseInspector(b.bind(ctx), in, opts...)
+}
+
+// InspectTree forwards through the gateway with this client's binding.
+func (b *boundClient) InspectTree(ctx context.Context, in *nodev1.InspectTreeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[nodev1.InspectTreeResponse], error) {
+	return b.inner.InspectTree(b.bind(ctx), in, opts...)
+}
+
+// InspectRead forwards through the gateway with this client's binding.
+func (b *boundClient) InspectRead(ctx context.Context, in *nodev1.InspectReadRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[nodev1.InspectReadResponse], error) {
+	return b.inner.InspectRead(b.bind(ctx), in, opts...)
+}
+
+// SearchFiles forwards through the gateway with this client's binding.
+func (b *boundClient) SearchFiles(ctx context.Context, in *nodev1.SearchFilesRequest, opts ...grpc.CallOption) (*nodev1.SearchFilesResponse, error) {
+	return b.inner.SearchFiles(b.bind(ctx), in, opts...)
+}
+
+// FindInFiles forwards through the gateway with this client's binding.
+func (b *boundClient) FindInFiles(ctx context.Context, in *nodev1.FindInFilesRequest, opts ...grpc.CallOption) (*nodev1.FindInFilesResponse, error) {
+	return b.inner.FindInFiles(b.bind(ctx), in, opts...)
+}
+
+// ReplaceInFiles forwards through the gateway with this client's binding.
+func (b *boundClient) ReplaceInFiles(ctx context.Context, in *nodev1.ReplaceInFilesRequest, opts ...grpc.CallOption) (*nodev1.ReplaceInFilesResponse, error) {
+	return b.inner.ReplaceInFiles(b.bind(ctx), in, opts...)
+}
+
+// RemoveSSHKeys forwards through the gateway with this client's binding.
+func (b *boundClient) RemoveSSHKeys(ctx context.Context, in *nodev1.RemoveSSHKeysRequest, opts ...grpc.CallOption) (*nodev1.RemoveSSHKeysResponse, error) {
+	return b.inner.RemoveSSHKeys(b.bind(ctx), in, opts...)
+}

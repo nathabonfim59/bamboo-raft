@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/netip"
 	"os"
 	"os/exec"
@@ -44,10 +45,13 @@ type fakeNetwork struct {
 	port   uint16
 
 	setups   []string
+	opens    []string
 	releases []string
 	keeps    [][]string
 	files    []*os.File
 
+	// openErr, when set, fails OpenIngress of a held allocation.
+	openErr error
 	// setupErr, when set, fails Setup before any allocation is recorded.
 	setupErr error
 	// uncertainErr, when set, records the allocation and then fails Setup
@@ -71,6 +75,35 @@ type fakeNetwork struct {
 	reconcileErr     error
 	reconcileErrFrom int
 	reconcileCalls   int
+
+	// dials logs DialGuest calls ("sandbox:port"). dialGuest, when set,
+	// replaces the default dial of the same port on the host's loopback.
+	dials     []string
+	dialGuest func(ctx context.Context, port uint32) (net.Conn, error)
+}
+
+// DialGuest stands in for the guest's address with the host's loopback: a
+// test listens there and the fake dials it for any allocated sandbox.
+func (f *fakeNetwork) DialGuest(ctx context.Context, sandboxID string, port uint32) (net.Conn, error) {
+	f.mu.Lock()
+	_, ok := f.allocs[sandboxID]
+	f.dials = append(f.dials, fmt.Sprintf("%s:%d", sandboxID, port))
+	dial := f.dialGuest
+	f.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", nodenet.ErrNoAllocation, sandboxID)
+	}
+	if dial != nil {
+		return dial(ctx, port)
+	}
+	return (&net.Dialer{}).DialContext(ctx, "tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+}
+
+// dialLog returns the DialGuest calls so far.
+func (f *fakeNetwork) dialLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.dials)
 }
 
 func newFakeNetwork() *fakeNetwork {
@@ -104,7 +137,7 @@ func (f *fakeNetwork) allocLocked(id string) nodenet.Allocation {
 	return a
 }
 
-func (f *fakeNetwork) Setup(ctx context.Context, sandboxID string) (*nodenet.Lease, error) {
+func (f *fakeNetwork) Setup(ctx context.Context, sandboxID string, holdIngress bool) (*nodenet.Lease, error) {
 	f.mu.Lock()
 	if f.setupErr != nil {
 		err := f.setupErr
@@ -112,6 +145,8 @@ func (f *fakeNetwork) Setup(ctx context.Context, sandboxID string) (*nodenet.Lea
 		return nil, err
 	}
 	a := f.allocLocked(sandboxID)
+	a.IngressHeld = holdIngress
+	f.allocs[sandboxID] = a
 	f.setups = append(f.setups, sandboxID)
 	gate := f.gate
 	uncertain := f.uncertainErr
@@ -149,6 +184,41 @@ func (f *fakeNetwork) Setup(ctx context.Context, sandboxID string) (*nodenet.Lea
 		Tap:         tapR,
 		Vhost:       vhostR,
 	}, nil
+}
+
+// IngressHeld is the hold of the sandbox's allocation.
+func (f *fakeNetwork) IngressHeld(sandboxID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.allocs[sandboxID].IngressHeld
+}
+
+// OpenIngress ends the hold of the sandbox's allocation, or fails with
+// openErr while it is set; it records every call that reached a held one.
+// Leftovers counts an allocation the fake still holds.
+func (f *fakeNetwork) Leftovers(_ context.Context, sandboxID string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.allocs[sandboxID]; ok {
+		return 1, nil
+	}
+	return 0, nil
+}
+
+func (f *fakeNetwork) OpenIngress(_ context.Context, sandboxID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	a, ok := f.allocs[sandboxID]
+	if !ok || !a.IngressHeld {
+		return nil
+	}
+	if f.openErr != nil {
+		return f.openErr
+	}
+	a.IngressHeld = false
+	f.allocs[sandboxID] = a
+	f.opens = append(f.opens, sandboxID)
+	return nil
 }
 
 func (f *fakeNetwork) Release(_ context.Context, sandboxID string) error {
@@ -1109,7 +1179,7 @@ func TestNetworkWatcherReleaseFailureKeepsReservation(t *testing.T) {
 // TestNetworkWatcherBlockedReleaseWindow pins the mid-settlement invariants
 // with the release deterministically blocked: the death is already published
 // (FAILED, no READY fast path for StartVM), the full reservation is still
-// held, and only the release completing frees it.
+// held, and only the release completing frees its compute.
 func TestNetworkWatcherBlockedReleaseWindow(t *testing.T) {
 	net := newFakeNetwork()
 	releaseGate := make(chan struct{})
@@ -1118,7 +1188,11 @@ func TestNetworkWatcherBlockedReleaseWindow(t *testing.T) {
 	// shutdown can never hang on a stranded settlement.
 	openRelease := sync.OnceFunc(func() { close(releaseGate) })
 	defer openRelease()
-	h := newHarness(t, harnessOptions{network: net, capacity: oneVMCapacity()})
+	// Compute for one VM, disk for two: the dead VM's disk stays reserved, so
+	// only the compute decides whether the second VM fits.
+	capacity := oneVMCapacity()
+	capacity.DiskGib *= 2
+	h := newHarness(t, harnessOptions{network: net, capacity: capacity})
 	const id = "bx_33333333"
 	h.create(id, nil)
 	net.mu.Lock()
@@ -1158,7 +1232,7 @@ func TestNetworkWatcherBlockedReleaseWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	releaseVMOperation(v)
-	h.create("bx_44444444", nil) // the reservation settled
+	h.create("bx_44444444", nil) // the compute was released
 }
 
 // TestNetworkStaleWatcherKeepsNewGeneration: the first generation's watcher

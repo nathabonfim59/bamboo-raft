@@ -310,13 +310,31 @@ for want in \
 	"passwordauthentication no" \
 	"permitrootlogin no" \
 	"pubkeyauthentication yes" \
-	"authorizedkeysfile .ssh/authorized_keys" \
+	"authorizedkeyscommanduser user" \
+	"forcecommand none" \
+	"permituserenvironment SHLVL" \
 	"allowusers user" \
 	"usepam yes"; do
 	if printf '%s\n' "$ssh_config" | grep -qxF -- "$want"; then
 		pass "sshd config: $want"
 	else
 		fail "sshd effective config is missing '$want'"
+	fi
+done
+# The keys in an AuthorizedKeysFile would go around the session wrapper. For
+# "none" sshd 9.6 prints the word and newer ones leave out the line.
+if [ -n "$ssh_config" ] && ! printf '%s\n' "$ssh_config" | grep -i '^authorizedkeysfile ' | grep -qivxF 'authorizedkeysfile none'; then
+	pass "sshd config: keys only from the AuthorizedKeysCommand"
+else
+	fail "sshd effective config reads an AuthorizedKeysFile"
+fi
+# sshd runs its AuthorizedKeysCommand only if root owns the program and every
+# directory above it and nobody else can write there. Otherwise no key works.
+for path in / /usr /usr/local /usr/local/bin /usr/local/bin/bbraft-guest; do
+	if [ "$(stat -c %u "$path")" = 0 ] && [ -z "$(find "$path" -maxdepth 0 -perm /022)" ]; then
+		pass "sshd trusts $path"
+	else
+		fail "sshd does not run commands below $path: $(stat -c '%U %a' "$path")"
 	fi
 done
 if [ -d "$HOME/.ssh" ] && [ "$(stat -c %a "$HOME/.ssh" 2>/dev/null || echo)" = "700" ]; then

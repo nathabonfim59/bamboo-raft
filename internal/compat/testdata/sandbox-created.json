@@ -14,6 +14,7 @@
     "archiveAfter": "2026-11-08T13:00:00Z",
     "desktopAvailable": false,
     "desktopUrl": null,
+    "stop": null,
     "snapshotAvailable": false,
     "snapshotCompletedAt": null
   }

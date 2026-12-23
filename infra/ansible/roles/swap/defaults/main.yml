@@ -1,3 +1,16 @@
-# One swap partition per disk (OVH layout). Equal priority makes the kernel
+# One swap partition per disk. Equal priority makes the kernel
 # alternate pages between them, like RAID0. Swap is an OOM safety net only.
 swap_priority: 10
+
+# Encrypt every swap partition of fstab with a random key at each boot: guest
+# RAM can reach swap. false turns a converted host back to plain swap. A swap
+# file stops the role while this is true: it cannot be encrypted safely.
+swap_encrypt: true
+
+# Converting needs swapoff, which is slow and takes memory. So a host where VMs
+# run is left as it is, with a message, unless this is true.
+swap_convert_with_running_vms: false
+
+# MiB that must stay available after swapped-out pages are back in RAM.
+# 0 means the larger of 1 GiB and 10% of RAM.
+swap_reserve_mib: 0

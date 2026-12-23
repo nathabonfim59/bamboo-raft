@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"uuid"
 
@@ -41,12 +42,15 @@ type ResumeRequest struct {
 	SupersedeStopID string
 	MaxAttempts     int
 	FailFast        bool
+	// Environment changes the pinned environment; its zero value keeps it.
+	Environment db.EnvironmentChoice
 }
 
 // Resume admits one resume. It reads the sandbox for its pinned node, probes
 // that node live through the gateway and then runs the atomic resume
 // acceptance; with Options.ResumeElsewhere set, an archived sandbox the disk
-// node cannot take is restored on another node instead (resumeArchived).
+// node cannot take is restored on another node instead (resumeArchived),
+// unless no generation has its disk's last writes (resumeUnsaved).
 // With FailFast the whole admission is bounded by FailFastBudget, and the
 // caller's own cancellation always wins over the internal deadline. An unreachable, stale or identity-mismatched node
 // answers [ErrNoNode]; every store error — capacity, state, machine shape,
@@ -72,20 +76,46 @@ func (s *Scheduler) Resume(ctx context.Context, req ResumeRequest) (db.ResumeAcc
 		// cancellation is returned as such — neither is a node verdict.
 		return db.ResumeAcceptance{}, err
 	}
+	if sbx.State == db.StateArchived && sbx.DataExpiredAt == nil && sbx.KeptDiskUnsaved {
+		return s.resumeUnsaved(ctx, callerCtx, req, sbx)
+	}
 	if s.elsewhere != nil && sbx.State == db.StateArchived {
 		return s.resumeArchived(ctx, callerCtx, req, sbx)
 	}
-	return s.resumeSameNode(ctx, callerCtx, req, sbx)
+	return s.resumeSameNode(ctx, callerCtx, req, sbx, 0)
+}
+
+// resumeUnsaved admits the resume of an archived sandbox whose kept disk holds
+// writes no generation has. Only the node with the disk can take it: restoring
+// an older generation elsewhere would drop those writes and give the disk up.
+// When that node is full, unreachable or gone the answer is
+// [db.ErrKeptDiskUnsaved], joined with the node's own refusal. No other node
+// is tried, so the probe may use the whole failFast budget.
+func (s *Scheduler) resumeUnsaved(ctx, callerCtx context.Context, req ResumeRequest, sbx db.Sandbox) (db.ResumeAcceptance, error) {
+	acc, err := s.resumeSameNode(ctx, callerCtx, req, sbx, 0)
+	if err != nil && callerCtx.Err() == nil && movableResume(err) {
+		return db.ResumeAcceptance{}, errors.Join(db.ErrKeptDiskUnsaved, err)
+	}
+	return acc, err
 }
 
 // resumeSameNode is the same-node admission: probe the node that keeps the
-// disk, then accept atomically on it.
-func (s *Scheduler) resumeSameNode(ctx, callerCtx context.Context, req ResumeRequest, sbx db.Sandbox) (db.ResumeAcceptance, error) {
+// disk, then accept atomically on it. A probeBound above zero limits the probe
+// to less than ctx does. A node without the environment feature refuses a
+// sandbox that needs it with [ErrNoCapacity].
+func (s *Scheduler) resumeSameNode(ctx, callerCtx context.Context, req ResumeRequest, sbx db.Sandbox, probeBound time.Duration) (db.ResumeAcceptance, error) {
 	if sbx.NodeID == nil || *sbx.NodeID == "" {
 		return db.ResumeAcceptance{}, db.ErrNodeUnavailable
 	}
 	nodeID := *sbx.NodeID
-	if _, err := s.probe(ctx, nodeID); err != nil {
+	probeCtx := ctx
+	if probeBound > 0 {
+		var cancel context.CancelFunc
+		probeCtx, cancel = context.WithTimeout(ctx, probeBound)
+		defer cancel()
+	}
+	info, err := s.probe(probeCtx, nodeID)
+	if err != nil {
 		s.log.Warn("resume probe failed", "node", nodeID, "reason", probeReason(err))
 		switch {
 		case callerCtx.Err() != nil:
@@ -99,11 +129,23 @@ func (s *Scheduler) resumeSameNode(ctx, callerCtx context.Context, req ResumeReq
 			return db.ResumeAcceptance{}, ErrNoNode
 		}
 	}
-	return s.store.AcceptSandboxResume(ctx, resumeParams(req))
+	// Only a stopped or stopping sandbox can resume: any other state is the
+	// store's to refuse, whatever the node can do.
+	if !info.GetEnvironment() && (sbx.State == db.StateArchived || sbx.State == db.StateArchiving) {
+		needs, err := s.store.StartNeedsEnvironment(ctx, resumeStart(req, nil))
+		if err != nil {
+			return db.ResumeAcceptance{}, err
+		}
+		if needs {
+			s.log.Warn("resume needs the environment feature", "node", nodeID, "sandbox", sbx.ID)
+			return db.ResumeAcceptance{}, errNoEnvironmentNode
+		}
+	}
+	return s.store.AcceptSandboxResume(ctx, s.resumeParams(req))
 }
 
 // resumeParams is the store input of req.
-func resumeParams(req ResumeRequest) db.ResumeParams {
+func (s *Scheduler) resumeParams(req ResumeRequest) db.ResumeParams {
 	return db.ResumeParams{
 		Owner:           req.Owner,
 		SandboxID:       req.SandboxID,
@@ -114,15 +156,18 @@ func resumeParams(req ResumeRequest) db.ResumeParams {
 		TTL:             req.TTL,
 		SupersedeStopID: req.SupersedeStopID,
 		MaxAttempts:     req.MaxAttempts,
+		Environment:     req.Environment,
+		MemorySnapshots: s.memory,
 	}
 }
 
 // resumeArchived admits the resume of an archived sandbox with an object
 // store configured. The node in disk_node_id goes first, through the
-// same-node path; when it is full, unreachable or unknown — or there is no
-// local disk at all — the chain's last completed generation is restored on
-// another placed node. Store errors other than capacity and node
-// availability pass through from the same-node attempt unchanged.
+// same-node path; when it is full, unreachable, unknown or without the
+// environment feature the sandbox needs — or there is no local disk at all —
+// the chain's last completed generation is restored on another placed node.
+// Store errors other than capacity and node availability pass through from the
+// same-node attempt unchanged.
 //
 // Without a generation the answer depends on the disk: a disk node that is
 // only full or away keeps the same-node refusal (503, retry later), and no
@@ -135,7 +180,7 @@ func (s *Scheduler) resumeArchived(ctx, callerCtx context.Context, req ResumeReq
 	diskNode := derefNodeID(sbx.DiskNodeID)
 	var local error // why the disk node could not take the resume
 	if diskNode != "" && diskNode == derefNodeID(sbx.NodeID) {
-		acc, err := s.resumeSameNode(ctx, callerCtx, req, sbx)
+		acc, err := s.resumeSameNode(ctx, callerCtx, req, sbx, s.diskProbeShare(ctx, req, sbx))
 		if err == nil || !movableResume(err) {
 			return acc, err
 		}
@@ -153,6 +198,10 @@ func (s *Scheduler) resumeArchived(ctx, callerCtx context.Context, req ResumeReq
 	}
 
 	gen, ok, err := s.elsewhere.LatestGeneration(ctx, req.Owner, req.SandboxID)
+	if errors.Is(err, db.ErrNewestSnapshotDeleted) {
+		// The owner deleted the newest snapshot: no older one stands in.
+		return db.ResumeAcceptance{}, cmp.Or(local, err)
+	}
 	if err != nil {
 		return db.ResumeAcceptance{}, fmt.Errorf("scheduler: latest generation: %w", err)
 	}
@@ -166,17 +215,19 @@ func (s *Scheduler) resumeArchived(ctx, callerCtx context.Context, req ResumeReq
 	if diskNode != "" {
 		exclude = append(exclude, diskNode)
 	}
-	reserve := sbx.Desired
-	if req.Resources != (db.Resources{}) {
-		reserve = req.Resources
+	needs, err := s.store.StartNeedsEnvironment(ctx, resumeStart(req, &gen))
+	if err != nil {
+		return db.ResumeAcceptance{}, fmt.Errorf("scheduler: environment of the resume: %w", err)
 	}
-	reserve.DiskGiB = max(reserve.DiskGiB, db.DiskGiBFor(gen.DiskBytes))
 	cands, err := s.Place(ctx, PlaceRequest{
-		Reserve:         reserve,
+		Reserve:         resumeReserve(req, sbx, gen),
 		Image:           gen.Image,
 		Prefer:          []string{gen.NodeID},
 		Exclude:         exclude,
 		NeedObjectStore: true,
+		NeedEnvironment: needs,
+		Manifest:        gen.ManifestKey,
+		Rebalance:       !req.FailFast,
 	})
 	if err != nil {
 		if callerCtx.Err() != nil {
@@ -186,7 +237,7 @@ func (s *Scheduler) resumeArchived(ctx, callerCtx context.Context, req ResumeReq
 	}
 	for _, c := range cands {
 		acc, err := s.elsewhere.AcceptSandboxResumeElsewhere(ctx, db.ResumeElsewhereParams{
-			ResumeParams: resumeParams(req),
+			ResumeParams: s.resumeParams(req),
 			ToNode:       c.Node.ID,
 			GenerationID: gen.ID,
 			ManifestKey:  gen.ManifestKey,
@@ -204,10 +255,23 @@ func (s *Scheduler) resumeArchived(ctx, callerCtx context.Context, req ResumeReq
 	return db.ResumeAcceptance{}, ErrNoCapacity
 }
 
+// resumeReserve is what a restore of gen on another node reserves: the
+// requested or stored shape, with a disk large enough for the generation.
+func resumeReserve(req ResumeRequest, sbx db.Sandbox, gen db.Generation) db.Resources {
+	reserve := sbx.Desired
+	if req.Resources != (db.Resources{}) {
+		reserve = req.Resources
+	}
+	reserve.DiskGiB = max(reserve.DiskGiB, db.DiskGiBFor(gen.DiskBytes))
+	return reserve
+}
+
 // movableResume reports whether a same-node refusal lets the resume move to
-// another node: the disk node is full, unreachable or gone.
+// another node: the disk node is full, unreachable, gone, or lacks the
+// environment feature.
 func movableResume(err error) bool {
-	return errors.Is(err, ErrNoNode) || errors.Is(err, db.ErrNoCapacity) || errors.Is(err, db.ErrNodeUnavailable)
+	return errors.Is(err, ErrNoNode) || errors.Is(err, errNoEnvironmentNode) ||
+		errors.Is(err, db.ErrNoCapacity) || errors.Is(err, db.ErrNodeUnavailable)
 }
 
 // derefNodeID reads an optional node id.

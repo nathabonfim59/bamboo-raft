@@ -1,0 +1,9 @@
+# hand-written from the documented stream-json format; M0 replaces it with a recording.
+# The process has a child (a tool it started) when it is interrupted.
+#wait-user
+#child
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_c1","model":"claude-test-1","role":"assistant"}},"session_id":"sess-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Busy"}},"session_id":"sess-1","parent_tool_use_id":null}
+#wait-sigint
+{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"sess-1","errors":["aborted"],"modelUsage":{}}

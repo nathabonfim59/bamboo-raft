@@ -1,0 +1,3 @@
+# hand-written: vibe reports another session than the one it was given.
+#keep-session
+{"id":"assistant-m","sessionId":"other-session","turnId":"turn-1","generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Hi"}],"outcome":{"type":"committed"}}

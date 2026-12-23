@@ -1,0 +1,137 @@
+# Managed by bamboo-raft infra/ansible (role bbraft_node).
+#
+# ExecStart contains only the exact typed flags in cmd/bbraft-node/config.go.
+# The network mode is the literal quoted "tap": the role never renders the
+# node's dev/test user-mode fallback, and validate.yml refuses any override.
+# Every other argv element is quoted by bbraft_node_systemd_exec_quote, which
+# escapes spaces, %, $, " and \ and rejects line breaks. ReadWritePaths uses
+# bbraft_node_systemd_unit_quote, which keeps a literal $ and escapes %.
+# The token is a file path here; no secret value appears in this unit.
+#
+# Phase 2b: -server.tls is rendered as one token (-server.tls=true) so the Go
+# flag parser keeps reading the following flags; the CA path and server name
+# appear only under TLS. -node.self-fence-seconds is always stated (0 turns it
+# off), and the lazy restore knobs carry the binary's defaults explicitly.
+#
+# bbraft-node is the root jail supervisor (A10): it runs as root with only the
+# capabilities below, and every QEMU and qemu-img attempt it starts runs jailed
+# on its own uid from -node.jail-uid-range with zero groups and capabilities,
+# NoNewPrivileges, namespaces, a chroot and cgroup limits under the delegated
+# <service cgroup>/vms. The node process itself lives in <service>/supervisor.
+[Unit]
+Description=bbraft node agent
+# After= only orders: garage.service (the object store, when it runs on this
+# host) starts first, and nothing is pulled in where it does not exist.
+After=network-online.target garage.service
+Wants=network-online.target
+RequiresMountsFor="/var/lib/bbraft-node-v1" "/var/lib/bbraft-node-v1/images"
+
+[Service]
+Type=simple
+UMask=0077
+ExecStart="/usr/local/bin/bbraft-node" \
+    -server.addr "127.0.0.1:7701" \
+    -node.token-file "/etc/bbraft-node-v1/node.token" \
+    -node.data-dir "/var/lib/bbraft-node-v1" \
+    -node.image-dir "/var/lib/bbraft-node-v1/images" \
+    -node.cpu-model "Haswell-noTSX" \
+    -node.cpu-nested "auto" \
+    -node.boot-timeout "2m" \
+    -node.capacity-vcpus "0" \
+    -node.capacity-memory-mib "0" \
+    -node.capacity-disk-gib "0" \
+    -node.cpu-overcommit "1.0" \
+    -node.memory-overcommit "1.0" \
+    -node.disk-overcommit "1.0" \
+    -node.reserve-vcpus "1" \
+    -node.reserve-memory-mib "1024" \
+    -node.reserve-disk-gib "1" \
+    -node.network-mode "tap" \
+    -node.network-bridge "bbraft0" \
+    -node.network-prefix "10.42.0.0/16" \
+    -node.network-gateway "10.42.0.1" \
+    -node.network-resolvers "1.1.1.1,9.9.9.9" \
+    -node.ssh-ingress-addr "203.0.113.10" \
+    -node.ssh-ingress-iface "example0" \
+    -node.ssh-port-range "22000-22999" \
+    -node.raw-port-range "23000-23099" \
+    -node.port-streams-per-vm "512" \
+    -node.port-streams "8192" \
+    -node.port-mark "0x6263" \
+    -node.health-interval "30s" \
+    -node.jail-uid-range "900000-900999" \
+    -node.jail-cgroup "/sys/fs/cgroup/system.slice/bbraft-node.service/vms" \
+    -node.jail-qemu-binary "/usr/bin/qemu-system-x86_64" \
+    -node.jail-tool-binary "/usr/bin/qemu-img" \
+    -node.jail-firmware "/usr/share/seabios/bios-256k.bin,/usr/share/qemu/linuxboot_dma.bin,/usr/share/qemu/kvmvapic.bin" \
+    -node.jail-io-write-bps "104857600" \
+    -node.self-fence-seconds "0" \
+    -node.read-order-window "30s" \
+    -node.lazy-fetch-parallel "8" \
+    -node.lazy-fetch-timeout "2m" \
+    -node.lazy-reconnect-seconds "60" \
+    -node.jail-io-device "8:0"
+
+Restart=on-failure
+RestartSec=5
+# QEMU VMs are children of this process. KillMode=process signals only the
+# node, whose own bounded shutdown (20 s) stops workers and releases the lock;
+# the QEMU children survive and the next node process adopts them.
+KillMode=process
+TimeoutStopSec=30
+LimitNOFILE=65536
+TasksMax=infinity
+LimitCORE=0
+
+# Each capability is tied to jail code (docs/node.md): SYS_ADMIN clone3 and
+# namespaces and detached mounts; SYS_CHROOT the jail chroot; MKNOD the
+# private /dev nodes; SETUID/SETGID/SETPCAP the per-attempt credential and
+# bounding-set drop; CHOWN/FOWNER/DAC_OVERRIDE per-attempt ownership of
+# disks, the control dir and the QMP socket; KILL and SYS_PTRACE signalling
+# and proving a different-uid QEMU; NET_ADMIN bridge, TAP and nftables.
+# QEMU inherits none of them (the jail drops all five sets).
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SYS_PTRACE CAP_NET_ADMIN
+AmbientCapabilities=
+NoNewPrivileges=true
+SystemCallArchitectures=native
+# The node proves a systemd-delegated cgroup at startup: it lives in
+# <service>/supervisor and owns <service>/vms (systemd >= 254).
+Delegate=yes
+DelegateSubgroup=supervisor
+# The device policy sits on the service cgroup, so it also bounds every jail.
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rwm
+DeviceAllow=/dev/vhost-vsock rw
+DeviceAllow=/dev/vhost-net rw
+DeviceAllow=/dev/net/tun rw
+DeviceAllow=/dev/null rwm
+DeviceAllow=/dev/urandom rwm
+# Read-only: the supervisor's one startup VM_SOCKETS_GET_LOCAL_CID ioctl on an
+# O_RDONLY /dev/vsock fd, which keeps the host's own CID out of guest CIDs. No
+# jail's private /dev holds /dev/vsock, and a jail cannot create device nodes.
+DeviceAllow=/dev/vsock r
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# /dev/kvm and /dev/vhost-vsock must stay visible: do not use PrivateDevices.
+PrivateDevices=false
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+# The delegated service subtree is the only writable cgroup path.
+ProtectControlGroups=false
+ReadOnlyPaths=/sys/fs/cgroup
+ProtectClock=true
+RestrictSUIDSGID=true
+LockPersonality=true
+# QEMU needs vsock (guest agent), AF_UNIX (QMP), and store-and-forward
+# user-mode networking. No request is served over host TCP.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK AF_VSOCK
+# Deliberately unset: systemd's namespace restriction (its seccomp filter
+# answers clone3 with ENOSYS, which breaks CLONE_INTO_CGROUP, so startup
+# admission would fail) and a system-call filter (QEMU would inherit it on
+# top of its own -sandbox).
+ReadWritePaths="/var/lib/bbraft-node-v1" /sys/fs/cgroup/system.slice/bbraft-node.service
+
+[Install]
+WantedBy=multi-user.target

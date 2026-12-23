@@ -123,6 +123,8 @@ echo "ok: localhost dial target is loopback"
 
 echo "== render =="
 play "$here/render.yml"
+# Rebalancing is off by default (the flag is absent) and rendered when opted in.
+play "$here/render.yml" -e 'bbraft_server_lifecycle_rebalance=true'
 
 echo "== rejected input =="
 expect_fail() {
@@ -144,6 +146,7 @@ expect_fail "empty gateway token" -e 'bbraft_server_gateway_token='
 expect_fail "empty master key source" -e 'bbraft_server_master_key_source='
 expect_fail "empty binary source" -e 'bbraft_server_binary_src='
 expect_fail "one-sided TLS key" -e 'bbraft_server_tls_key_file=/tmp/placeholder.key'
+expect_fail "one-sided node TLS cert" -e 'bbraft_server_node_tls_cert_file=/tmp/placeholder-node.crt'
 expect_fail "public plaintext node listener" -e 'bbraft_server_node_listen=203.0.113.10:7701'
 expect_fail "off-loopback plaintext gateway" -e 'bbraft_server_gateway_listen=0.0.0.0:7702'
 expect_fail "unbracketed IPv6 node listener" -e 'bbraft_server_node_listen=::1:7701'
@@ -232,6 +235,8 @@ expect_fail "disk pressure above ninety percent" \
     -e 'bbraft_server_disk_low_percent=91'
 expect_fail "negative disk pressure" \
     -e 'bbraft_server_disk_low_percent=-1'
+expect_fail "a non-boolean rebalance setting" \
+    -e 'bbraft_server_lifecycle_rebalance=sometimes'
 expect_fail "object store without a bucket" \
     -e 'bbraft_server_s3_enabled=true' \
     -e 'bbraft_server_s3_bucket='
@@ -283,5 +288,11 @@ for playbook in validate render; do
     check_no_leak "$log"
 done
 echo "ok: verbose validation and render print no credential placeholders"
+
+# Phase 3: edge, webhooks, quotas and the per-address limit.
+. "$here/phase3.sh"
+
+# Phase 4: memory limits, logs flags, setup timeout, telemetry, connection check.
+. "$here/phase4.sh"
 
 echo "bbraft_server role tests passed"

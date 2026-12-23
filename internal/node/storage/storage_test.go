@@ -229,6 +229,45 @@ func TestVerifyImagesAcceptsValidAndRejectsBroken(t *testing.T) {
 	}
 }
 
+// TestVerifyImageDesktopFeature maps the manifest's optional features list
+// onto Image.Desktop: absent means no desktop, unknown features are ignored.
+func TestVerifyImageDesktopFeature(t *testing.T) {
+	cases := []struct {
+		name     string
+		features any
+		want     bool
+	}{
+		{"field absent", nil, false},
+		{"desktop listed", []any{"desktop"}, true},
+		{"unknown feature ignored", []any{"webrtc"}, false},
+		{"desktop among unknown", []any{"webrtc", "desktop"}, true},
+		{"empty list", []any{}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestStore(t)
+			const id = "img-v0"
+			writeImage(t, s.ImageDir(), id, func(_ string, m map[string]any) {
+				if tc.features != nil {
+					m["features"] = tc.features
+				}
+			})
+			root, err := os.OpenRoot(s.ImageDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			img, err := s.verifyImage(t.Context(), root, id)
+			if err != nil {
+				t.Fatalf("verifyImage: %v", err)
+			}
+			if img.Desktop != tc.want {
+				t.Fatalf("Desktop = %t, want %t", img.Desktop, tc.want)
+			}
+		})
+	}
+}
+
 // TestVerifyImageImagerBranches exercises the qemu-img result checks with an
 // injected Imager, so every branch is reachable without QEMU.
 func TestVerifyImageImagerBranches(t *testing.T) {
@@ -301,7 +340,7 @@ func TestStoreManifestLaunchAndLock(t *testing.T) {
 	if _, err := Open(Config{DataDir: dataDir, ImageDir: imageDir, Imager: imager}); !errors.Is(err, ErrLocked) {
 		t.Fatalf("second Open = %v, want ErrLocked", err)
 	}
-	if err := s.WriteLaunchIntent(id); err != nil {
+	if err := s.WriteLaunchIntent(id, ""); err != nil {
 		t.Fatal(err)
 	}
 	got, err = s.ReadVM(id)
@@ -393,7 +432,7 @@ func TestManifestTempSymlinkIsNotFollowed(t *testing.T) {
 	if err := os.Symlink(outside, filepath.Join(s.VMDir(id), manifestName+manifestTmpExt)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.WriteLaunchIntent(id); err != nil {
+	if err := s.WriteLaunchIntent(id, ""); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(outside)
@@ -472,7 +511,7 @@ func TestReadVMRejectsInvalidTypedMetadata(t *testing.T) {
 	}, img); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.WriteLaunchIntent(id); err != nil {
+	if err := s.WriteLaunchIntent(id, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.CommitRunning(id, os.Getpid()); err != nil {

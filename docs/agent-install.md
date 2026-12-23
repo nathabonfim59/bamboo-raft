@@ -49,7 +49,7 @@ know what the agent will ask you for.
 ```sh
 git clone https://github.com/nathabonfim59/bamboo-raft
 cd bamboo-raft
-mise install   # Go and protoc, pinned in mise.toml
+make configure # Go, protoc and Ansible, pinned; needs mise
 make build     # bin/bbraft, bin/bbraft-server, bin/bbraft-node, bin/bbraft-guest
 ```
 
@@ -68,9 +68,7 @@ make -C images image
 Follow [infra: Setup](../infra/README.md#setup-on-your-machine):
 
 ```sh
-cd infra/ansible
-mise trust && mise install
-ansible-galaxy collection install -r requirements.yml
+cd infra/ansible   # `make configure` installed Ansible and its collections
 cp -r inventory.example inventory   # then fill hosts.yml and host_vars/
 ```
 

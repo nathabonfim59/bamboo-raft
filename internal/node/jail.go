@@ -45,6 +45,13 @@ type jailRunner interface {
 	SettleTools(ctx context.Context) (jailer.ToolReport, error)
 	// TargetHolder returns the attempt holding an inode (tool or VM).
 	TargetHolder(dev, ino uint64) (jailer.Ref, bool)
+	// EraseLeftovers removes the temporary records of an id without a
+	// reservation, and refuses while it has a record, a jail or a cgroup.
+	EraseLeftovers(ctx context.Context, id string) error
+	// StateDir is the jailer's directory, which an erase looks through again.
+	StateDir() string
+	// CgroupExists reads the cgroup tree for the id's cgroup.
+	CgroupExists(id string) (bool, error)
 }
 
 // jailRun is one launched jailer child. Wait is the sole consuming wait:
@@ -88,6 +95,14 @@ func (r jailerRunner) VerifyProcess(ctx context.Context, expected jailer.Record)
 func (r jailerRunner) SettleTools(ctx context.Context) (jailer.ToolReport, error) {
 	return r.m.SettleTools(ctx)
 }
+
+func (r jailerRunner) EraseLeftovers(ctx context.Context, id string) error {
+	return r.m.EraseLeftovers(ctx, id)
+}
+
+func (r jailerRunner) StateDir() string { return r.m.StateDir() }
+
+func (r jailerRunner) CgroupExists(id string) (bool, error) { return r.m.CgroupExists(id) }
 
 func (r jailerRunner) TargetHolder(dev, ino uint64) (jailer.Ref, bool) {
 	return r.m.TargetHolder(dev, ino)
@@ -286,6 +301,10 @@ func (p *jailedProcess) Stop(ctx context.Context) error {
 	return nil
 }
 
+// Kill kills the jailed QEMU at once (no QMP quit): a lazy restore's store
+// failure (failHydration). Done closes once the reaper proved the exit.
+func (p *jailedProcess) Kill(context.Context) error { return p.kill() }
+
 // Close releases the QMP connection without stopping QEMU.
 func (p *jailedProcess) Close() error {
 	if client := p.QMP(); client != nil {
@@ -294,7 +313,8 @@ func (p *jailedProcess) Close() error {
 	return nil
 }
 
-// QMP exposes the verified control connection.
+// QMP exposes the verified control connection: nil until it is set, and
+// never nil again after that, even when the connection is closed or lost.
 func (p *jailedProcess) QMP() *qmp.Client {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -400,6 +420,15 @@ func (m *Manager) cleanupWait() time.Duration {
 // finished by the caller. Every pinned descriptor is closed before return,
 // and immediately after the jailer call on both outcomes.
 func (m *Manager) launchJailed(ctx context.Context, v *vm, img storage.Image, nic *qemu.Network) (VMProcess, error) {
+	return m.launchJailedFor(ctx, v, img, nic, "")
+}
+
+// launchJailedFor is launchJailed; a non-empty resumeMID makes it the launch
+// of a memory resume of that snapshot: QEMU gets "-incoming defer"
+// (jailer.LaunchSpec.Resume), and the launch intent is the resume's
+// (storage.WriteJailedResumeLaunchIntent: the loading mark with the raised
+// epoch).
+func (m *Manager) launchJailedFor(ctx context.Context, v *vm, img storage.Image, nic *qemu.Network, resumeMID string) (VMProcess, error) {
 	if nic == nil {
 		return nil, errors.New("node: jailed launches require TAP networking")
 	}
@@ -418,7 +447,14 @@ func (m *Manager) launchJailed(ctx context.Context, v *vm, img storage.Image, ni
 	if err != nil {
 		return nil, err
 	}
-	args, err := m.jailLaunchConfig(meta, nic).JailedArgs()
+	cfg := m.jailLaunchConfig(meta, nic)
+	cfg.Incoming = resumeMID != ""
+	lazyLaunch := m.applyLazy(v, &cfg)
+	if lazyLaunch && cfg.Incoming {
+		// A hydrating VM keeps no RAM (SuspendVM refuses "hydrating").
+		return nil, errors.New("node: a memory resume of a lazy restore")
+	}
+	args, err := cfg.JailedArgs()
 	if err != nil {
 		return nil, err
 	}
@@ -427,6 +463,16 @@ func (m *Manager) launchJailed(ctx context.Context, v *vm, img storage.Image, ni
 		return nil, fmt.Errorf("pin launch resources: %w", err)
 	}
 	defer pins.Close()
+	var lazySocket jailer.LazySocketID
+	if lazyLaunch {
+		// The control directory exists from PinLaunch on: a fresh socket
+		// is bound through its pinned descriptor for this launch; the
+		// jailer requires exactly that inode, 0600 and the node's, and
+		// hands it to the attempt's uid.
+		if lazySocket, err = m.listenLazy(v, pins.Control); err != nil {
+			return nil, err
+		}
+	}
 	vsock, err := m.openJailVsock()
 	if err != nil {
 		return nil, fmt.Errorf("open vhost-vsock: %w", err)
@@ -434,15 +480,27 @@ func (m *Manager) launchJailed(ctx context.Context, v *vm, img storage.Image, ni
 	defer vsock.Close()
 	attempt := uuid.NewV7().String()
 	digest := argvDigest(append([]string{m.cfg.JailBinary}, args...))
-	if err := m.store.WriteJailedLaunchIntent(ctx, v.id, attempt, digest); err != nil {
+	if resumeMID != "" {
+		err = m.store.WriteJailedResumeLaunchIntent(ctx, v.id, attempt, digest, cfg.EffectiveMachine(), resumeMID)
+	} else {
+		err = m.store.WriteJailedLaunchIntent(ctx, v.id, attempt, digest, cfg.EffectiveMachine())
+	}
+	if err != nil {
 		return nil, fmt.Errorf("record launch intent: %w", err)
+	}
+	m.noteGuestBoot(v)
+	if resumeMID != "" {
+		m.probeMemory(v.id, pointResumeIntent)
 	}
 	ref := jailer.Ref{SandboxID: v.id, Attempt: attempt}
 	v.mu.Lock()
 	v.jail = ref
 	v.mu.Unlock()
 	stderr := &jailTail{}
-	run, err := m.jail.Start(ctx, buildJailSpec(v.id, attempt, m.cfg.JailBinary, args, nic, pins, vsock, limits, stderr))
+	spec := buildJailSpec(v.id, attempt, m.cfg.JailBinary, args, nic, pins, vsock, limits, stderr)
+	spec.Lazy, spec.LazySocket = lazyLaunch, lazySocket
+	spec.Resume = cfg.Incoming
+	run, err := m.jail.Start(ctx, spec)
 	// QEMU holds its own references now; the node's copies close here on
 	// both outcomes (the deferred closes are then no-ops).
 	closeErr := errors.Join(pins.Close(), vsock.Close())

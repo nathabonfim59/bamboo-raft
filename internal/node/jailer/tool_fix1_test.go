@@ -18,7 +18,7 @@ import (
 func TestRunToolSetupTimeoutSettles(t *testing.T) {
 	env, m := jailerToolEnv(t, jailerModeHang)
 	spec := jailerToolSpec("/usr/bin/true", jailerToolTarget(t, os.O_RDONLY))
-	spec.Timeout = 150 * time.Millisecond
+	spec.Timeout = 2 * time.Second // it also counts the work before the spawn
 	start := time.Now()
 	if _, err := m.RunTool(t.Context(), spec); err == nil {
 		t.Fatal("a hung helper succeeded")

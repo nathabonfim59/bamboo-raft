@@ -52,6 +52,10 @@ const (
 	fileTestMove   fileTestRPC = "MoveFile"
 	fileTestChmod  fileTestRPC = "ChmodFile"
 	fileTestWrite  fileTestRPC = "PutFile"
+
+	fileTestSearch  fileTestRPC = "SearchFiles"
+	fileTestFind    fileTestRPC = "FindInFiles"
+	fileTestReplace fileTestRPC = "ReplaceInFiles"
 )
 
 // fileTestNode wraps nodefake to count and record the file RPCs. Hooks replace
@@ -440,6 +444,12 @@ func (e *fileTestEnv) handler(op string) http.HandlerFunc {
 		return e.handlers.MoveFile
 	case "setFilePermissions":
 		return e.handlers.SetFilePermissions
+	case "searchFiles":
+		return e.handlers.SearchFiles
+	case "findInFiles":
+		return e.handlers.FindInFiles
+	case "replaceInFiles":
+		return e.handlers.ReplaceInFiles
 	}
 	e.t.Fatalf("unknown file operation %q", op)
 	return nil
@@ -603,6 +613,27 @@ func (c *fileTestFailingClient) ChmodFile(context.Context, *nodev1.ChmodFileRequ
 	return nil, status.Error(codes.Unimplemented, "not used")
 }
 
+func (c *fileTestFailingClient) SearchFiles(context.Context, *nodev1.SearchFilesRequest, ...grpc.CallOption) (*nodev1.SearchFilesResponse, error) {
+	if c.call == fileTestSearch {
+		return nil, c.err
+	}
+	return nil, status.Error(codes.Unimplemented, "not used")
+}
+
+func (c *fileTestFailingClient) FindInFiles(context.Context, *nodev1.FindInFilesRequest, ...grpc.CallOption) (*nodev1.FindInFilesResponse, error) {
+	if c.call == fileTestFind {
+		return nil, c.err
+	}
+	return nil, status.Error(codes.Unimplemented, "not used")
+}
+
+func (c *fileTestFailingClient) ReplaceInFiles(context.Context, *nodev1.ReplaceInFilesRequest, ...grpc.CallOption) (*nodev1.ReplaceInFilesResponse, error) {
+	if c.call == fileTestReplace {
+		return nil, c.err
+	}
+	return nil, status.Error(codes.Unimplemented, "not used")
+}
+
 func (c *fileTestFailingClient) PutFile(context.Context, ...grpc.CallOption) (grpc.ClientStreamingClient[nodev1.PutFileRequest, nodev1.PutFileResponse], error) {
 	if c.call == fileTestWrite {
 		return nil, c.err
@@ -622,6 +653,30 @@ type fileTestStubClient struct {
 	moveFn    func(context.Context, *nodev1.MoveFileRequest) (*nodev1.MoveFileResponse, error)
 	chmodFn   func(context.Context, *nodev1.ChmodFileRequest) (*nodev1.FileInfo, error)
 	putFileFn func(context.Context) (grpc.ClientStreamingClient[nodev1.PutFileRequest, nodev1.PutFileResponse], error)
+	searchFn  func(context.Context, *nodev1.SearchFilesRequest) (*nodev1.SearchFilesResponse, error)
+	findFn    func(context.Context, *nodev1.FindInFilesRequest) (*nodev1.FindInFilesResponse, error)
+	replaceFn func(context.Context, *nodev1.ReplaceInFilesRequest) (*nodev1.ReplaceInFilesResponse, error)
+}
+
+func (c *fileTestStubClient) SearchFiles(ctx context.Context, req *nodev1.SearchFilesRequest, _ ...grpc.CallOption) (*nodev1.SearchFilesResponse, error) {
+	if c.searchFn == nil {
+		return nil, status.Error(codes.Unimplemented, "not used")
+	}
+	return c.searchFn(ctx, req)
+}
+
+func (c *fileTestStubClient) FindInFiles(ctx context.Context, req *nodev1.FindInFilesRequest, _ ...grpc.CallOption) (*nodev1.FindInFilesResponse, error) {
+	if c.findFn == nil {
+		return nil, status.Error(codes.Unimplemented, "not used")
+	}
+	return c.findFn(ctx, req)
+}
+
+func (c *fileTestStubClient) ReplaceInFiles(ctx context.Context, req *nodev1.ReplaceInFilesRequest, _ ...grpc.CallOption) (*nodev1.ReplaceInFilesResponse, error) {
+	if c.replaceFn == nil {
+		return nil, status.Error(codes.Unimplemented, "not used")
+	}
+	return c.replaceFn(ctx, req)
 }
 
 func (c *fileTestStubClient) ReadFile(ctx context.Context, req *nodev1.ReadFileRequest, _ ...grpc.CallOption) (grpc.ServerStreamingClient[nodev1.ReadFileResponse], error) {

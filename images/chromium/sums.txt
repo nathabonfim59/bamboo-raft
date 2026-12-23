@@ -1,0 +1,36 @@
+# The pinned Chromium for the guest image: one file, so a change of source is
+# one edit. images/chromium_fetch.sh reads it (it never sources it) and
+# build.sh unpacks the .deb payloads it names into /opt/chromium. Every field
+# below that is empty fails the build closed.
+#
+# Source: Linux Mint 22.x's open-source chromium packages (Mint 22 is built on
+# Ubuntu 24.04 noble, so the libraries match the image's package set), from
+# Mint's signed archive. Fallback if these do not fit (missing noble
+# dependencies, no x86_64, no maintained updates): Debian bookworm's chromium
+# (glibc 2.36), same layout, a different REPO/SUITE/KEY.
+#
+# Pinned from the discovery run of 2026-12-18 (suite zena = Mint 22.3, component
+# upstream, one chromium package; chromium-dbg is not shipped). The archive
+# serves Release + Release.gpg (detached) over plain http: trust is the
+# signature chain only. To move the pin, run on a build machine (not a laptop):
+#     images/chromium_fetch.sh pin chromium
+# review its output (Depends, maintainer scripts) and paste the DEB line.
+REPO=http://packages.linuxmint.com
+SUITE=zena
+COMPONENT=upstream
+# The archive key: fetched from KEY_URL, accepted only when its fingerprint is
+# exactly KEY_FPR (40 hex digits, no spaces). The Release file must verify
+# against it before anything else is believed.
+KEY_URL=https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x302F0738F465C1535761F965A6616109451BBBF2
+KEY_FPR=302F0738F465C1535761F965A6616109451BBBF2
+# One line per .deb: DEB=<package> <version> <Filename in the archive> <sha256>.
+# The build checks the Release signature, that Release names the Packages
+# index, that the index's entry for the package agrees with this line, and the
+# downloaded file's sha256, before unpacking. No DEB line: the build fails.
+DEB=chromium 159.0.8154.58~linuxmint1+mint22.3 pool/upstream/c/chromium/chromium_159.0.8154.58~linuxmint1+mint22.3_amd64.deb aa03b3fab4199db9f0eb99d49c0943483413191548bb93807ad7d360c1a08946
+# "reviewed" after reading the maintainer scripts `pin` printed. The build runs
+# none of them, and refuses a package that has one until then. Reviewed: the
+# postinst only sets chrome-sandbox root-owned and setuid (4555) and the
+# trigger is ldconfig; the build removes chrome-sandbox instead (the sandbox is
+# the user-namespace one) and needs no ldconfig.
+MAINTAINER_SCRIPTS=reviewed

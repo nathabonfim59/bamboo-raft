@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"math"
 	"slices"
@@ -26,6 +27,30 @@ import (
 // is removed so the id can be created again.
 var errBootAborted = errors.New("node: boot aborted")
 
+// bootTimeoutError is a boot that BootTimeout ended while the worker itself
+// was still live (no last waiter gone, no delete, fence or shutdown): a failed
+// boot, kept FAILED, that callers see as DEADLINE_EXCEEDED. It unwraps only to
+// context.DeadlineExceeded, never to the phase's own error, so an abort marker
+// inside that error can never turn the timeout into an abort.
+type bootTimeoutError struct {
+	// phase names what the boot was doing, e.g. "waiting for the guest".
+	phase string
+	// timeout is the BootTimeout that expired.
+	timeout time.Duration
+	// cause is the phase's own failure, kept for its text only.
+	cause error
+}
+
+func (e *bootTimeoutError) Error() string {
+	msg := fmt.Sprintf("boot timed out after %s (%s)", e.timeout, e.phase)
+	if e.cause != nil {
+		msg += ": " + e.cause.Error()
+	}
+	return msg
+}
+
+func (e *bootTimeoutError) Unwrap() error { return context.DeadlineExceeded }
+
 // CreateVM boots a VM and blocks until its guest answers Ping. Concurrent
 // calls for one sandbox id share one boot. The boot itself belongs to the
 // manager: a successful VM survives the caller's context and a nodelink
@@ -38,7 +63,7 @@ func (m *Manager) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*n
 	// Register this attempt before doing any work: DeleteVM waits for every
 	// attempt that started before its fence to drain before returning OK.
 	m.mu.Lock()
-	if _, fenced := m.fence[id]; fenced {
+	if m.fencedLocked(id) {
 		m.mu.Unlock()
 		return nil, status.Errorf(codes.Aborted, "sandbox %s is being deleted", id)
 	}
@@ -58,7 +83,11 @@ func (m *Manager) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*n
 	// Phase 2 restores are validated before any reservation or record exists:
 	// a refused request leaves no VM.
 	var restore *restoreSource
-	if req.GetFromManifest() != "" {
+	if req.GetFromManifest() == "" {
+		if err := checkLazyRequest(req, nil); err != nil {
+			return nil, err
+		}
+	} else {
 		if err := m.checkFromManifest(req); err != nil {
 			return nil, err
 		}
@@ -66,6 +95,11 @@ func (m *Manager) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*n
 		if restore, err = m.loadRestore(ctx, req); err != nil {
 			return nil, err
 		}
+		if err := checkLazyRequest(req, restore.manifest); err != nil {
+			return nil, err
+		}
+		restore.lazy = !req.GetEager() && m.lazyAvailable()
+		restore.prefetch = slices.Clone(req.GetPrefetchChunks())
 	}
 	var snapshotRelease func()
 	if from := req.GetFromSnapshot(); from != "" {
@@ -94,7 +128,7 @@ func (m *Manager) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*n
 func (m *Manager) waitExisting(ctx context.Context, v *vm) (*nodev1.VM, error) {
 	v.mu.Lock()
 	if v.state == nodev1.VMState_VM_STATE_STOPPED {
-		out := v.cloneVM()
+		out := m.cloneVM(v)
 		v.mu.Unlock()
 		return out, nil
 	}
@@ -121,7 +155,7 @@ func (m *Manager) joinExisting(id string) (*vm, bool, error) {
 	if m.closed {
 		return nil, false, status.Error(codes.Unavailable, "node is shutting down")
 	}
-	if _, fenced := m.fence[id]; fenced {
+	if m.fencedLocked(id) {
 		return nil, false, status.Errorf(codes.Aborted, "sandbox %s is being deleted", id)
 	}
 	existing := m.vms[id]
@@ -157,7 +191,7 @@ func (m *Manager) joinCreate(req *nodev1.CreateVMRequest, snapshotRelease func()
 	if m.closed {
 		return nil, false, status.Error(codes.Unavailable, "node is shutting down")
 	}
-	if _, fenced := m.fence[id]; fenced {
+	if m.fencedLocked(id) {
 		return nil, false, status.Errorf(codes.Aborted, "sandbox %s is being deleted", id)
 	}
 	if existing := m.vms[id]; existing != nil {
@@ -223,6 +257,13 @@ func (m *Manager) joinCreate(req *nodev1.CreateVMRequest, snapshotRelease func()
 	if err := validHostname(req.GetHostname()); err != nil {
 		return nil, false, status.Errorf(codes.InvalidArgument, "%v", err)
 	}
+	if req.GetPool() && req.GetHostname() != "" {
+		return nil, false, status.Error(codes.InvalidArgument, "a pool VM has no hostname")
+	}
+	if mid := req.GetMachineId(); mid != "" && !qemu.ValidMachineID(mid) {
+		// The value is not echoed: it is a guest identity.
+		return nil, false, status.Error(codes.InvalidArgument, "machine_id is not 32 lowercase hex digits, or all zeros")
+	}
 	want := resourcesFrom(res)
 	if _, ok := want.diskBytes(); !ok {
 		return nil, false, status.Errorf(codes.ResourceExhausted, "disk_gib %d is too large", res.GetDiskGib())
@@ -253,6 +294,9 @@ func (m *Manager) joinCreate(req *nodev1.CreateVMRequest, snapshotRelease func()
 		return nil, false, status.Error(codes.ResourceExhausted, "no vsock CID is free")
 	}
 
+	// A pool VM holds its ingress whatever hold_ingress says: nobody's code
+	// runs in it before it is assigned.
+	hold := req.GetHoldIngress() || req.GetPool()
 	meta := storage.VMMeta{
 		SandboxID:       id,
 		Image:           img.ID,
@@ -264,8 +308,14 @@ func (m *Manager) joinCreate(req *nodev1.CreateVMRequest, snapshotRelease func()
 		Hostname:        req.GetHostname(),
 		VsockCID:        cid,
 		CreatedAtUnixMs: time.Now().UnixMilli(),
+		// Without a network there is no SSH ingress to hold, but the hold is
+		// still reported and survives a restart: then it is this field.
+		IngressHeld: hold && m.net == nil,
+		Pool:        req.GetPool(),
+		MachineID:   req.GetMachineId(),
 	}
 	v := &vm{
+		holdIngress:     hold,
 		id:              id,
 		meta:            meta,
 		state:           nodev1.VMState_VM_STATE_BOOTING,
@@ -408,14 +458,14 @@ func (m *Manager) waitBoot(ctx context.Context, v *vm, ticket uint64) (*nodev1.V
 		v.mu.Lock()
 		switch v.state {
 		case nodev1.VMState_VM_STATE_READY:
-			out := v.cloneVM()
+			out := m.cloneVM(v)
 			v.mu.Unlock()
 			return out, nil
 		case nodev1.VMState_VM_STATE_STOPPED:
 			bootErr := v.bootErr
 			var out *nodev1.VM
 			if bootErr == nil {
-				out = v.cloneVM()
+				out = m.cloneVM(v)
 			}
 			v.mu.Unlock()
 			if bootErr != nil {
@@ -437,6 +487,11 @@ func (m *Manager) waitBoot(ctx context.Context, v *vm, ticket uint64) (*nodev1.V
 				// DeleteVM fenced this boot: every caller that started before
 				// the delete observes ABORTED, never a resurrected VM.
 				return nil, status.Errorf(codes.Aborted, "sandbox %s was deleted while booting", v.id)
+			}
+			if te, ok := errors.AsType[*bootTimeoutError](bootErr); ok {
+				// BootTimeout expired with the boot still wanted: a failure
+				// with its own code, naming the phase it was in.
+				return nil, status.Error(codes.DeadlineExceeded, te.Error())
 			}
 			if re, ok := errors.AsType[*restoreError](bootErr); ok {
 				// A failed restore is a failed boot with its own code
@@ -500,7 +555,7 @@ func (m *Manager) boot(ctx context.Context, v *vm, img storage.Image) {
 	if v.bootGen == myGen {
 		v.bootErr = err
 		if err != nil && v.state != nodev1.VMState_VM_STATE_READY && v.state != nodev1.VMState_VM_STATE_STOPPED {
-			v.state = nodev1.VMState_VM_STATE_FAILED
+			v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 			v.errMsg = errorText(err)
 		}
 	}
@@ -512,29 +567,83 @@ func (m *Manager) boot(ctx context.Context, v *vm, img storage.Image) {
 // the VM READY. On failure it runs the cleanup policy before returning. A
 // StartVM boot (startKeep) replaces disk creation with the durable start
 // phase — manifest replacement and growth of the kept disk — inside this
-// same BootTimeout-bounded worker, and an aborted one returns to STOPPED
-// instead of removing the disk.
+// same worker, and an aborted one returns to STOPPED instead of removing the
+// disk.
+//
+// BootTimeout bounds only the work whose length does not depend on the
+// disk: a fresh overlay and the launch up to the guest's first answer. The
+// phases as long as the disk is large — a local snapshot copy, an eager
+// restore, a start waiting for a stopped-disk snapshot copy to release the
+// VM — run under the worker's own context alone (the last waiter, DeleteVM,
+// a fence and shutdown still cancel them), and BootTimeout starts again once
+// they are done. A BootTimeout that expires is a failed boot
+// ([bootTimeoutError]), never an abort.
 func (m *Manager) runBoot(ctx context.Context, v *vm, img storage.Image, myGen uint64) error {
 	workerCtx := ctx
-	deadline := time.Now().Add(m.cfg.BootTimeout)
-	diskCtx, cancelDisk := context.WithDeadline(workerCtx, deadline)
-	defer cancelDisk()
-
-	if !v.startKeep {
-		if err := m.createVMDisk(diskCtx, v, img); err != nil {
-			return m.failBoot(v, fmt.Errorf("create disk: %w", err))
+	timeout := m.cfg.BootTimeout
+	deadline := time.Now().Add(timeout)
+	// phase and deadlineCtx describe the running step: deadlineCtx is its
+	// BootTimeout-bounded context, nil while only the worker bounds it.
+	phase := "creating the disk"
+	var deadlineCtx context.Context
+	fail := func(err error) error {
+		if deadlineCtx != nil && workerCtx.Err() == nil && errors.Is(deadlineCtx.Err(), context.DeadlineExceeded) {
+			err = &bootTimeoutError{phase: phase, timeout: timeout, cause: err}
 		}
-		if v.restore != nil {
+		return m.failBoot(v, err)
+	}
+
+	// load is a memory resume this StartVM decided on (takeMemory), nil for a
+	// boot of the disk. Its file is closed on every way out, and removed if
+	// it was never unlinked (releaseLoad).
+	var load *memoryLoad
+	defer func() { m.releaseLoad(v, load) }()
+	if !v.startKeep {
+		diskCtx := workerCtx
+		if v.snapshotSource == nil {
+			// A fresh overlay is metadata only (qemu-img create and
+			// resize): a tool that hangs there fails the boot in time.
+			var cancelDisk context.CancelFunc
+			diskCtx, cancelDisk = context.WithDeadline(workerCtx, deadline)
+			defer cancelDisk()
+			deadlineCtx = diskCtx
+		}
+		err := m.createVMDisk(diskCtx, v, img)
+		if err != nil {
+			return fail(fmt.Errorf("create disk: %w", err))
+		}
+		deadlineCtx = nil
+		if v.snapshotSource != nil {
+			// The private copy of the snapshot is as long as the disk.
+			deadline = time.Now().Add(timeout)
+		}
+		switch {
+		case v.restore != nil && v.restore.lazy:
+			// A lazy restore writes its state and boots at once; the
+			// chunks come over the export (phase2_lazy.go).
+			if err := m.prepareLazy(v, img); err != nil {
+				return m.failBoot(v, fmt.Errorf("lazy restore: %w", err))
+			}
+		case v.restore != nil:
 			// An eager restore is as long as the disk is large: only the
 			// worker's own context (the last waiter, DeleteVM, shutdown)
 			// bounds it, and BootTimeout starts again once it is done.
 			if err := m.restoreDisk(workerCtx, v); err != nil {
 				return m.failBoot(v, err)
 			}
-			deadline = time.Now().Add(m.cfg.BootTimeout)
+			deadline = time.Now().Add(timeout)
 		}
+		// The create's disk is complete and safe to keep: an abort or a
+		// fence from here on settles the record STOPPED instead of removing
+		// a half-built (or wrongly filled) disk.
+		v.mu.Lock()
+		v.diskReady = true
+		v.mu.Unlock()
 	} else {
-		persisted, err := m.startDiskPhase(diskCtx, v)
+		// The start phase waits for the VM operation gate, which a
+		// SaveSnapshot of the stopped disk holds for its whole copy: only
+		// the worker bounds it, and BootTimeout starts again after it.
+		persisted, err := m.startDiskPhase(workerCtx, v)
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
 				// The last waiter left, a delete fence or the manager
@@ -545,130 +654,275 @@ func (m *Manager) runBoot(ctx context.Context, v *vm, img storage.Image, myGen u
 			m.settleFailedStart(v, err, persisted)
 			return err
 		}
-	}
-	ctx, cancel := context.WithDeadline(workerCtx, deadline)
-	defer cancel()
-	// The network lease belongs to the bounded shared boot worker, before the
-	// launch intent: nothing durable about the machine exists until the
-	// network it will run on is allocated, and a failure below releases it
-	// through failBoot once the absence of any QEMU is proven.
-	nic, lease, err := m.networkLaunchLease(ctx, v.id)
-	if err != nil {
-		return m.failBoot(v, err)
-	}
-	if lease != nil {
-		// The node's only copies of the lease descriptors close on every
-		// exit from here: the deferred backstop covers each pre-Start
-		// failure (the launch intent included), the explicit close below
-		// runs immediately after Start returned on both outcomes, and
-		// Lease.Close is idempotent, so exactly one close takes effect.
-		defer lease.Close()
-	}
-	var proc VMProcess
-	if m.jail != nil {
-		// The jailed launcher writes its own attempt-naming intent and
-		// claims the attempt before the jailer runs (launchJailed).
-		proc, err = m.launchJailed(ctx, v, img, nic)
-	} else {
-		if err := m.store.WriteLaunchIntent(v.id); err != nil {
-			return m.failBoot(v, fmt.Errorf("record launch intent: %w", err))
+		// A hydration the stop paused continues from its stored state;
+		// nothing launched yet, so a refusal leaves the VM STOPPED.
+		if err := m.resumeLazy(v); err != nil {
+			m.settleFailedStart(v, err, true)
+			return err
 		}
-		proc, err = m.launcher.Start(ctx, m.launchConfig(v.meta, nic), qemu.StartOptions{Logger: m.log})
+		// Phase 5: the snapshot is used or erased here, once (single use).
+		load = m.takeMemory(v)
+		deadline = time.Now().Add(timeout)
 	}
-	if lease != nil {
-		// QEMU duplicated the descriptors into the child (fd 3/4); the
-		// manager's copies go away on both outcomes, exactly here.
-		if cerr := lease.Close(); cerr != nil {
-			if err != nil {
-				err = errors.Join(err, cerr)
-			} else {
-				m.log.Warn("node: close network lease descriptors", "sandbox", v.id, "error", cerr)
+	// One pass boots the disk or resumes from memory. A refused resume ends
+	// its QEMU and boots the disk in a second pass, with a fresh BootTimeout.
+	for {
+		ctx, cancel := context.WithDeadline(workerCtx, deadline)
+		defer cancel()
+		deadlineCtx = ctx
+		// fallBack ends a refused resume's QEMU and records why, for the disk
+		// boot of the next pass. A boot whose waiters left, or that a delete or
+		// the shutdown stopped, is aborted instead (failBoot kills the QEMU).
+		fallBack := func(proc VMProcess, refused string) error {
+			m.releaseLoad(v, load)
+			load = nil
+			if workerCtx.Err() != nil {
+				return m.failBoot(v, errBootAborted)
 			}
+			if err := m.discardResume(v, proc); err != nil {
+				return fail(err)
+			}
+			m.resumeRefused(v, refused)
+			deadline = time.Now().Add(timeout)
+			return nil
 		}
-	}
-	if err != nil {
-		if proc != nil {
-			// The launcher could not prove the child dead and returned the
-			// live handle: attach it before the settlement, so failBoot's
-			// stop decides absence and no lease is released early.
+		phase = "allocating the network"
+		if lz := hydratingLazy(v); lz != nil {
+			// A store failure of the lazy restore ends the boot with its cause.
+			var abort context.CancelCauseFunc
+			ctx, abort = context.WithCancelCause(ctx)
+			defer abort(nil)
+			lz.setAbortBoot(abort)
+			defer lz.setAbortBoot(nil)
+		}
+		// The network lease belongs to the bounded shared boot worker, before the
+		// launch intent: nothing durable about the machine exists until the
+		// network it will run on is allocated, and a failure below releases it
+		// through failBoot once the absence of any QEMU is proven.
+		v.mu.Lock()
+		hold := v.holdIngress
+		v.mu.Unlock()
+		nic, lease, err := m.networkLaunchLease(ctx, v, hold)
+		if err != nil {
+			return fail(err)
+		}
+		if lease != nil {
+			// The node's only copies of the lease descriptors close on every
+			// exit from here: the deferred backstop covers each pre-Start
+			// failure (the launch intent included), the explicit close below
+			// runs immediately after Start returned on both outcomes, and
+			// Lease.Close is idempotent, so exactly one close takes effect.
+			defer lease.Close()
 			v.mu.Lock()
-			v.process = proc
+			v.ports.gen++
+			v.ports.setLocked(lease.Allocation)
 			v.mu.Unlock()
 		}
-		return m.failBoot(v, fmt.Errorf("launch: %w", err))
-	}
-	m.drains.Go(func() {
-		drainEvents(proc)
-	})
+		phase = "launching QEMU"
+		var proc VMProcess
+		if m.jail != nil {
+			// The jailed launcher writes its own attempt-naming intent and
+			// claims the attempt before the jailer runs (launchJailed).
+			resumeMID := ""
+			if load != nil {
+				resumeMID = load.rec.MemoryID
+			}
+			proc, err = m.launchJailedFor(ctx, v, img, nic, resumeMID)
+		} else {
+			cfg := m.launchConfig(v.meta, nic)
+			cfg.Incoming = load != nil
+			var ierr error
+			if load != nil {
+				ierr = m.store.WriteResumeLaunchIntent(v.id, cfg.EffectiveMachine(), load.rec.MemoryID)
+			} else {
+				ierr = m.store.WriteLaunchIntent(v.id, cfg.EffectiveMachine())
+			}
+			if ierr != nil {
+				return fail(fmt.Errorf("record launch intent: %w", ierr))
+			}
+			m.noteGuestBoot(v)
+			if load != nil {
+				m.probeMemory(v.id, pointResumeIntent)
+			}
+			if m.applyLazy(v, &cfg) {
+				if _, err := m.listenLazy(v, nil); err != nil {
+					return fail(err)
+				}
+			}
+			proc, err = m.launcher.Start(ctx, cfg, qemu.StartOptions{Logger: m.log})
+		}
+		if lease != nil {
+			// QEMU duplicated the descriptors into the child (fd 3/4); the
+			// manager's copies go away on both outcomes, exactly here.
+			if cerr := lease.Close(); cerr != nil {
+				if err != nil {
+					err = errors.Join(err, cerr)
+				} else {
+					m.log.Warn("node: close network lease descriptors", "sandbox", v.id, "error", cerr)
+				}
+			}
+		}
+		if err != nil {
+			if proc != nil {
+				// The launcher could not prove the child dead and returned the
+				// live handle: attach it before the settlement, so failBoot's
+				// stop decides absence and no lease is released early.
+				v.mu.Lock()
+				v.process = proc
+				v.mu.Unlock()
+			}
+			return fail(fmt.Errorf("launch: %w", err))
+		}
+		m.drains.Go(func() {
+			drainEvents(proc)
+		})
 
-	v.mu.Lock()
-	v.process = proc
-	deleting := v.deleting
-	v.mu.Unlock()
-	if deleting {
-		return m.failBoot(v, errBootAborted)
-	}
-	m.wg.Go(func() {
-		m.watch(v, proc)
-	})
-	if err := m.store.CommitRunning(v.id, proc.PID()); err != nil {
-		return m.failBoot(v, fmt.Errorf("record process identity: %w", err))
-	}
-	// QEMU runs paused (-S) until the dirty bitmap is in place (D2).
-	if err := m.startGuest(ctx, v.id, proc); err != nil {
-		return m.failBoot(v, err)
-	}
+		v.mu.Lock()
+		v.process = proc
+		deleting := v.deleting
+		lz := v.lazy
+		v.mu.Unlock()
+		if lz != nil {
+			lz.setGone(proc.Done())
+		}
+		if deleting {
+			return m.failBoot(v, errBootAborted)
+		}
+		m.wg.Go(func() {
+			m.watch(v, proc)
+		})
+		if err := m.store.CommitRunning(v.id, proc.PID()); err != nil {
+			return fail(fmt.Errorf("record process identity: %w", err))
+		}
+		if load == nil {
+			// QEMU runs paused (-S) until the dirty bitmap is in place (D2).
+			phase = "starting the guest"
+			if err := m.startGuest(ctx, v.id, proc); err != nil {
+				return fail(err)
+			}
+			if err := m.lazyStarted(v, proc); err != nil {
+				return fail(err)
+			}
+		} else {
+			// QEMU waits (-incoming defer): the RAM is loaded, the bitmap made
+			// healthy, then cont (memory_resume.go).
+			phase = "loading the memory snapshot"
+			if refused := m.loadMemory(ctx, v, proc, load); refused != "" {
+				if err := fallBack(proc, refused); err != nil {
+					return err
+				}
+				continue
+			}
+		}
 
-	conn, err := m.dialer.Dial(ctx, v.meta.VsockCID)
-	if err != nil {
-		return m.failBoot(v, fmt.Errorf("dial guest: %w", err))
-	}
-	client := guestv1.NewGuestClient(conn)
-	v.mu.Lock()
-	if v.deleting {
+		phase = "waiting for the guest"
+		// After a resume's cont the guest's suspend lease runs again: the
+		// dial, Ping and Resumed get their own bound well inside it.
+		guestCtx, guestCancel := ctx, context.CancelFunc(func() {})
+		if load != nil {
+			guestCtx, guestCancel = context.WithTimeout(ctx, m.resumeBound)
+			m.log.Info("node: resume: the guest runs; finishing its resume", "sandbox", v.id,
+				"lease_remaining_ms_at_suspend", load.rec.LeaseRemainingMs, "bound_ms", m.resumeBound.Milliseconds())
+		}
+		defer guestCancel()
+		conn, err := m.dialer.Dial(guestCtx, v.meta.VsockCID)
+		if err != nil {
+			if load != nil {
+				m.log.Warn("node: resume: dial the guest", "sandbox", v.id, "error", err)
+				if err := fallBack(proc, refusedGuest); err != nil {
+					return err
+				}
+				continue
+			}
+			return fail(fmt.Errorf("dial guest: %w", err))
+		}
+		client := guestv1.NewGuestClient(conn)
+		v.mu.Lock()
+		if v.deleting {
+			v.mu.Unlock()
+			conn.Close()
+			return m.failBoot(v, errBootAborted)
+		}
+		v.conn, v.client = conn, client
 		v.mu.Unlock()
-		conn.Close()
-		return m.failBoot(v, errBootAborted)
-	}
-	v.conn, v.client = conn, client
-	v.mu.Unlock()
 
-	if err := m.pingGuest(ctx, client); err != nil {
-		return m.failBoot(v, fmt.Errorf("guest did not answer: %w", err))
-	}
-	if m.beforeReady != nil {
-		// Test seam: stage the window between a successful Ping and the
-		// terminal READY transition.
-		m.beforeReady()
-	}
-	// Terminal transition: commit the ready metadata durably BEFORE (and
-	// under the same lock as) publishing READY. A stop that observes READY
-	// may then CommitStopped safely: no late CommitReady can clear the stop
-	// marker of a manifest whose QEMU record is already gone, which a
-	// restart would misread as a never-launched orphan and delete. The
-	// last waiter's cancellation and DeleteVM both take v.mu too, so the
-	// waiter check stays atomic with respect to them. A superseded
-	// generation (provably impossible before the flip, checked defensively)
-	// never publishes READY over a newer boot.
-	now := m.now().UnixMilli()
-	v.mu.Lock()
-	if v.deleting || v.waiters == 0 || ctx.Err() != nil || v.bootGen != myGen {
+		var envRevision uint64
+		if load == nil {
+			envRevision, err = m.pingGuest(ctx, client)
+			if err != nil {
+				return fail(fmt.Errorf("guest did not answer: %w", err))
+			}
+		} else {
+			phase = "finishing the memory resume"
+			var rev uint64
+			refused := ""
+			if _, perr := m.pingGuest(guestCtx, client); perr != nil {
+				// Never Resumed without a guest that answers: a call that
+				// fails on its way could not be retried.
+				m.log.Warn("node: resume: the guest did not answer", "sandbox", v.id, "error", perr)
+				refused = refusedGuest
+			} else {
+				rev, refused = m.finishResume(guestCtx, v, client, nic, load)
+			}
+			if refused != "" {
+				if err := fallBack(proc, refused); err != nil {
+					return err
+				}
+				continue
+			}
+			envRevision = rev
+			load.close()
+			m.log.Info("node: vm resumed from memory", "sandbox", v.id, "memory_id", load.rec.MemoryID)
+		}
+		if m.beforeReady != nil {
+			// Test seam: stage the window between a successful Ping and the
+			// terminal READY transition.
+			m.beforeReady()
+		}
+		// Terminal transition: commit the ready metadata durably BEFORE (and
+		// under the same lock as) publishing READY. A stop that observes READY
+		// may then CommitStopped safely: no late CommitReady can clear the stop
+		// marker of a manifest whose QEMU record is already gone, which a
+		// restart would misread as a never-launched orphan and delete. The
+		// last waiter's cancellation and DeleteVM both take v.mu too, so the
+		// waiter check stays atomic with respect to them. A superseded
+		// generation (provably impossible before the flip, checked defensively)
+		// never publishes READY over a newer boot.
+		now := m.now().UnixMilli()
+		v.mu.Lock()
+		if v.deleting || v.waiters == 0 || v.bootGen != myGen || workerCtx.Err() != nil {
+			v.mu.Unlock()
+			return m.failBoot(v, errBootAborted)
+		}
+		if err := context.Cause(ctx); err != nil {
+			// BootTimeout ran out just after the guest answered (a failed
+			// boot, kept FAILED), or the lazy restore ended the boot with its
+			// cause (the abort it always was).
+			v.mu.Unlock()
+			if errors.Is(err, context.DeadlineExceeded) {
+				return fail(err)
+			}
+			return m.failBoot(v, errBootAborted)
+		}
+		hydratedAt, err := m.store.CommitReady(v.id, now)
+		if err != nil {
+			v.mu.Unlock()
+			return fail(fmt.Errorf("record ready metadata: %w", err))
+		}
+		v.state = nodev1.VMState_VM_STATE_READY
+		m.startSessionWorkLocked(v.enterReadyLocked(m.ctx, envRevision))
+		v.readyCommitted(now, hydratedAt)
 		v.mu.Unlock()
-		return m.failBoot(v, errBootAborted)
+		// A restore that reached READY notes its manifest as recent (D14); a
+		// restore that failed before READY never does.
+		m.noteRestoreReady(v)
+		if m.afterReady != nil {
+			// Test seam: the point where a late ready-write used to race a
+			// concurrent stop's durable stopped record.
+			m.afterReady()
+		}
+		return nil
 	}
-	if err := m.store.CommitReady(v.id, now); err != nil {
-		v.mu.Unlock()
-		return m.failBoot(v, fmt.Errorf("record ready metadata: %w", err))
-	}
-	v.state = nodev1.VMState_VM_STATE_READY
-	v.readyCommitted(now)
-	v.mu.Unlock()
-	if m.afterReady != nil {
-		// Test seam: the point where a late ready-write used to race a
-		// concurrent stop's durable stopped record.
-		m.afterReady()
-	}
-	return nil
 }
 
 // createVMDisk builds either a fresh overlay or a private snapshot child. The
@@ -688,17 +942,30 @@ func (m *Manager) createVMDisk(ctx context.Context, v *vm, img storage.Image) er
 // private disk for GetVM/ListVMs until DeleteVM. Capacity is released only
 // after cleanup, so a re-create cannot race a live QEMU.
 func (m *Manager) failBoot(v *vm, cause error) error {
+	if lerr := lazyFailure(v); lerr != nil && !errors.Is(cause, errBootAborted) && !errors.Is(cause, context.Canceled) {
+		// The lazy restore's store failure is why the boot ended (D11).
+		cause = lerr
+	}
 	v.mu.Lock()
 	proc := v.process
-	conn := v.conn
-	v.process, v.conn, v.client = nil, nil, nil
+	conn := v.detachGuestLocked(errSessionFailed)
+	v.process = nil
 	deleting := v.deleting
+	// A self-fence (fence.go) marks the record before it cancels the boot:
+	// the QEMU is killed at once and a complete disk returns to STOPPED below
+	// instead of being removed with an abandoned create.
+	fenced := v.meta.FencedAtUnixMs != 0
+	diskReady := v.diskReady
 	v.mu.Unlock()
 
 	var errs []error
 	var stopErr error
 	if proc != nil {
-		stopErr = stopProcess(proc)
+		if fenced {
+			stopErr = killProcess(proc)
+		} else {
+			stopErr = stopProcess(proc)
+		}
 		if stopErr != nil {
 			errs = append(errs, stopErr)
 		}
@@ -707,6 +974,23 @@ func (m *Manager) failBoot(v *vm, cause error) error {
 		errs = append(errs, conn.Close())
 	}
 	aborted := deleting || m.ctx.Err() != nil || errors.Is(cause, context.Canceled) || errors.Is(cause, errBootAborted)
+	if !aborted && proc == nil && !v.startKeep && !diskReady && m.vmRecordGone(v.id) {
+		// A create whose disk step failed after storage already removed the
+		// half-built directory (CreateVM/CreateVMFromSnapshot clean up after
+		// themselves): nothing of it is on disk, so the record goes as an
+		// aborted create's does — a FAILED record kept only in memory would
+		// vanish at the next restart — while the caller still sees the real
+		// cause as a failed boot instead of a missing-manifest error.
+		aborted = true
+	}
+	if stopErr == nil {
+		// QEMU is gone (or never ran): the lazy export may close now. A
+		// restore whose disk is kept is paused, not ended (a fence, an
+		// aborted or failed start, a failed create kept FAILED): its state
+		// is persisted for the next launch. Only a disk about to be removed
+		// with an aborted create skips that.
+		m.closeLazy(v, fenced || v.startKeep || !aborted)
+	}
 	if stopErr != nil {
 		// Absence is unproven for every failure cause: keep the live handle
 		// and its reservation so DeleteVM can try again instead of removing
@@ -744,7 +1028,7 @@ func (m *Manager) failBoot(v *vm, cause error) error {
 		}
 	}
 	if stopErr == nil && netErr == nil {
-		if err := m.releaseNetwork(v.id); err != nil {
+		if err := m.releaseNetwork(v); err != nil {
 			netErr = err
 			errs = append(errs, netErr)
 			aborted = false
@@ -752,7 +1036,11 @@ func (m *Manager) failBoot(v *vm, cause error) error {
 	}
 
 	removalFailed := false
-	if aborted && v.startKeep && !deleting {
+	// A create's disk is kept only when the fence stopped a complete one. A
+	// plain canceled create keeps its existing contract (record and disk
+	// removed), and a disk canceled before its phase completed is never
+	// claimed STOPPED. An aborted StartVM always returns its kept disk.
+	if aborted && (v.startKeep || (fenced && diskReady)) && !deleting {
 		// An aborted StartVM discards only the boot attempt: the kept disk
 		// returns to STOPPED. A DeleteVM-fenced abort (deleting) skips this
 		// and loses the disk together with the delete below.
@@ -800,13 +1088,22 @@ func (m *Manager) failBoot(v *vm, cause error) error {
 	}
 	errs = append(errs, m.store.SetVMError(v.id, persisted.Error()))
 	if stopErr == nil && !removalFailed && netErr == nil {
-		// Done is proven and no owned files remain: the runtime reservation
-		// can be handed out again while the disk stays for GetVM/ListVMs.
+		// Done is proven: the runtime reservation can be handed out again
+		// while the disk stays for GetVM/ListVMs. The disk of a failed
+		// StartVM stays reserved too.
 		m.mu.Lock()
-		m.releaseReservationLocked(v)
+		v.mu.Lock()
+		m.releaseFailedLocked(v)
+		v.mu.Unlock()
 		m.mu.Unlock()
 	}
 	return errors.Join(append([]error{cause}, errs...)...)
+}
+
+// vmRecordGone reports whether the VM's manifest is provably absent.
+func (m *Manager) vmRecordGone(id string) bool {
+	_, err := m.store.ReadVM(id)
+	return errors.Is(err, fs.ErrNotExist)
 }
 
 // abortStart finalizes an aborted StartVM boot: the process is already
@@ -835,7 +1132,7 @@ func (m *Manager) abortStart(v *vm, cause error, errs []error) error {
 	if persistErr != nil {
 		msg := "stop after aborted start did not persist: " + persistErr.Error()
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 		v.errMsg = msg
 		perr := m.store.SetVMError(v.id, msg)
 		v.mu.Unlock()
@@ -850,7 +1147,7 @@ func (m *Manager) abortStart(v *vm, cause error, errs []error) error {
 	// its reservation changes with this worker's.
 	m.releaseComputeLocked(v)
 	m.reserveStoppedDiskLocked(v)
-	v.state = nodev1.VMState_VM_STATE_STOPPED
+	v.setStateLocked(nodev1.VMState_VM_STATE_STOPPED, errSessionStopped)
 	v.errMsg = ""
 	v.bootErr = nil
 	v.mu.Unlock()
@@ -875,30 +1172,32 @@ func (m *Manager) launchConfig(meta storage.VMMeta, nic *qemu.Network) qemu.Conf
 		Nested:       m.cfg.Nested,
 		CPUFeatures:  m.cfg.CPUFeatures,
 		Hostname:     meta.Hostname,
+		MachineID:    meta.MachineID,
+		Machine:      m.cfg.Machine,
 		Network:      nic,
 	}
 }
 
 // pingGuest polls Ping until the guest answers or the boot deadline ends.
 // Dialing is lazy, so the first Ping also establishes the vsock connection.
-func (m *Manager) pingGuest(ctx context.Context, client guestv1.GuestClient) error {
+func (m *Manager) pingGuest(ctx context.Context, client guestv1.GuestClient) (envRevision uint64, err error) {
 	backoff := 50 * time.Millisecond
 	for {
 		pingCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		_, err := client.Ping(pingCtx, &guestv1.PingRequest{})
+		res, err := client.Ping(pingCtx, &guestv1.PingRequest{})
 		cancel()
 		if err == nil {
-			return nil
+			return res.GetEnvironmentRevision(), nil
 		}
 		if ctx.Err() != nil {
-			return context.Cause(ctx)
+			return 0, context.Cause(ctx)
 		}
 		timer := time.NewTimer(backoff)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return context.Cause(ctx)
+			return 0, context.Cause(ctx)
 		}
 		backoff = min(backoff*2, 500*time.Millisecond)
 	}
@@ -967,11 +1266,16 @@ func (m *Manager) watch(v *vm, proc VMProcess) {
 	if err := proc.Err(); err != nil {
 		msg = err.Error()
 	}
+	if v.lazy != nil {
+		if err := v.lazy.failure(); err != nil {
+			// failHydration killed it (D11).
+			msg = err.Error()
+		}
+	}
 	v.process = nil
-	v.state = nodev1.VMState_VM_STATE_FAILED
+	v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 	v.errMsg = msg
-	conn := v.conn
-	v.conn, v.client = nil, nil
+	conn := v.detachGuestLocked(errSessionFailed)
 
 	// Persist under both locks: v.mu keeps DeleteVM from replacing the manifest
 	// during the write, while m.mu keeps stop/start accounting outside the
@@ -985,6 +1289,8 @@ func (m *Manager) watch(v *vm, proc VMProcess) {
 	}
 	v.mu.Unlock()
 	m.mu.Unlock()
+	// The VM died by itself: nobody saw how its commands ended.
+	m.endCommands(m.commandsOf(v), nodev1.CommandStatus_COMMAND_STATUS_LOST)
 	if m.afterFailurePublish != nil {
 		// Test seam: the point between the failure publication and the
 		// network release, with the operation gate held.
@@ -996,7 +1302,7 @@ func (m *Manager) watch(v *vm, proc VMProcess) {
 	jailErr := m.settleJailDetached(v, proc)
 	var relErr error
 	if jailErr == nil {
-		relErr = m.releaseNetwork(v.id)
+		relErr = m.releaseNetwork(v)
 	}
 	// The reservation settlement is one atomic critical section, and only a
 	// proven release may free anything.
@@ -1010,7 +1316,7 @@ func (m *Manager) watch(v *vm, proc VMProcess) {
 				m.log.Warn("node: persist release failure", "sandbox", v.id, "error", perr)
 			}
 		case relErr == nil:
-			m.releaseReservationLocked(v)
+			m.releaseFailedLocked(v)
 		default:
 			v.errMsg = "vm exited; releasing its network failed (retry with StopVM or DeleteVM): " + relErr.Error()
 			if perr := m.store.SetVMError(v.id, v.errMsg); perr != nil {
@@ -1023,6 +1329,9 @@ func (m *Manager) watch(v *vm, proc VMProcess) {
 	if conn != nil {
 		conn.Close()
 	}
+	// QEMU is gone: the lazy export and fetcher end. The disk is kept, so
+	// the hydration's state is too: StopVM then StartVM continue it.
+	m.closeLazy(v, true)
 	if persistErr != nil {
 		m.log.Warn("node: persist vm failure", "sandbox", v.id, "error", persistErr)
 	}
@@ -1043,7 +1352,7 @@ func (m *Manager) GetVM(_ context.Context, req *nodev1.GetVMRequest) (*nodev1.VM
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
-	return v.cloneVM(), nil
+	return m.cloneVM(v), nil
 }
 
 // ListVMs returns every VM record, sorted by id.
@@ -1055,7 +1364,7 @@ func (m *Manager) ListVMs(context.Context, *nodev1.ListVMsRequest) (*nodev1.List
 	for _, v := range vms {
 		v.mu.Lock()
 		if !v.deleting {
-			out.Vms = append(out.Vms, v.cloneVM())
+			out.Vms = append(out.Vms, m.cloneVM(v))
 		}
 		v.mu.Unlock()
 	}
@@ -1067,7 +1376,8 @@ func (m *Manager) ListVMs(context.Context, *nodev1.ListVMsRequest) (*nodev1.List
 
 // DeleteVM stops the VM, removes its disk and releases its capacity and CID.
 // It is idempotent: an unknown or malformed sandbox id is OK. Deleting while a
-// boot is in flight waits for that boot's cleanup, then deletes.
+// boot is in flight waits for that boot's cleanup, then deletes. Once it has
+// begun, only the wait for the VM operation gate ends with the caller.
 func (m *Manager) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*nodev1.DeleteVMResponse, error) {
 	id := req.GetSandboxId()
 	if !ids.ValidSandbox(id) {
@@ -1086,7 +1396,7 @@ func (m *Manager) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*n
 		token := &fenceToken{}
 		m.fence[id] = token
 		m.mu.Unlock()
-		err := m.waitCreateFence(ctx, id)
+		err := m.waitCreateFence(ctx, id, m.deleteBound)
 		if err == nil {
 			m.mu.Lock()
 			if m.fence[id] == token {
@@ -1112,13 +1422,32 @@ func (m *Manager) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*n
 		return &nodev1.DeleteVMResponse{}, nil
 	}
 	m.mu.Unlock()
+	if err := m.deleteKnown(ctx, v, m.deleteBound); err != nil {
+		return nil, err
+	}
+	return &nodev1.DeleteVMResponse{}, nil
+}
+
+// waitBound derives the context that bounds a delete's waits for other calls
+// from its caller's.
+type waitBound func(context.Context) (context.Context, context.CancelFunc)
+
+// deleteBound is DeleteVM's waitBound: a client that went away must not cancel
+// the delete, so it has a time of its own. An erase uses context.WithCancel.
+func (m *Manager) deleteBound(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(ctx), m.cfg.BootTimeout+time.Minute)
+}
+
+// deleteKnown deletes VM v, or joins the delete of it that is running.
+func (m *Manager) deleteKnown(ctx context.Context, v *vm, bound waitBound) error {
+	id := v.id
 	// Publish this generation's attempt BEFORE waiting for the VM gate. A Save
 	// can hold that gate; duplicates arriving meanwhile must join this attempt,
 	// not become a second owner that silently retries a failed first one.
 	m.mu.Lock()
 	if m.vms[id] != v {
 		m.mu.Unlock()
-		return &nodev1.DeleteVMResponse{}, nil
+		return nil
 	}
 	v.mu.Lock()
 	if v.deleting {
@@ -1126,15 +1455,13 @@ func (m *Manager) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*n
 		v.deleteWaiters++
 		v.mu.Unlock()
 		m.mu.Unlock()
-		if err := m.waitDeleteAttempt(ctx, v, att); err != nil {
-			return nil, err
-		}
-		return &nodev1.DeleteVMResponse{}, nil
+		return m.waitDeleteAttempt(ctx, v, att, bound)
 	}
 	token := &fenceToken{}
 	m.fence[id] = token
 	att := &deleteAttempt{done: make(chan struct{})}
 	v.deleting = true
+	v.leaveReadyLocked(errSessionDeleted)
 	v.del = att
 	cancel := v.bootCancel
 	bootDone := v.bootDone
@@ -1160,19 +1487,19 @@ func (m *Manager) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*n
 		m.mu.Unlock()
 	}()
 	if err := acquireVMOperation(ctx, v); err != nil {
-		finishDeleteAttempt(v, att, err)
+		m.finishDeleteAttempt(v, att, err)
 		if m.afterCanceledDeleteAttempt != nil {
 			m.afterCanceledDeleteAttempt()
 		}
-		return nil, err
+		return err
 	}
 	defer releaseVMOperation(v)
 
-	err := m.deleteOwned(ctx, v, cancel, bootDone)
+	err := m.deleteOwned(ctx, v, cancel, bootDone, bound)
 	// Earlier CreateVM attempts may still be blocked on a snapshot pin and
 	// have no bootDone yet. They are counted from RPC entry and must observe
 	// the fence before DeleteVM can return OK.
-	fenceErr := m.waitCreateFence(ctx, id)
+	fenceErr := m.waitCreateFence(ctx, id, bound)
 	if fenceErr == nil {
 		m.mu.Lock()
 		if m.fence[id] == token {
@@ -1182,21 +1509,26 @@ func (m *Manager) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*n
 	}
 	err = errors.Join(err, fenceErr)
 
-	finishDeleteAttempt(v, att, err)
+	m.finishDeleteAttempt(v, att, err)
 	if err != nil {
-		return nil, status.Errorf(codes.Internal, "delete %s: %v", id, err)
+		return status.Errorf(codes.Internal, "delete %s: %v", id, err)
 	}
-	return &nodev1.DeleteVMResponse{}, nil
+	return nil
 }
 
 // finishDeleteAttempt publishes the result and closes the attempt channel
 // atomically. A retry starts only after deleting=false is visible, and old
 // waiters hold the previous attempt pointer, so they never observe the retry.
-func finishDeleteAttempt(v *vm, att *deleteAttempt, err error) {
+//
+// A failed attempt lifts the fence: a record still READY with its guest
+// connection (the attempt never reached the detach) is servable again and
+// gets a new ready session.
+func (m *Manager) finishDeleteAttempt(v *vm, att *deleteAttempt, err error) {
 	v.mu.Lock()
 	att.err = err
 	if err != nil {
 		v.deleting = false
+		m.startSessionWorkLocked(v.rearmReadyLocked(m.ctx))
 	}
 	close(att.done)
 	v.mu.Unlock()
@@ -1205,8 +1537,8 @@ func finishDeleteAttempt(v *vm, att *deleteAttempt, err error) {
 // waitDeleteAttempt joins one already-published attempt. A duplicate always
 // waits for the exact owner it observed, including while that owner is still
 // blocked behind a Save's snapshot gate.
-func (m *Manager) waitDeleteAttempt(ctx context.Context, v *vm, att *deleteAttempt) error {
-	waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.cfg.BootTimeout+time.Minute)
+func (m *Manager) waitDeleteAttempt(ctx context.Context, v *vm, att *deleteAttempt, bound waitBound) error {
+	waitCtx, cancel := bound(ctx)
 	defer cancel()
 	select {
 	case <-att.done:
@@ -1227,8 +1559,8 @@ func (m *Manager) waitDeleteAttempt(ctx context.Context, v *vm, att *deleteAttem
 }
 
 // waitCreateFence drains every create attempt registered before the delete.
-func (m *Manager) waitCreateFence(ctx context.Context, id string) error {
-	waitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), m.cfg.BootTimeout+time.Minute)
+func (m *Manager) waitCreateFence(ctx context.Context, id string, bound waitBound) error {
+	waitCtx, cancel := bound(ctx)
 	defer cancel()
 	for {
 		m.mu.Lock()
@@ -1246,13 +1578,12 @@ func (m *Manager) waitCreateFence(ctx context.Context, id string) error {
 }
 
 // deleteOwned performs the cleanup for the single owner of a VM generation.
-func (m *Manager) deleteOwned(ctx context.Context, v *vm, cancel context.CancelFunc, bootDone <-chan struct{}) error {
+func (m *Manager) deleteOwned(ctx context.Context, v *vm, cancel context.CancelFunc, bootDone <-chan struct{}, bound waitBound) error {
 	if cancel != nil {
 		cancel()
 	}
-	// The boot worker owns its cleanup; wait for it. Delete must not be
-	// canceled by a client that went away.
-	waitCtx, waitCancel := context.WithTimeout(context.WithoutCancel(ctx), m.cfg.BootTimeout+time.Minute)
+	// The boot worker owns its cleanup; wait for it.
+	waitCtx, waitCancel := bound(ctx)
 	defer waitCancel()
 	select {
 	case <-bootDone:
@@ -1288,19 +1619,28 @@ func (m *Manager) deleteOwned(ctx context.Context, v *vm, cancel context.CancelF
 			return err
 		}
 	}
+	// QEMU is gone, whatever else fails from here on. The commands a memory
+	// snapshot kept running go with it (RemoveVM takes its file): LOST, as
+	// DropMemory ends them; first, since an end is first-wins.
+	m.endSuspended(v)
+	m.endCommands(m.commandsOf(v), nodev1.CommandStatus_COMMAND_STATUS_STOPPED)
 	v.mu.Lock()
 	v.process = nil
-	v.conn, v.client = nil, nil
+	// The connection read above is the one closed below, as before.
+	v.detachGuestLocked(errSessionDeleted)
 	v.mu.Unlock()
 	if conn != nil {
 		conn.Close()
 	}
+	// Only after QEMU is gone: the stream, the fetcher and the export end
+	// and the socket goes, before the directory is removed.
+	m.closeLazy(v, false)
 	// The machine is proven gone (or never ran): release its jail, then its
 	// network, before anything durable is removed, so a failed release finds
 	// record, disk and reservation untouched for this DeleteVM's retry.
 	if err := m.settleJailDetached(v, proc); err != nil {
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionDeleted)
 		v.errMsg = "delete failed: " + err.Error()
 		persistErr := m.store.SetVMError(v.id, v.errMsg)
 		v.mu.Unlock()
@@ -1310,15 +1650,15 @@ func (m *Manager) deleteOwned(ctx context.Context, v *vm, cancel context.CancelF
 	// keeps everything: disk, network and reservation, until it is settled.
 	if err := m.diskHeldByTool(v.id); err != nil {
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionDeleted)
 		v.errMsg = "delete failed: " + err.Error()
 		persistErr := m.store.SetVMError(v.id, v.errMsg)
 		v.mu.Unlock()
 		return errors.Join(err, persistErr)
 	}
-	if err := m.releaseNetwork(v.id); err != nil {
+	if err := m.releaseNetwork(v); err != nil {
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionDeleted)
 		v.errMsg = "delete failed: " + err.Error()
 		persistErr := m.store.SetVMError(v.id, v.errMsg)
 		v.mu.Unlock()
@@ -1329,7 +1669,7 @@ func (m *Manager) deleteOwned(ctx context.Context, v *vm, cancel context.CancelF
 		// FAILED record (and its reservation) instead of pretending the VM
 		// no longer exists.
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionDeleted)
 		v.errMsg = "delete failed: " + err.Error()
 		persistErr := m.store.SetVMError(v.id, v.errMsg)
 		v.mu.Unlock()

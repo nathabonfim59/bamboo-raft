@@ -72,8 +72,16 @@ func (*PingRequest) Descriptor() ([]byte, []int) {
 }
 
 type PingResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Version       string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"` // bbraft-guest build version
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	Version string                 `protobuf:"bytes,1,opt,name=version,proto3" json:"version,omitempty"` // bbraft-guest build version
+	// Phase 3: the TCP port of the guest agent's health listener on the
+	// guest's address, which the node's health probe connects to; 0 = none.
+	HealthPort uint32 `protobuf:"varint,2,opt,name=health_port,json=healthPort,proto3" json:"health_port,omitempty"`
+	// Phase 4: the environment revision in force (ApplyEnvironment); 0 if none.
+	// It lets a restarted node report nodev1.VM.environment_revision.
+	EnvironmentRevision uint64 `protobuf:"varint,3,opt,name=environment_revision,json=environmentRevision,proto3" json:"environment_revision,omitempty"`
+	// Phase 6: EnsureDesktopRequest.view and chrome_profile_dir are honoured.
+	DesktopViews  bool `protobuf:"varint,4,opt,name=desktop_views,json=desktopViews,proto3" json:"desktop_views,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -113,6 +121,27 @@ func (x *PingResponse) GetVersion() string {
 		return x.Version
 	}
 	return ""
+}
+
+func (x *PingResponse) GetHealthPort() uint32 {
+	if x != nil {
+		return x.HealthPort
+	}
+	return 0
+}
+
+func (x *PingResponse) GetEnvironmentRevision() uint64 {
+	if x != nil {
+		return x.EnvironmentRevision
+	}
+	return 0
+}
+
+func (x *PingResponse) GetDesktopViews() bool {
+	if x != nil {
+		return x.DesktopViews
+	}
+	return false
 }
 
 type ExecRequest struct {
@@ -1188,6 +1217,946 @@ func (x *AddSSHKeyResponse) GetHostKey() string {
 	return ""
 }
 
+type EnsureDesktopRequest struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	View             nodev1.DesktopView     `protobuf:"varint,1,opt,name=view,proto3,enum=bbraft.node.v1.DesktopView" json:"view,omitempty"`
+	ChromeProfileDir string                 `protobuf:"bytes,2,opt,name=chrome_profile_dir,json=chromeProfileDir,proto3" json:"chrome_profile_dir,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *EnsureDesktopRequest) Reset() {
+	*x = EnsureDesktopRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EnsureDesktopRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EnsureDesktopRequest) ProtoMessage() {}
+
+func (x *EnsureDesktopRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EnsureDesktopRequest.ProtoReflect.Descriptor instead.
+func (*EnsureDesktopRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *EnsureDesktopRequest) GetView() nodev1.DesktopView {
+	if x != nil {
+		return x.View
+	}
+	return nodev1.DesktopView(0)
+}
+
+func (x *EnsureDesktopRequest) GetChromeProfileDir() string {
+	if x != nil {
+		return x.ChromeProfileDir
+	}
+	return ""
+}
+
+type ApplyEnvironmentRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Revision       uint64                 `protobuf:"varint,1,opt,name=revision,proto3" json:"revision,omitempty"` // >= 1
+	Env            map[string]string      `protobuf:"bytes,2,rep,name=env,proto3" json:"env,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	Files          []*nodev1.SecretFile   `protobuf:"bytes,3,rep,name=files,proto3" json:"files,omitempty"`
+	Scrub          bool                   `protobuf:"varint,4,opt,name=scrub,proto3" json:"scrub,omitempty"`
+	ScrubPaths     []string               `protobuf:"bytes,5,rep,name=scrub_paths,json=scrubPaths,proto3" json:"scrub_paths,omitempty"`
+	GitCredentials bool                   `protobuf:"varint,6,opt,name=git_credentials,json=gitCredentials,proto3" json:"git_credentials,omitempty"`
+	// Phase 7: nodev1.ApplyEnvironmentRequest.wipe_creator_logins.
+	WipeCreatorLogins bool `protobuf:"varint,7,opt,name=wipe_creator_logins,json=wipeCreatorLogins,proto3" json:"wipe_creator_logins,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *ApplyEnvironmentRequest) Reset() {
+	*x = ApplyEnvironmentRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplyEnvironmentRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplyEnvironmentRequest) ProtoMessage() {}
+
+func (x *ApplyEnvironmentRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplyEnvironmentRequest.ProtoReflect.Descriptor instead.
+func (*ApplyEnvironmentRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *ApplyEnvironmentRequest) GetRevision() uint64 {
+	if x != nil {
+		return x.Revision
+	}
+	return 0
+}
+
+func (x *ApplyEnvironmentRequest) GetEnv() map[string]string {
+	if x != nil {
+		return x.Env
+	}
+	return nil
+}
+
+func (x *ApplyEnvironmentRequest) GetFiles() []*nodev1.SecretFile {
+	if x != nil {
+		return x.Files
+	}
+	return nil
+}
+
+func (x *ApplyEnvironmentRequest) GetScrub() bool {
+	if x != nil {
+		return x.Scrub
+	}
+	return false
+}
+
+func (x *ApplyEnvironmentRequest) GetScrubPaths() []string {
+	if x != nil {
+		return x.ScrubPaths
+	}
+	return nil
+}
+
+func (x *ApplyEnvironmentRequest) GetGitCredentials() bool {
+	if x != nil {
+		return x.GitCredentials
+	}
+	return false
+}
+
+func (x *ApplyEnvironmentRequest) GetWipeCreatorLogins() bool {
+	if x != nil {
+		return x.WipeCreatorLogins
+	}
+	return false
+}
+
+type ListProcessesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Limit         uint32                 `protobuf:"varint,1,opt,name=limit,proto3" json:"limit,omitempty"` // 0: 500; at most 500 (INVALID_ARGUMENT above)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListProcessesRequest) Reset() {
+	*x = ListProcessesRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListProcessesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListProcessesRequest) ProtoMessage() {}
+
+func (x *ListProcessesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListProcessesRequest.ProtoReflect.Descriptor instead.
+func (*ListProcessesRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ListProcessesRequest) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type StatsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StatsRequest) Reset() {
+	*x = StatsRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StatsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StatsRequest) ProtoMessage() {}
+
+func (x *StatsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StatsRequest.ProtoReflect.Descriptor instead.
+func (*StatsRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{24}
+}
+
+type PrepareSuspendRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LeaseMs       uint32                 `protobuf:"varint,1,opt,name=lease_ms,json=leaseMs,proto3" json:"lease_ms,omitempty"`          // as FreezeRequest.lease_ms
+	DropCaches    bool                   `protobuf:"varint,2,opt,name=drop_caches,json=dropCaches,proto3" json:"drop_caches,omitempty"` // drop the page cache before the file system freeze
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrepareSuspendRequest) Reset() {
+	*x = PrepareSuspendRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrepareSuspendRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrepareSuspendRequest) ProtoMessage() {}
+
+func (x *PrepareSuspendRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrepareSuspendRequest.ProtoReflect.Descriptor instead.
+func (*PrepareSuspendRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *PrepareSuspendRequest) GetLeaseMs() uint32 {
+	if x != nil {
+		return x.LeaseMs
+	}
+	return 0
+}
+
+func (x *PrepareSuspendRequest) GetDropCaches() bool {
+	if x != nil {
+		return x.DropCaches
+	}
+	return false
+}
+
+type PrepareSuspendResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As FreezeResponse; Thaw and Resumed take the token.
+	LeaseToken           string `protobuf:"bytes,1,opt,name=lease_token,json=leaseToken,proto3" json:"lease_token,omitempty"`
+	LeaseExpiresAtUnixMs int64  `protobuf:"varint,2,opt,name=lease_expires_at_unix_ms,json=leaseExpiresAtUnixMs,proto3" json:"lease_expires_at_unix_ms,omitempty"`
+	LeaseRemainingMs     uint64 `protobuf:"varint,3,opt,name=lease_remaining_ms,json=leaseRemainingMs,proto3" json:"lease_remaining_ms,omitempty"`
+	// A process of the guest has /dev/kvm open.
+	KvmInUse      bool `protobuf:"varint,4,opt,name=kvm_in_use,json=kvmInUse,proto3" json:"kvm_in_use,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PrepareSuspendResponse) Reset() {
+	*x = PrepareSuspendResponse{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PrepareSuspendResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PrepareSuspendResponse) ProtoMessage() {}
+
+func (x *PrepareSuspendResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PrepareSuspendResponse.ProtoReflect.Descriptor instead.
+func (*PrepareSuspendResponse) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *PrepareSuspendResponse) GetLeaseToken() string {
+	if x != nil {
+		return x.LeaseToken
+	}
+	return ""
+}
+
+func (x *PrepareSuspendResponse) GetLeaseExpiresAtUnixMs() int64 {
+	if x != nil {
+		return x.LeaseExpiresAtUnixMs
+	}
+	return 0
+}
+
+func (x *PrepareSuspendResponse) GetLeaseRemainingMs() uint64 {
+	if x != nil {
+		return x.LeaseRemainingMs
+	}
+	return 0
+}
+
+func (x *PrepareSuspendResponse) GetKvmInUse() bool {
+	if x != nil {
+		return x.KvmInUse
+	}
+	return false
+}
+
+type ResumedRequest struct {
+	state      protoimpl.MessageState `protogen:"open.v1"`
+	LeaseToken string                 `protobuf:"bytes,1,opt,name=lease_token,json=leaseToken,proto3" json:"lease_token,omitempty"`
+	// The node's wall clock when it sent the request.
+	NowUnixNs int64 `protobuf:"varint,2,opt,name=now_unix_ns,json=nowUnixNs,proto3" json:"now_unix_ns,omitempty"`
+	// 32 fresh random bytes from the node.
+	RandomSeed []byte `protobuf:"bytes,3,opt,name=random_seed,json=randomSeed,proto3" json:"random_seed,omitempty"`
+	// Unset: the address stays (user-mode networking).
+	Network       *GuestNetwork `protobuf:"bytes,4,opt,name=network,proto3" json:"network,omitempty"`
+	Hostname      string        `protobuf:"bytes,5,opt,name=hostname,proto3" json:"hostname,omitempty"` // empty: unchanged
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumedRequest) Reset() {
+	*x = ResumedRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumedRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumedRequest) ProtoMessage() {}
+
+func (x *ResumedRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumedRequest.ProtoReflect.Descriptor instead.
+func (*ResumedRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *ResumedRequest) GetLeaseToken() string {
+	if x != nil {
+		return x.LeaseToken
+	}
+	return ""
+}
+
+func (x *ResumedRequest) GetNowUnixNs() int64 {
+	if x != nil {
+		return x.NowUnixNs
+	}
+	return 0
+}
+
+func (x *ResumedRequest) GetRandomSeed() []byte {
+	if x != nil {
+		return x.RandomSeed
+	}
+	return nil
+}
+
+func (x *ResumedRequest) GetNetwork() *GuestNetwork {
+	if x != nil {
+		return x.Network
+	}
+	return nil
+}
+
+func (x *ResumedRequest) GetHostname() string {
+	if x != nil {
+		return x.Hostname
+	}
+	return ""
+}
+
+// GuestNetwork is the guest's address in tap networking.
+type GuestNetwork struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Address       string                 `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"` // with its prefix length, e.g. "10.0.0.5/24"
+	Gateway       string                 `protobuf:"bytes,2,opt,name=gateway,proto3" json:"gateway,omitempty"`
+	Mac           string                 `protobuf:"bytes,3,opt,name=mac,proto3" json:"mac,omitempty"` // e.g. "52:54:00:0a:00:05"
+	Resolvers     []string               `protobuf:"bytes,4,rep,name=resolvers,proto3" json:"resolvers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GuestNetwork) Reset() {
+	*x = GuestNetwork{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GuestNetwork) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GuestNetwork) ProtoMessage() {}
+
+func (x *GuestNetwork) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GuestNetwork.ProtoReflect.Descriptor instead.
+func (*GuestNetwork) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *GuestNetwork) GetAddress() string {
+	if x != nil {
+		return x.Address
+	}
+	return ""
+}
+
+func (x *GuestNetwork) GetGateway() string {
+	if x != nil {
+		return x.Gateway
+	}
+	return ""
+}
+
+func (x *GuestNetwork) GetMac() string {
+	if x != nil {
+		return x.Mac
+	}
+	return ""
+}
+
+func (x *GuestNetwork) GetResolvers() []string {
+	if x != nil {
+		return x.Resolvers
+	}
+	return nil
+}
+
+type ResumedResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The environment revision in force, as PingResponse.environment_revision.
+	EnvironmentRevision uint64 `protobuf:"varint,1,opt,name=environment_revision,json=environmentRevision,proto3" json:"environment_revision,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ResumedResponse) Reset() {
+	*x = ResumedResponse{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumedResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumedResponse) ProtoMessage() {}
+
+func (x *ResumedResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumedResponse.ProtoReflect.Descriptor instead.
+func (*ResumedResponse) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *ResumedResponse) GetEnvironmentRevision() uint64 {
+	if x != nil {
+		return x.EnvironmentRevision
+	}
+	return 0
+}
+
+type SetHostnameRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Hostname      string                 `protobuf:"bytes,1,opt,name=hostname,proto3" json:"hostname,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetHostnameRequest) Reset() {
+	*x = SetHostnameRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetHostnameRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetHostnameRequest) ProtoMessage() {}
+
+func (x *SetHostnameRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetHostnameRequest.ProtoReflect.Descriptor instead.
+func (*SetHostnameRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *SetHostnameRequest) GetHostname() string {
+	if x != nil {
+		return x.Hostname
+	}
+	return ""
+}
+
+type SetHostnameResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetHostnameResponse) Reset() {
+	*x = SetHostnameResponse{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetHostnameResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetHostnameResponse) ProtoMessage() {}
+
+func (x *SetHostnameResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetHostnameResponse.ProtoReflect.Descriptor instead.
+func (*SetHostnameResponse) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{31}
+}
+
+type SearchFilesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"` // empty: the home directory
+	Pattern       string                 `protobuf:"bytes,2,opt,name=pattern,proto3" json:"pattern,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SearchFilesRequest) Reset() {
+	*x = SearchFilesRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SearchFilesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SearchFilesRequest) ProtoMessage() {}
+
+func (x *SearchFilesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SearchFilesRequest.ProtoReflect.Descriptor instead.
+func (*SearchFilesRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *SearchFilesRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *SearchFilesRequest) GetPattern() string {
+	if x != nil {
+		return x.Pattern
+	}
+	return ""
+}
+
+type FindInFilesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"` // empty: the home directory
+	Pattern       string                 `protobuf:"bytes,2,opt,name=pattern,proto3" json:"pattern,omitempty"`
+	Regex         bool                   `protobuf:"varint,3,opt,name=regex,proto3" json:"regex,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FindInFilesRequest) Reset() {
+	*x = FindInFilesRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[33]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FindInFilesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FindInFilesRequest) ProtoMessage() {}
+
+func (x *FindInFilesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[33]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FindInFilesRequest.ProtoReflect.Descriptor instead.
+func (*FindInFilesRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{33}
+}
+
+func (x *FindInFilesRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *FindInFilesRequest) GetPattern() string {
+	if x != nil {
+		return x.Pattern
+	}
+	return ""
+}
+
+func (x *FindInFilesRequest) GetRegex() bool {
+	if x != nil {
+		return x.Regex
+	}
+	return false
+}
+
+type ReplaceInFilesRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Paths         []string               `protobuf:"bytes,1,rep,name=paths,proto3" json:"paths,omitempty"`
+	Pattern       string                 `protobuf:"bytes,2,opt,name=pattern,proto3" json:"pattern,omitempty"`
+	NewValue      string                 `protobuf:"bytes,3,opt,name=new_value,json=newValue,proto3" json:"new_value,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReplaceInFilesRequest) Reset() {
+	*x = ReplaceInFilesRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[34]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReplaceInFilesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReplaceInFilesRequest) ProtoMessage() {}
+
+func (x *ReplaceInFilesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[34]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReplaceInFilesRequest.ProtoReflect.Descriptor instead.
+func (*ReplaceInFilesRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{34}
+}
+
+func (x *ReplaceInFilesRequest) GetPaths() []string {
+	if x != nil {
+		return x.Paths
+	}
+	return nil
+}
+
+func (x *ReplaceInFilesRequest) GetPattern() string {
+	if x != nil {
+		return x.Pattern
+	}
+	return ""
+}
+
+func (x *ReplaceInFilesRequest) GetNewValue() string {
+	if x != nil {
+		return x.NewValue
+	}
+	return ""
+}
+
+type RemoveSSHKeysRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Fingerprints  []string               `protobuf:"bytes,1,rep,name=fingerprints,proto3" json:"fingerprints,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RemoveSSHKeysRequest) Reset() {
+	*x = RemoveSSHKeysRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[35]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RemoveSSHKeysRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RemoveSSHKeysRequest) ProtoMessage() {}
+
+func (x *RemoveSSHKeysRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[35]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RemoveSSHKeysRequest.ProtoReflect.Descriptor instead.
+func (*RemoveSSHKeysRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{35}
+}
+
+func (x *RemoveSSHKeysRequest) GetFingerprints() []string {
+	if x != nil {
+		return x.Fingerprints
+	}
+	return nil
+}
+
+type TreeRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	MaxEntries    uint32                 `protobuf:"varint,1,opt,name=max_entries,json=maxEntries,proto3" json:"max_entries,omitempty"` // as nodev1.InspectTreeRequest; the node sends it resolved (never 0)
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *TreeRequest) Reset() {
+	*x = TreeRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[36]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *TreeRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*TreeRequest) ProtoMessage() {}
+
+func (x *TreeRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[36]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use TreeRequest.ProtoReflect.Descriptor instead.
+func (*TreeRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{36}
+}
+
+func (x *TreeRequest) GetMaxEntries() uint32 {
+	if x != nil {
+		return x.MaxEntries
+	}
+	return 0
+}
+
+type ReadRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	Offset        uint64                 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
+	Length        uint64                 `protobuf:"varint,3,opt,name=length,proto3" json:"length,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadRequest) Reset() {
+	*x = ReadRequest{}
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[37]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadRequest) ProtoMessage() {}
+
+func (x *ReadRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[37]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadRequest.ProtoReflect.Descriptor instead.
+func (*ReadRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_guest_v1_guest_proto_rawDescGZIP(), []int{37}
+}
+
+func (x *ReadRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ReadRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *ReadRequest) GetLength() uint64 {
+	if x != nil {
+		return x.Length
+	}
+	return 0
+}
+
 type PutFileRequest_Header struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Path          string                 `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
@@ -1198,7 +2167,7 @@ type PutFileRequest_Header struct {
 
 func (x *PutFileRequest_Header) Reset() {
 	*x = PutFileRequest_Header{}
-	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[22]
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1210,7 +2179,7 @@ func (x *PutFileRequest_Header) String() string {
 func (*PutFileRequest_Header) ProtoMessage() {}
 
 func (x *PutFileRequest_Header) ProtoReflect() protoreflect.Message {
-	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[22]
+	mi := &file_bbraft_guest_v1_guest_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1245,9 +2214,13 @@ var File_bbraft_guest_v1_guest_proto protoreflect.FileDescriptor
 const file_bbraft_guest_v1_guest_proto_rawDesc = "" +
 	"\n" +
 	"\x1bbbraft/guest/v1/guest.proto\x12\x0fbbraft.guest.v1\x1a\x19bbraft/node/v1/node.proto\"\r\n" +
-	"\vPingRequest\"(\n" +
+	"\vPingRequest\"\xa1\x01\n" +
 	"\fPingResponse\x12\x18\n" +
-	"\aversion\x18\x01 \x01(\tR\aversion\"\xd3\x01\n" +
+	"\aversion\x18\x01 \x01(\tR\aversion\x12\x1f\n" +
+	"\vhealth_port\x18\x02 \x01(\rR\n" +
+	"healthPort\x121\n" +
+	"\x14environment_revision\x18\x03 \x01(\x04R\x13environmentRevision\x12#\n" +
+	"\rdesktop_views\x18\x04 \x01(\bR\fdesktopViews\"\xd3\x01\n" +
 	"\vExecRequest\x12\x18\n" +
 	"\acommand\x18\x01 \x01(\tR\acommand\x12\x10\n" +
 	"\x03cwd\x18\x02 \x01(\tR\x03cwd\x127\n" +
@@ -1327,8 +2300,74 @@ const file_bbraft_guest_v1_guest_proto_rawDesc = "" +
 	"public_key\x18\x01 \x01(\tR\tpublicKey\"B\n" +
 	"\x11AddSSHKeyResponse\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12\x19\n" +
-	"\bhost_key\x18\x02 \x01(\tR\ahostKey2\xb6\n" +
+	"\bhost_key\x18\x02 \x01(\tR\ahostKey\"u\n" +
+	"\x14EnsureDesktopRequest\x12/\n" +
+	"\x04view\x18\x01 \x01(\x0e2\x1b.bbraft.node.v1.DesktopViewR\x04view\x12,\n" +
+	"\x12chrome_profile_dir\x18\x02 \x01(\tR\x10chromeProfileDir\"\xf4\x02\n" +
+	"\x17ApplyEnvironmentRequest\x12\x1a\n" +
+	"\brevision\x18\x01 \x01(\x04R\brevision\x12C\n" +
+	"\x03env\x18\x02 \x03(\v21.bbraft.guest.v1.ApplyEnvironmentRequest.EnvEntryR\x03env\x120\n" +
+	"\x05files\x18\x03 \x03(\v2\x1a.bbraft.node.v1.SecretFileR\x05files\x12\x14\n" +
+	"\x05scrub\x18\x04 \x01(\bR\x05scrub\x12\x1f\n" +
+	"\vscrub_paths\x18\x05 \x03(\tR\n" +
+	"scrubPaths\x12'\n" +
+	"\x0fgit_credentials\x18\x06 \x01(\bR\x0egitCredentials\x12.\n" +
+	"\x13wipe_creator_logins\x18\a \x01(\bR\x11wipeCreatorLogins\x1a6\n" +
+	"\bEnvEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\",\n" +
+	"\x14ListProcessesRequest\x12\x14\n" +
+	"\x05limit\x18\x01 \x01(\rR\x05limit\"\x0e\n" +
+	"\fStatsRequest\"S\n" +
+	"\x15PrepareSuspendRequest\x12\x19\n" +
+	"\blease_ms\x18\x01 \x01(\rR\aleaseMs\x12\x1f\n" +
+	"\vdrop_caches\x18\x02 \x01(\bR\n" +
+	"dropCaches\"\xbd\x01\n" +
+	"\x16PrepareSuspendResponse\x12\x1f\n" +
+	"\vlease_token\x18\x01 \x01(\tR\n" +
+	"leaseToken\x126\n" +
+	"\x18lease_expires_at_unix_ms\x18\x02 \x01(\x03R\x14leaseExpiresAtUnixMs\x12,\n" +
+	"\x12lease_remaining_ms\x18\x03 \x01(\x04R\x10leaseRemainingMs\x12\x1c\n" +
 	"\n" +
+	"kvm_in_use\x18\x04 \x01(\bR\bkvmInUse\"\xcc\x01\n" +
+	"\x0eResumedRequest\x12\x1f\n" +
+	"\vlease_token\x18\x01 \x01(\tR\n" +
+	"leaseToken\x12\x1e\n" +
+	"\vnow_unix_ns\x18\x02 \x01(\x03R\tnowUnixNs\x12$\n" +
+	"\vrandom_seed\x18\x03 \x01(\fB\x03\x80\x01\x01R\n" +
+	"randomSeed\x127\n" +
+	"\anetwork\x18\x04 \x01(\v2\x1d.bbraft.guest.v1.GuestNetworkR\anetwork\x12\x1a\n" +
+	"\bhostname\x18\x05 \x01(\tR\bhostname\"r\n" +
+	"\fGuestNetwork\x12\x18\n" +
+	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x18\n" +
+	"\agateway\x18\x02 \x01(\tR\agateway\x12\x10\n" +
+	"\x03mac\x18\x03 \x01(\tR\x03mac\x12\x1c\n" +
+	"\tresolvers\x18\x04 \x03(\tR\tresolvers\"D\n" +
+	"\x0fResumedResponse\x121\n" +
+	"\x14environment_revision\x18\x01 \x01(\x04R\x13environmentRevision\"0\n" +
+	"\x12SetHostnameRequest\x12\x1a\n" +
+	"\bhostname\x18\x01 \x01(\tR\bhostname\"\x15\n" +
+	"\x13SetHostnameResponse\"B\n" +
+	"\x12SearchFilesRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x18\n" +
+	"\apattern\x18\x02 \x01(\tR\apattern\"X\n" +
+	"\x12FindInFilesRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x18\n" +
+	"\apattern\x18\x02 \x01(\tR\apattern\x12\x14\n" +
+	"\x05regex\x18\x03 \x01(\bR\x05regex\"d\n" +
+	"\x15ReplaceInFilesRequest\x12\x14\n" +
+	"\x05paths\x18\x01 \x03(\tR\x05paths\x12\x18\n" +
+	"\apattern\x18\x02 \x01(\tR\apattern\x12\x1b\n" +
+	"\tnew_value\x18\x03 \x01(\tR\bnewValue\":\n" +
+	"\x14RemoveSSHKeysRequest\x12\"\n" +
+	"\ffingerprints\x18\x01 \x03(\tR\ffingerprints\".\n" +
+	"\vTreeRequest\x12\x1f\n" +
+	"\vmax_entries\x18\x01 \x01(\rR\n" +
+	"maxEntries\"Q\n" +
+	"\vReadRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
+	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x16\n" +
+	"\x06length\x18\x03 \x01(\x04R\x06length2\x98\x13\n" +
 	"\x05Guest\x12C\n" +
 	"\x04Ping\x12\x1c.bbraft.guest.v1.PingRequest\x1a\x1d.bbraft.guest.v1.PingResponse\x12A\n" +
 	"\x04Exec\x12\x1c.bbraft.guest.v1.ExecRequest\x1a\x19.bbraft.node.v1.ExecEvent0\x01\x12M\n" +
@@ -1348,7 +2387,23 @@ const file_bbraft_guest_v1_guest_proto_rawDesc = "" +
 	"\aMakeDir\x12\x1f.bbraft.guest.v1.MakeDirRequest\x1a\x18.bbraft.node.v1.FileInfo\x12N\n" +
 	"\bMoveFile\x12 .bbraft.guest.v1.MoveFileRequest\x1a .bbraft.node.v1.MoveFileResponse\x12H\n" +
 	"\tChmodFile\x12!.bbraft.guest.v1.ChmodFileRequest\x1a\x18.bbraft.node.v1.FileInfo\x12R\n" +
-	"\tAddSSHKey\x12!.bbraft.guest.v1.AddSSHKeyRequest\x1a\".bbraft.guest.v1.AddSSHKeyResponseBEZCgithub.com/nathabonfim59/bamboo-raft/internal/proto/guestv1;guestv1b\x06proto3"
+	"\tAddSSHKey\x12!.bbraft.guest.v1.AddSSHKeyRequest\x1a\".bbraft.guest.v1.AddSSHKeyResponse\x12D\n" +
+	"\bOpenPort\x12\x19.bbraft.node.v1.PortFrame\x1a\x19.bbraft.node.v1.PortFrame(\x010\x01\x12G\n" +
+	"\x05Calls\x12\x1f.bbraft.node.v1.GuestCallResult\x1a\x19.bbraft.node.v1.GuestCall(\x010\x01\x12O\n" +
+	"\rEnsureDesktop\x12%.bbraft.guest.v1.EnsureDesktopRequest\x1a\x17.bbraft.node.v1.Desktop\x12f\n" +
+	"\x10ApplyEnvironment\x12(.bbraft.guest.v1.ApplyEnvironmentRequest\x1a(.bbraft.node.v1.ApplyEnvironmentResponse\x12S\n" +
+	"\rListProcesses\x12%.bbraft.guest.v1.ListProcessesRequest\x1a\x1b.bbraft.node.v1.ProcessList\x12E\n" +
+	"\x05Stats\x12\x1d.bbraft.guest.v1.StatsRequest\x1a\x1d.bbraft.node.v1.SandboxSample\x12a\n" +
+	"\x0ePrepareSuspend\x12&.bbraft.guest.v1.PrepareSuspendRequest\x1a'.bbraft.guest.v1.PrepareSuspendResponse\x12L\n" +
+	"\aResumed\x12\x1f.bbraft.guest.v1.ResumedRequest\x1a .bbraft.guest.v1.ResumedResponse\x12X\n" +
+	"\vSetHostname\x12#.bbraft.guest.v1.SetHostnameRequest\x1a$.bbraft.guest.v1.SetHostnameResponse\x12W\n" +
+	"\vSearchFiles\x12#.bbraft.guest.v1.SearchFilesRequest\x1a#.bbraft.node.v1.SearchFilesResponse\x12W\n" +
+	"\vFindInFiles\x12#.bbraft.guest.v1.FindInFilesRequest\x1a#.bbraft.node.v1.FindInFilesResponse\x12`\n" +
+	"\x0eReplaceInFiles\x12&.bbraft.guest.v1.ReplaceInFilesRequest\x1a&.bbraft.node.v1.ReplaceInFilesResponse\x12]\n" +
+	"\rRemoveSSHKeys\x12%.bbraft.guest.v1.RemoveSSHKeysRequest\x1a%.bbraft.node.v1.RemoveSSHKeysResponse2\xa5\x01\n" +
+	"\tInspector\x12K\n" +
+	"\x04Tree\x12\x1c.bbraft.guest.v1.TreeRequest\x1a#.bbraft.node.v1.InspectTreeResponse0\x01\x12K\n" +
+	"\x04Read\x12\x1c.bbraft.guest.v1.ReadRequest\x1a#.bbraft.node.v1.InspectReadResponse0\x01BEZCgithub.com/nathabonfim59/bamboo-raft/internal/proto/guestv1;guestv1b\x06proto3"
 
 var (
 	file_bbraft_guest_v1_guest_proto_rawDescOnce sync.Once
@@ -1362,87 +2417,154 @@ func file_bbraft_guest_v1_guest_proto_rawDescGZIP() []byte {
 	return file_bbraft_guest_v1_guest_proto_rawDescData
 }
 
-var file_bbraft_guest_v1_guest_proto_msgTypes = make([]protoimpl.MessageInfo, 24)
+var file_bbraft_guest_v1_guest_proto_msgTypes = make([]protoimpl.MessageInfo, 42)
 var file_bbraft_guest_v1_guest_proto_goTypes = []any{
-	(*PingRequest)(nil),                // 0: bbraft.guest.v1.PingRequest
-	(*PingResponse)(nil),               // 1: bbraft.guest.v1.PingResponse
-	(*ExecRequest)(nil),                // 2: bbraft.guest.v1.ExecRequest
-	(*PutFileRequest)(nil),             // 3: bbraft.guest.v1.PutFileRequest
-	(*FreezeRequest)(nil),              // 4: bbraft.guest.v1.FreezeRequest
-	(*FreezeResponse)(nil),             // 5: bbraft.guest.v1.FreezeResponse
-	(*ThawRequest)(nil),                // 6: bbraft.guest.v1.ThawRequest
-	(*ThawResponse)(nil),               // 7: bbraft.guest.v1.ThawResponse
-	(*StartProcessRequest)(nil),        // 8: bbraft.guest.v1.StartProcessRequest
-	(*GetProcessRequest)(nil),          // 9: bbraft.guest.v1.GetProcessRequest
-	(*AttachProcessRequest)(nil),       // 10: bbraft.guest.v1.AttachProcessRequest
-	(*KillProcessRequest)(nil),         // 11: bbraft.guest.v1.KillProcessRequest
-	(*ReadFileRequest)(nil),            // 12: bbraft.guest.v1.ReadFileRequest
-	(*StatFileRequest)(nil),            // 13: bbraft.guest.v1.StatFileRequest
-	(*ListFilesRequest)(nil),           // 14: bbraft.guest.v1.ListFilesRequest
-	(*DeleteFileRequest)(nil),          // 15: bbraft.guest.v1.DeleteFileRequest
-	(*MakeDirRequest)(nil),             // 16: bbraft.guest.v1.MakeDirRequest
-	(*MoveFileRequest)(nil),            // 17: bbraft.guest.v1.MoveFileRequest
-	(*ChmodFileRequest)(nil),           // 18: bbraft.guest.v1.ChmodFileRequest
-	(*AddSSHKeyRequest)(nil),           // 19: bbraft.guest.v1.AddSSHKeyRequest
-	(*AddSSHKeyResponse)(nil),          // 20: bbraft.guest.v1.AddSSHKeyResponse
-	nil,                                // 21: bbraft.guest.v1.ExecRequest.EnvEntry
-	(*PutFileRequest_Header)(nil),      // 22: bbraft.guest.v1.PutFileRequest.Header
-	nil,                                // 23: bbraft.guest.v1.StartProcessRequest.EnvEntry
-	(*nodev1.ExecEvent)(nil),           // 24: bbraft.node.v1.ExecEvent
-	(*nodev1.PutFileResponse)(nil),     // 25: bbraft.node.v1.PutFileResponse
-	(*nodev1.Process)(nil),             // 26: bbraft.node.v1.Process
-	(*nodev1.ProcessOutput)(nil),       // 27: bbraft.node.v1.ProcessOutput
-	(*nodev1.ProcessEvent)(nil),        // 28: bbraft.node.v1.ProcessEvent
-	(*nodev1.KillProcessResponse)(nil), // 29: bbraft.node.v1.KillProcessResponse
-	(*nodev1.ReadFileResponse)(nil),    // 30: bbraft.node.v1.ReadFileResponse
-	(*nodev1.FileInfo)(nil),            // 31: bbraft.node.v1.FileInfo
-	(*nodev1.ListFilesResponse)(nil),   // 32: bbraft.node.v1.ListFilesResponse
-	(*nodev1.DeleteFileResponse)(nil),  // 33: bbraft.node.v1.DeleteFileResponse
-	(*nodev1.MoveFileResponse)(nil),    // 34: bbraft.node.v1.MoveFileResponse
+	(*PingRequest)(nil),                     // 0: bbraft.guest.v1.PingRequest
+	(*PingResponse)(nil),                    // 1: bbraft.guest.v1.PingResponse
+	(*ExecRequest)(nil),                     // 2: bbraft.guest.v1.ExecRequest
+	(*PutFileRequest)(nil),                  // 3: bbraft.guest.v1.PutFileRequest
+	(*FreezeRequest)(nil),                   // 4: bbraft.guest.v1.FreezeRequest
+	(*FreezeResponse)(nil),                  // 5: bbraft.guest.v1.FreezeResponse
+	(*ThawRequest)(nil),                     // 6: bbraft.guest.v1.ThawRequest
+	(*ThawResponse)(nil),                    // 7: bbraft.guest.v1.ThawResponse
+	(*StartProcessRequest)(nil),             // 8: bbraft.guest.v1.StartProcessRequest
+	(*GetProcessRequest)(nil),               // 9: bbraft.guest.v1.GetProcessRequest
+	(*AttachProcessRequest)(nil),            // 10: bbraft.guest.v1.AttachProcessRequest
+	(*KillProcessRequest)(nil),              // 11: bbraft.guest.v1.KillProcessRequest
+	(*ReadFileRequest)(nil),                 // 12: bbraft.guest.v1.ReadFileRequest
+	(*StatFileRequest)(nil),                 // 13: bbraft.guest.v1.StatFileRequest
+	(*ListFilesRequest)(nil),                // 14: bbraft.guest.v1.ListFilesRequest
+	(*DeleteFileRequest)(nil),               // 15: bbraft.guest.v1.DeleteFileRequest
+	(*MakeDirRequest)(nil),                  // 16: bbraft.guest.v1.MakeDirRequest
+	(*MoveFileRequest)(nil),                 // 17: bbraft.guest.v1.MoveFileRequest
+	(*ChmodFileRequest)(nil),                // 18: bbraft.guest.v1.ChmodFileRequest
+	(*AddSSHKeyRequest)(nil),                // 19: bbraft.guest.v1.AddSSHKeyRequest
+	(*AddSSHKeyResponse)(nil),               // 20: bbraft.guest.v1.AddSSHKeyResponse
+	(*EnsureDesktopRequest)(nil),            // 21: bbraft.guest.v1.EnsureDesktopRequest
+	(*ApplyEnvironmentRequest)(nil),         // 22: bbraft.guest.v1.ApplyEnvironmentRequest
+	(*ListProcessesRequest)(nil),            // 23: bbraft.guest.v1.ListProcessesRequest
+	(*StatsRequest)(nil),                    // 24: bbraft.guest.v1.StatsRequest
+	(*PrepareSuspendRequest)(nil),           // 25: bbraft.guest.v1.PrepareSuspendRequest
+	(*PrepareSuspendResponse)(nil),          // 26: bbraft.guest.v1.PrepareSuspendResponse
+	(*ResumedRequest)(nil),                  // 27: bbraft.guest.v1.ResumedRequest
+	(*GuestNetwork)(nil),                    // 28: bbraft.guest.v1.GuestNetwork
+	(*ResumedResponse)(nil),                 // 29: bbraft.guest.v1.ResumedResponse
+	(*SetHostnameRequest)(nil),              // 30: bbraft.guest.v1.SetHostnameRequest
+	(*SetHostnameResponse)(nil),             // 31: bbraft.guest.v1.SetHostnameResponse
+	(*SearchFilesRequest)(nil),              // 32: bbraft.guest.v1.SearchFilesRequest
+	(*FindInFilesRequest)(nil),              // 33: bbraft.guest.v1.FindInFilesRequest
+	(*ReplaceInFilesRequest)(nil),           // 34: bbraft.guest.v1.ReplaceInFilesRequest
+	(*RemoveSSHKeysRequest)(nil),            // 35: bbraft.guest.v1.RemoveSSHKeysRequest
+	(*TreeRequest)(nil),                     // 36: bbraft.guest.v1.TreeRequest
+	(*ReadRequest)(nil),                     // 37: bbraft.guest.v1.ReadRequest
+	nil,                                     // 38: bbraft.guest.v1.ExecRequest.EnvEntry
+	(*PutFileRequest_Header)(nil),           // 39: bbraft.guest.v1.PutFileRequest.Header
+	nil,                                     // 40: bbraft.guest.v1.StartProcessRequest.EnvEntry
+	nil,                                     // 41: bbraft.guest.v1.ApplyEnvironmentRequest.EnvEntry
+	(nodev1.DesktopView)(0),                 // 42: bbraft.node.v1.DesktopView
+	(*nodev1.SecretFile)(nil),               // 43: bbraft.node.v1.SecretFile
+	(*nodev1.PortFrame)(nil),                // 44: bbraft.node.v1.PortFrame
+	(*nodev1.GuestCallResult)(nil),          // 45: bbraft.node.v1.GuestCallResult
+	(*nodev1.ExecEvent)(nil),                // 46: bbraft.node.v1.ExecEvent
+	(*nodev1.PutFileResponse)(nil),          // 47: bbraft.node.v1.PutFileResponse
+	(*nodev1.Process)(nil),                  // 48: bbraft.node.v1.Process
+	(*nodev1.ProcessOutput)(nil),            // 49: bbraft.node.v1.ProcessOutput
+	(*nodev1.ProcessEvent)(nil),             // 50: bbraft.node.v1.ProcessEvent
+	(*nodev1.KillProcessResponse)(nil),      // 51: bbraft.node.v1.KillProcessResponse
+	(*nodev1.ReadFileResponse)(nil),         // 52: bbraft.node.v1.ReadFileResponse
+	(*nodev1.FileInfo)(nil),                 // 53: bbraft.node.v1.FileInfo
+	(*nodev1.ListFilesResponse)(nil),        // 54: bbraft.node.v1.ListFilesResponse
+	(*nodev1.DeleteFileResponse)(nil),       // 55: bbraft.node.v1.DeleteFileResponse
+	(*nodev1.MoveFileResponse)(nil),         // 56: bbraft.node.v1.MoveFileResponse
+	(*nodev1.GuestCall)(nil),                // 57: bbraft.node.v1.GuestCall
+	(*nodev1.Desktop)(nil),                  // 58: bbraft.node.v1.Desktop
+	(*nodev1.ApplyEnvironmentResponse)(nil), // 59: bbraft.node.v1.ApplyEnvironmentResponse
+	(*nodev1.ProcessList)(nil),              // 60: bbraft.node.v1.ProcessList
+	(*nodev1.SandboxSample)(nil),            // 61: bbraft.node.v1.SandboxSample
+	(*nodev1.SearchFilesResponse)(nil),      // 62: bbraft.node.v1.SearchFilesResponse
+	(*nodev1.FindInFilesResponse)(nil),      // 63: bbraft.node.v1.FindInFilesResponse
+	(*nodev1.ReplaceInFilesResponse)(nil),   // 64: bbraft.node.v1.ReplaceInFilesResponse
+	(*nodev1.RemoveSSHKeysResponse)(nil),    // 65: bbraft.node.v1.RemoveSSHKeysResponse
+	(*nodev1.InspectTreeResponse)(nil),      // 66: bbraft.node.v1.InspectTreeResponse
+	(*nodev1.InspectReadResponse)(nil),      // 67: bbraft.node.v1.InspectReadResponse
 }
 var file_bbraft_guest_v1_guest_proto_depIdxs = []int32{
-	21, // 0: bbraft.guest.v1.ExecRequest.env:type_name -> bbraft.guest.v1.ExecRequest.EnvEntry
-	22, // 1: bbraft.guest.v1.PutFileRequest.header:type_name -> bbraft.guest.v1.PutFileRequest.Header
-	23, // 2: bbraft.guest.v1.StartProcessRequest.env:type_name -> bbraft.guest.v1.StartProcessRequest.EnvEntry
-	0,  // 3: bbraft.guest.v1.Guest.Ping:input_type -> bbraft.guest.v1.PingRequest
-	2,  // 4: bbraft.guest.v1.Guest.Exec:input_type -> bbraft.guest.v1.ExecRequest
-	3,  // 5: bbraft.guest.v1.Guest.PutFile:input_type -> bbraft.guest.v1.PutFileRequest
-	4,  // 6: bbraft.guest.v1.Guest.Freeze:input_type -> bbraft.guest.v1.FreezeRequest
-	6,  // 7: bbraft.guest.v1.Guest.Thaw:input_type -> bbraft.guest.v1.ThawRequest
-	8,  // 8: bbraft.guest.v1.Guest.StartProcess:input_type -> bbraft.guest.v1.StartProcessRequest
-	9,  // 9: bbraft.guest.v1.Guest.GetProcess:input_type -> bbraft.guest.v1.GetProcessRequest
-	10, // 10: bbraft.guest.v1.Guest.AttachProcess:input_type -> bbraft.guest.v1.AttachProcessRequest
-	11, // 11: bbraft.guest.v1.Guest.KillProcess:input_type -> bbraft.guest.v1.KillProcessRequest
-	12, // 12: bbraft.guest.v1.Guest.ReadFile:input_type -> bbraft.guest.v1.ReadFileRequest
-	13, // 13: bbraft.guest.v1.Guest.StatFile:input_type -> bbraft.guest.v1.StatFileRequest
-	14, // 14: bbraft.guest.v1.Guest.ListFiles:input_type -> bbraft.guest.v1.ListFilesRequest
-	15, // 15: bbraft.guest.v1.Guest.DeleteFile:input_type -> bbraft.guest.v1.DeleteFileRequest
-	16, // 16: bbraft.guest.v1.Guest.MakeDir:input_type -> bbraft.guest.v1.MakeDirRequest
-	17, // 17: bbraft.guest.v1.Guest.MoveFile:input_type -> bbraft.guest.v1.MoveFileRequest
-	18, // 18: bbraft.guest.v1.Guest.ChmodFile:input_type -> bbraft.guest.v1.ChmodFileRequest
-	19, // 19: bbraft.guest.v1.Guest.AddSSHKey:input_type -> bbraft.guest.v1.AddSSHKeyRequest
-	1,  // 20: bbraft.guest.v1.Guest.Ping:output_type -> bbraft.guest.v1.PingResponse
-	24, // 21: bbraft.guest.v1.Guest.Exec:output_type -> bbraft.node.v1.ExecEvent
-	25, // 22: bbraft.guest.v1.Guest.PutFile:output_type -> bbraft.node.v1.PutFileResponse
-	5,  // 23: bbraft.guest.v1.Guest.Freeze:output_type -> bbraft.guest.v1.FreezeResponse
-	7,  // 24: bbraft.guest.v1.Guest.Thaw:output_type -> bbraft.guest.v1.ThawResponse
-	26, // 25: bbraft.guest.v1.Guest.StartProcess:output_type -> bbraft.node.v1.Process
-	27, // 26: bbraft.guest.v1.Guest.GetProcess:output_type -> bbraft.node.v1.ProcessOutput
-	28, // 27: bbraft.guest.v1.Guest.AttachProcess:output_type -> bbraft.node.v1.ProcessEvent
-	29, // 28: bbraft.guest.v1.Guest.KillProcess:output_type -> bbraft.node.v1.KillProcessResponse
-	30, // 29: bbraft.guest.v1.Guest.ReadFile:output_type -> bbraft.node.v1.ReadFileResponse
-	31, // 30: bbraft.guest.v1.Guest.StatFile:output_type -> bbraft.node.v1.FileInfo
-	32, // 31: bbraft.guest.v1.Guest.ListFiles:output_type -> bbraft.node.v1.ListFilesResponse
-	33, // 32: bbraft.guest.v1.Guest.DeleteFile:output_type -> bbraft.node.v1.DeleteFileResponse
-	31, // 33: bbraft.guest.v1.Guest.MakeDir:output_type -> bbraft.node.v1.FileInfo
-	34, // 34: bbraft.guest.v1.Guest.MoveFile:output_type -> bbraft.node.v1.MoveFileResponse
-	31, // 35: bbraft.guest.v1.Guest.ChmodFile:output_type -> bbraft.node.v1.FileInfo
-	20, // 36: bbraft.guest.v1.Guest.AddSSHKey:output_type -> bbraft.guest.v1.AddSSHKeyResponse
-	20, // [20:37] is the sub-list for method output_type
-	3,  // [3:20] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	38, // 0: bbraft.guest.v1.ExecRequest.env:type_name -> bbraft.guest.v1.ExecRequest.EnvEntry
+	39, // 1: bbraft.guest.v1.PutFileRequest.header:type_name -> bbraft.guest.v1.PutFileRequest.Header
+	40, // 2: bbraft.guest.v1.StartProcessRequest.env:type_name -> bbraft.guest.v1.StartProcessRequest.EnvEntry
+	42, // 3: bbraft.guest.v1.EnsureDesktopRequest.view:type_name -> bbraft.node.v1.DesktopView
+	41, // 4: bbraft.guest.v1.ApplyEnvironmentRequest.env:type_name -> bbraft.guest.v1.ApplyEnvironmentRequest.EnvEntry
+	43, // 5: bbraft.guest.v1.ApplyEnvironmentRequest.files:type_name -> bbraft.node.v1.SecretFile
+	28, // 6: bbraft.guest.v1.ResumedRequest.network:type_name -> bbraft.guest.v1.GuestNetwork
+	0,  // 7: bbraft.guest.v1.Guest.Ping:input_type -> bbraft.guest.v1.PingRequest
+	2,  // 8: bbraft.guest.v1.Guest.Exec:input_type -> bbraft.guest.v1.ExecRequest
+	3,  // 9: bbraft.guest.v1.Guest.PutFile:input_type -> bbraft.guest.v1.PutFileRequest
+	4,  // 10: bbraft.guest.v1.Guest.Freeze:input_type -> bbraft.guest.v1.FreezeRequest
+	6,  // 11: bbraft.guest.v1.Guest.Thaw:input_type -> bbraft.guest.v1.ThawRequest
+	8,  // 12: bbraft.guest.v1.Guest.StartProcess:input_type -> bbraft.guest.v1.StartProcessRequest
+	9,  // 13: bbraft.guest.v1.Guest.GetProcess:input_type -> bbraft.guest.v1.GetProcessRequest
+	10, // 14: bbraft.guest.v1.Guest.AttachProcess:input_type -> bbraft.guest.v1.AttachProcessRequest
+	11, // 15: bbraft.guest.v1.Guest.KillProcess:input_type -> bbraft.guest.v1.KillProcessRequest
+	12, // 16: bbraft.guest.v1.Guest.ReadFile:input_type -> bbraft.guest.v1.ReadFileRequest
+	13, // 17: bbraft.guest.v1.Guest.StatFile:input_type -> bbraft.guest.v1.StatFileRequest
+	14, // 18: bbraft.guest.v1.Guest.ListFiles:input_type -> bbraft.guest.v1.ListFilesRequest
+	15, // 19: bbraft.guest.v1.Guest.DeleteFile:input_type -> bbraft.guest.v1.DeleteFileRequest
+	16, // 20: bbraft.guest.v1.Guest.MakeDir:input_type -> bbraft.guest.v1.MakeDirRequest
+	17, // 21: bbraft.guest.v1.Guest.MoveFile:input_type -> bbraft.guest.v1.MoveFileRequest
+	18, // 22: bbraft.guest.v1.Guest.ChmodFile:input_type -> bbraft.guest.v1.ChmodFileRequest
+	19, // 23: bbraft.guest.v1.Guest.AddSSHKey:input_type -> bbraft.guest.v1.AddSSHKeyRequest
+	44, // 24: bbraft.guest.v1.Guest.OpenPort:input_type -> bbraft.node.v1.PortFrame
+	45, // 25: bbraft.guest.v1.Guest.Calls:input_type -> bbraft.node.v1.GuestCallResult
+	21, // 26: bbraft.guest.v1.Guest.EnsureDesktop:input_type -> bbraft.guest.v1.EnsureDesktopRequest
+	22, // 27: bbraft.guest.v1.Guest.ApplyEnvironment:input_type -> bbraft.guest.v1.ApplyEnvironmentRequest
+	23, // 28: bbraft.guest.v1.Guest.ListProcesses:input_type -> bbraft.guest.v1.ListProcessesRequest
+	24, // 29: bbraft.guest.v1.Guest.Stats:input_type -> bbraft.guest.v1.StatsRequest
+	25, // 30: bbraft.guest.v1.Guest.PrepareSuspend:input_type -> bbraft.guest.v1.PrepareSuspendRequest
+	27, // 31: bbraft.guest.v1.Guest.Resumed:input_type -> bbraft.guest.v1.ResumedRequest
+	30, // 32: bbraft.guest.v1.Guest.SetHostname:input_type -> bbraft.guest.v1.SetHostnameRequest
+	32, // 33: bbraft.guest.v1.Guest.SearchFiles:input_type -> bbraft.guest.v1.SearchFilesRequest
+	33, // 34: bbraft.guest.v1.Guest.FindInFiles:input_type -> bbraft.guest.v1.FindInFilesRequest
+	34, // 35: bbraft.guest.v1.Guest.ReplaceInFiles:input_type -> bbraft.guest.v1.ReplaceInFilesRequest
+	35, // 36: bbraft.guest.v1.Guest.RemoveSSHKeys:input_type -> bbraft.guest.v1.RemoveSSHKeysRequest
+	36, // 37: bbraft.guest.v1.Inspector.Tree:input_type -> bbraft.guest.v1.TreeRequest
+	37, // 38: bbraft.guest.v1.Inspector.Read:input_type -> bbraft.guest.v1.ReadRequest
+	1,  // 39: bbraft.guest.v1.Guest.Ping:output_type -> bbraft.guest.v1.PingResponse
+	46, // 40: bbraft.guest.v1.Guest.Exec:output_type -> bbraft.node.v1.ExecEvent
+	47, // 41: bbraft.guest.v1.Guest.PutFile:output_type -> bbraft.node.v1.PutFileResponse
+	5,  // 42: bbraft.guest.v1.Guest.Freeze:output_type -> bbraft.guest.v1.FreezeResponse
+	7,  // 43: bbraft.guest.v1.Guest.Thaw:output_type -> bbraft.guest.v1.ThawResponse
+	48, // 44: bbraft.guest.v1.Guest.StartProcess:output_type -> bbraft.node.v1.Process
+	49, // 45: bbraft.guest.v1.Guest.GetProcess:output_type -> bbraft.node.v1.ProcessOutput
+	50, // 46: bbraft.guest.v1.Guest.AttachProcess:output_type -> bbraft.node.v1.ProcessEvent
+	51, // 47: bbraft.guest.v1.Guest.KillProcess:output_type -> bbraft.node.v1.KillProcessResponse
+	52, // 48: bbraft.guest.v1.Guest.ReadFile:output_type -> bbraft.node.v1.ReadFileResponse
+	53, // 49: bbraft.guest.v1.Guest.StatFile:output_type -> bbraft.node.v1.FileInfo
+	54, // 50: bbraft.guest.v1.Guest.ListFiles:output_type -> bbraft.node.v1.ListFilesResponse
+	55, // 51: bbraft.guest.v1.Guest.DeleteFile:output_type -> bbraft.node.v1.DeleteFileResponse
+	53, // 52: bbraft.guest.v1.Guest.MakeDir:output_type -> bbraft.node.v1.FileInfo
+	56, // 53: bbraft.guest.v1.Guest.MoveFile:output_type -> bbraft.node.v1.MoveFileResponse
+	53, // 54: bbraft.guest.v1.Guest.ChmodFile:output_type -> bbraft.node.v1.FileInfo
+	20, // 55: bbraft.guest.v1.Guest.AddSSHKey:output_type -> bbraft.guest.v1.AddSSHKeyResponse
+	44, // 56: bbraft.guest.v1.Guest.OpenPort:output_type -> bbraft.node.v1.PortFrame
+	57, // 57: bbraft.guest.v1.Guest.Calls:output_type -> bbraft.node.v1.GuestCall
+	58, // 58: bbraft.guest.v1.Guest.EnsureDesktop:output_type -> bbraft.node.v1.Desktop
+	59, // 59: bbraft.guest.v1.Guest.ApplyEnvironment:output_type -> bbraft.node.v1.ApplyEnvironmentResponse
+	60, // 60: bbraft.guest.v1.Guest.ListProcesses:output_type -> bbraft.node.v1.ProcessList
+	61, // 61: bbraft.guest.v1.Guest.Stats:output_type -> bbraft.node.v1.SandboxSample
+	26, // 62: bbraft.guest.v1.Guest.PrepareSuspend:output_type -> bbraft.guest.v1.PrepareSuspendResponse
+	29, // 63: bbraft.guest.v1.Guest.Resumed:output_type -> bbraft.guest.v1.ResumedResponse
+	31, // 64: bbraft.guest.v1.Guest.SetHostname:output_type -> bbraft.guest.v1.SetHostnameResponse
+	62, // 65: bbraft.guest.v1.Guest.SearchFiles:output_type -> bbraft.node.v1.SearchFilesResponse
+	63, // 66: bbraft.guest.v1.Guest.FindInFiles:output_type -> bbraft.node.v1.FindInFilesResponse
+	64, // 67: bbraft.guest.v1.Guest.ReplaceInFiles:output_type -> bbraft.node.v1.ReplaceInFilesResponse
+	65, // 68: bbraft.guest.v1.Guest.RemoveSSHKeys:output_type -> bbraft.node.v1.RemoveSSHKeysResponse
+	66, // 69: bbraft.guest.v1.Inspector.Tree:output_type -> bbraft.node.v1.InspectTreeResponse
+	67, // 70: bbraft.guest.v1.Inspector.Read:output_type -> bbraft.node.v1.InspectReadResponse
+	39, // [39:71] is the sub-list for method output_type
+	7,  // [7:39] is the sub-list for method input_type
+	7,  // [7:7] is the sub-list for extension type_name
+	7,  // [7:7] is the sub-list for extension extendee
+	0,  // [0:7] is the sub-list for field type_name
 }
 
 func init() { file_bbraft_guest_v1_guest_proto_init() }
@@ -1461,9 +2583,9 @@ func file_bbraft_guest_v1_guest_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_bbraft_guest_v1_guest_proto_rawDesc), len(file_bbraft_guest_v1_guest_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   24,
+			NumMessages:   42,
 			NumExtensions: 0,
-			NumServices:   1,
+			NumServices:   2,
 		},
 		GoTypes:           file_bbraft_guest_v1_guest_proto_goTypes,
 		DependencyIndexes: file_bbraft_guest_v1_guest_proto_depIdxs,

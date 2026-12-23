@@ -152,6 +152,7 @@ func TestApprovedUndocumentedErrorResponses(t *testing.T) {
 		fileOperations := []string{
 			"readFile", "writeFile", "deleteFile", "listFiles",
 			"getFileInfo", "createFolder", "moveFile", "setFilePermissions",
+			"searchFiles", "findInFiles", "replaceInFiles",
 		}
 		cases := []struct {
 			status int
@@ -850,4 +851,62 @@ func TestUndocumentedErrorBoundaries(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSandboxBusy checks the 503 sandbox_busy answer: approved on stop, resume
+// and delete only, and always with a retry hint.
+func TestSandboxBusy(t *testing.T) {
+	validator := Load(t)
+	busyHeader := func() http.Header {
+		header := mediaType(jsonMediaType)
+		header.Set("Retry-After", "2")
+		return header
+	}
+	for _, operationID := range []string{"stop", "resume", "deleteSandbox"} {
+		t.Run(operationID+" with the retry hint", func(t *testing.T) {
+			body := errorEnvelopeBody(t, http.StatusServiceUnavailable, "sandbox_busy", withRetryAfter(2))
+			if err := validator.Response(operationID, http.StatusServiceUnavailable, busyHeader(), body); err != nil {
+				t.Errorf("sandbox_busy on %s did not validate: %v", operationID, err)
+			}
+		})
+		t.Run(operationID+" without retryAfterSeconds", func(t *testing.T) {
+			body := errorEnvelopeBody(t, http.StatusServiceUnavailable, "sandbox_busy", nil)
+			if err := validator.Response(operationID, http.StatusServiceUnavailable, busyHeader(), body); err == nil {
+				t.Errorf("sandbox_busy without retryAfterSeconds validated on %s", operationID)
+			}
+		})
+		t.Run(operationID+" with a bad retry hint", func(t *testing.T) {
+			for _, hint := range []any{0, -2, 1.5, "2"} {
+				body := errorEnvelopeBody(t, http.StatusServiceUnavailable, "sandbox_busy", withRetryAfter(hint))
+				if err := validator.Response(operationID, http.StatusServiceUnavailable, busyHeader(), body); err == nil {
+					t.Errorf("sandbox_busy with retryAfterSeconds %v validated on %s", hint, operationID)
+				}
+			}
+		})
+	}
+	// Operations that do not list the code refuse it, with the hint present.
+	// (create is left out: the document declares its 503 without pinning
+	// codes, so any code validates there already.)
+	for _, operationID := range []string{"get", "getStop", "update", "getDeletionOperation", "fork", "command"} {
+		t.Run(operationID+" refuses sandbox_busy", func(t *testing.T) {
+			body := errorEnvelopeBody(t, http.StatusServiceUnavailable, "sandbox_busy", withRetryAfter(2))
+			if err := validator.Response(operationID, http.StatusServiceUnavailable, busyHeader(), body); err == nil {
+				t.Errorf("sandbox_busy validated on %s, which does not list it", operationID)
+			}
+		})
+	}
+	t.Run("resume still lists no_ready_machine", func(t *testing.T) {
+		body := errorEnvelopeBody(t, http.StatusServiceUnavailable, "no_ready_machine", withRetryAfter(5))
+		if err := validator.Response("resume", http.StatusServiceUnavailable, busyHeader(), body); err != nil {
+			t.Errorf("resume no_ready_machine did not validate: %v", err)
+		}
+	})
+	t.Run("stop and delete do not list no_ready_machine", func(t *testing.T) {
+		for _, operationID := range []string{"stop", "deleteSandbox"} {
+			body := errorEnvelopeBody(t, http.StatusServiceUnavailable, "no_ready_machine", withRetryAfter(5))
+			if err := validator.Response(operationID, http.StatusServiceUnavailable, busyHeader(), body); err == nil {
+				t.Errorf("no_ready_machine validated on %s", operationID)
+			}
+		}
+	})
 }

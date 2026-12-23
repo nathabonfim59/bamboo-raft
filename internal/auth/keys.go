@@ -162,7 +162,8 @@ func (k *Keys) Authenticate(token string) (Identity, bool) {
 		rec := &k.records[i]
 		if subtle.ConstantTimeCompare(rec.digest[:], digest[:]) == 1 {
 			rec.lastUsed.Store(time.Now().UnixNano())
-			return Identity{Owner: rec.owner, KeyID: rec.id}, true
+			// A configured key has full access.
+			return Identity{Owner: rec.owner, KeyID: rec.id, Actions: []string{ActionAll}}, true
 		}
 	}
 	return Identity{}, false
@@ -212,6 +213,18 @@ func (k *Keys) Middleware(next http.Handler) http.Handler {
 	})
 }
 
+// BearerToken returns the token of r's Authorization: Bearer header, or
+// false when there is none.
+func BearerToken(r *http.Request) (string, bool) {
+	return bearerToken(r.Header.Get("Authorization"))
+}
+
+// Unauthorized writes the one 401 every refused credential gets: missing,
+// malformed, unknown and revoked keys are not told apart.
+func Unauthorized(w http.ResponseWriter, r *http.Request) {
+	unauthorized(w, r)
+}
+
 func bearerToken(header string) (string, bool) {
 	scheme, rest, ok := strings.Cut(header, " ")
 	if !ok || !strings.EqualFold(scheme, "bearer") {
@@ -222,5 +235,10 @@ func bearerToken(header string) (string, bool) {
 }
 
 func unauthorized(w http.ResponseWriter, r *http.Request) {
-	apierr.WriteError(w, r, apierr.New(http.StatusUnauthorized, apierr.CodeUnauthorized, "Unauthorized"))
+	apierr.WriteError(w, r, unauthorizedError())
+}
+
+// unauthorizedError is the one 401 of a refused credential.
+func unauthorizedError() *apierr.Error {
+	return apierr.New(http.StatusUnauthorized, apierr.CodeUnauthorized, "Unauthorized")
 }

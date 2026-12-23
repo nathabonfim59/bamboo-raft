@@ -21,6 +21,7 @@
     "desktopUrl": null,
     "snapshots": true,
     "monitoring": true,
+    "stop": null,
     "snapshotAvailable": false,
     "snapshotCompletedAt": null
   }

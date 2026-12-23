@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -226,6 +227,10 @@ func TestMiddleware(t *testing.T) {
 		}
 		if id.Owner != "acct_1" || id.KeyID != "main" {
 			t.Errorf("identity = %+v", id)
+		}
+		// A configured key has full access.
+		if !slices.Equal(id.Actions, []string{ActionAll}) {
+			t.Errorf("actions = %q, want [%q]", id.Actions, ActionAll)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})

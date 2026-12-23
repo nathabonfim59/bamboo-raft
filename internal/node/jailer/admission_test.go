@@ -141,7 +141,7 @@ func TestHelperExitsReservedCodeBeforeExec(t *testing.T) {
 	for name, setup := range cases {
 		t.Run(name, func(t *testing.T) {
 			cmd := exec.Command("/proc/self/exe")
-			cmd.Env = []string{}
+			cmd.Env = []string{jailerRaceEnv}
 			setup(t, cmd)
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)

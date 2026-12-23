@@ -18,12 +18,16 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/lock"
+
+	"github.com/nathabonfim59/bamboo-raft/internal/quota"
 )
 
 //go:embed migrations/*.sql
@@ -35,17 +39,33 @@ type Store struct {
 	pool    *pgxpool.Pool
 	secrets Secrets
 	env     sealedEnv // install data-key cipher, set by Migrate
+	// quotas, when set, are the account quota profiles to enforce.
+	quotas atomic.Pointer[quota.Profiles]
+	// slugRand, when non-nil, is the entropy source for generated
+	// subdomains instead of crypto/rand.Reader. It is a pointer atomically
+	// swapped so tests can script draws without racing admission.
+	slugRand atomic.Pointer[io.Reader]
+	// sinkRetention is the log sink's retention in nanoseconds
+	// ([Store.SetSinkRetention]); 0 when none is configured.
+	sinkRetention atomic.Int64
+	// aiProxy is the AI credentials proxy as delivery uses it
+	// ([Store.SetAIProxy]); nil: proxy mode is off.
+	aiProxy atomic.Pointer[aiProxyConfig]
+	// allowPrivateCustomAPIs is -aiproxy.allow-private-custom-apis
+	// ([Store.SetAllowPrivateCustomAPIs]): custom API base URLs may name private
+	// networks.
+	allowPrivateCustomAPIs atomic.Bool
 }
 
 // Open connects a pool for url (a Postgres keyword/value string or URL),
 // verifies the connection and adopts the install secrets. The pool is tuned
-// through URL parameters; defaults otherwise.
+// through URL parameters; defaults otherwise. A failure is a [*StartError].
 func Open(ctx context.Context, url string, secrets Secrets) (*Store, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
 		// pgx echoes the connection string in parse errors; it may carry
 		// a password, so the cause is dropped, not wrapped.
-		return nil, errors.New("db: invalid connection string")
+		return nil, &StartError{reason: "invalid connection string"}
 	}
 	return OpenPool(ctx, cfg, secrets)
 }
@@ -55,11 +75,11 @@ func Open(ctx context.Context, url string, secrets Secrets) (*Store, error) {
 func OpenPool(ctx context.Context, cfg *pgxpool.Config, secrets Secrets) (*Store, error) {
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("db: connect: %w", err)
+		return nil, connectError(fmt.Errorf("db: connect: %w", err))
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("db: ping: %w", err)
+		return nil, connectError(fmt.Errorf("db: ping: %w", err))
 	}
 	return &Store{pool: pool, secrets: secrets}, nil
 }
@@ -75,29 +95,44 @@ func (s *Store) Pool() *pgxpool.Pool { return s.pool }
 // data key exists (first start creates it wrapped by the master key; later
 // starts reuse it, and a mismatched master key fails with
 // [ErrMasterKeyMismatch]). It is idempotent and safe to run at every server
-// start.
+// start. A failure in the database is a [*StartError].
 func (s *Store) Migrate(ctx context.Context) error {
-	gsql := stdlib.OpenDBFromPool(s.pool)
-	defer gsql.Close()
 	// goose globs *.sql at the root of the file system it is handed, so
 	// hand it the migrations directory rather than the embed root.
 	root, err := fs.Sub(migrationsFS, "migrations")
 	if err != nil {
 		return fmt.Errorf("db: migrations fs: %w", err)
 	}
+	if err := s.migrate(ctx, root); err != nil {
+		return err
+	}
+	if err := s.ensureInstallKey(ctx); err != nil {
+		if errors.Is(err, ErrMasterKeyMismatch) {
+			return err
+		}
+		failure, _ := stepError("setting up the install key", err)
+		return failure
+	}
+	return nil
+}
+
+// migrate applies the goose migrations at the root of migrations.
+func (s *Store) migrate(ctx context.Context, migrations fs.FS) error {
+	gsql := stdlib.OpenDBFromPool(s.pool)
+	defer gsql.Close()
 	// The session locker is per-call, not shared package state; its
 	// constructor only validates options.
 	locker, err := lock.NewPostgresSessionLocker()
 	if err != nil {
 		return fmt.Errorf("db: session locker: %w", err)
 	}
-	provider, err := goose.NewProvider(goose.DialectPostgres, gsql, root,
+	provider, err := goose.NewProvider(goose.DialectPostgres, gsql, migrations,
 		goose.WithSessionLocker(locker))
 	if err != nil {
 		return fmt.Errorf("db: goose provider: %w", err)
 	}
 	if _, err := provider.Up(ctx); err != nil {
-		return fmt.Errorf("db: migrate up: %w", err)
+		return migrateError(ctx, s.pool, provider.ListSources(), fmt.Errorf("db: migrate up: %w", err))
 	}
-	return s.ensureInstallKey(ctx)
+	return nil
 }

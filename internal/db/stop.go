@@ -47,20 +47,23 @@ type StopOperation struct {
 	Forced         bool
 	ForceRequested bool
 	NodeID         string
+	// Memory records a suspend: the stop asked the node to keep the guest's
+	// RAM (see [Store.AcceptSandboxSuspend]).
+	Memory bool
 }
 
 const stopCols = `id, owner_id, sandbox_id, status, requested_at, last_attempt_at,
-	error, ended_at, forced, force_requested, node_id`
+	error, ended_at, forced, force_requested, node_id, memory`
 
 // stopColsQualified is [stopCols] for reads that join another owner-bearing
 // table, where id/owner_id/sandbox_id would be ambiguous.
 const stopColsQualified = `o.id, o.owner_id, o.sandbox_id, o.status, o.requested_at,
-	o.last_attempt_at, o.error, o.ended_at, o.forced, o.force_requested, o.node_id`
+	o.last_attempt_at, o.error, o.ended_at, o.forced, o.force_requested, o.node_id, o.memory`
 
 func scanStop(row scanner) (StopOperation, error) {
 	var op StopOperation
 	err := row.Scan(&op.ID, &op.OwnerID, &op.SandboxID, &op.Status, &op.RequestedAt,
-		&op.LastAttemptAt, &op.Error, &op.EndedAt, &op.Forced, &op.ForceRequested, &op.NodeID)
+		&op.LastAttemptAt, &op.Error, &op.EndedAt, &op.Forced, &op.ForceRequested, &op.NodeID, &op.Memory)
 	return op, err
 }
 
@@ -86,8 +89,12 @@ func newStopID() (string, error) {
 // The initial provision job, when the stop races the first boot, is left
 // queued or running on purpose: the worker must complete the first disk under
 // the shared sandbox guard before stopping it.
+//
+// The transaction waits at most [txLockTimeout] for a lock: SQLSTATE 55P03
+// comes back as the ordinary wrapped error and means nothing was written, try
+// again.
 func (s *Store) AcceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxID string, force bool) (StopOperation, Sandbox, Job, bool, error) {
-	return s.acceptSandboxStop(ctx, owner, sandboxID, 0, nil, force)
+	return s.acceptSandboxStop(ctx, owner, sandboxID, 0, nil, force, nil)
 }
 
 // AcceptSandboxExpiryStop accepts an auto-stop only while the reaper's
@@ -95,12 +102,17 @@ func (s *Store) AcceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxI
 // expected version and an expires_at at or before deadline, so a concurrent
 // PATCH extension or manual stop wins instead of being overwritten.
 func (s *Store) AcceptSandboxExpiryStop(ctx context.Context, owner uuid.UUID, sandboxID string, expectedVersion int64, deadline time.Time, force bool) (StopOperation, Sandbox, Job, bool, error) {
-	return s.acceptSandboxStop(ctx, owner, sandboxID, expectedVersion, &deadline, force)
+	return s.acceptSandboxStop(ctx, owner, sandboxID, expectedVersion, &deadline, force, nil)
 }
 
-func (s *Store) acceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxID string, expectedVersion int64, expiryDeadline *time.Time, force bool) (StopOperation, Sandbox, Job, bool, error) {
+// acceptSandboxStop is every stop somebody asks for; with suspend set it is a
+// suspend ([Store.AcceptSandboxSuspend]).
+func (s *Store) acceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxID string, expectedVersion int64, expiryDeadline *time.Time, force bool, suspend *MemorySettings) (StopOperation, Sandbox, Job, bool, error) {
 	if owner == uuid.Nil() {
 		return StopOperation{}, Sandbox{}, Job{}, false, ErrNoOwner
+	}
+	if suspend != nil && !suspend.Enabled {
+		return StopOperation{}, Sandbox{}, Job{}, false, ErrMemoryDisabled
 	}
 	var (
 		op      StopOperation
@@ -109,6 +121,16 @@ func (s *Store) acceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxI
 		created bool
 	)
 	err := s.runTx(ctx, "accept sandbox stop", func(ctx context.Context, tx pgx.Tx) error {
+		// A suspend reads the account's retention row (memoryAllowedTx), so
+		// it takes the row first (see lockRetentionTx); both set the lock
+		// timeout.
+		if suspend != nil {
+			if err := holdRetentionTx(ctx, tx, owner); err != nil {
+				return err
+			}
+		} else if err := setLockTimeoutTx(ctx, tx); err != nil {
+			return err
+		}
 		var err error
 		sbx, err = sandboxRowForUpdateTx(ctx, tx, owner, sandboxID)
 		if err != nil {
@@ -122,76 +144,43 @@ func (s *Store) acceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxI
 				return ErrConflict
 			}
 		}
+		if suspend != nil {
+			// Refused before anything is written, whatever the state.
+			if err := memoryAllowedTx(ctx, tx, sbx); err != nil {
+				return err
+			}
+		}
 		switch sbx.State {
 		case StateArchived:
 			op, err = latestStopTx(ctx, tx, owner, sandboxID)
-			return err
+			if err != nil {
+				return err
+			}
+			return suspendNotRunningTx(ctx, tx, sbx, op, suspend)
 		case StateArchiving:
 			op, err = activeStopTx(ctx, tx, owner, sandboxID)
 			if err != nil {
 				return err
 			}
 			if force {
-				op, err = escalateStopForceTx(ctx, tx, owner, op)
+				if op, err = escalateStopForceTx(ctx, tx, owner, op); err != nil {
+					return err
+				}
 			}
-			return err
+			return suspendNotRunningTx(ctx, tx, sbx, op, suspend)
 		}
 		if !slices.Contains(ActiveStates(), sbx.State) {
 			return ErrInvalidState
 		}
 
-		op, err = insertStopTx(ctx, tx, owner, sbx, force)
+		op, sbx, job, err = startStopTx(ctx, tx, sbx, force, "")
 		if err != nil {
 			return err
 		}
-		row := tx.QueryRow(ctx, `
-			UPDATE sandboxes SET
-				state = $3, version = version + 1, stop_operation_id = $4,
-				error_reason = '', ssh_endpoint = NULL, ssh_host_key = NULL,
-				updated_at = now()
-			WHERE id = $1 AND owner_id = $2 AND version = $5 AND state = ANY($6)
-			  AND deleted_at IS NULL
-			RETURNING `+sandboxCols,
-			sandboxID, owner, StateArchiving, op.ID, sbx.Version, statesToStrings(ActiveStates()))
-		sbx, err = scanSandbox(row)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrConflict
-		}
-		if err != nil {
-			return fmtError("accept stop transition", err)
-		}
-		if err := insertEventTx(ctx, tx, sbx, EventInput{
-			Type: "stop.requested",
-			Data: mustJSON(map[string]any{"operationId": op.ID, "force": force}),
-		}); err != nil {
-			return err
-		}
-		// A queued resume can no longer be the current intent. The initial
-		// provision job is deliberately not cancelled: archiving needs its
-		// disk first.
-		if _, err := tx.Exec(ctx, `
-			UPDATE jobs SET state = 'cancelled', updated_at = now()
-			WHERE sandbox_id = $1 AND owner_id = $2 AND state = 'queued'
-			  AND kind = 'sandbox.resume'`, sandboxID, owner); err != nil {
-			return fmtError("cancel resume jobs", err)
-		}
-		payload, err := marshalJobPayload(StopPayload{
-			OperationID: op.ID,
-			NodeID:      derefString(sbx.NodeID),
-			VMID:        sbx.ID,
-			Force:       force,
-		})
-		if err != nil {
-			return err
-		}
-		job, err = enqueueJobTx(ctx, tx, JobInput{
-			Kind:      JobStop,
-			OwnerID:   owner,
-			SandboxID: &sandboxID,
-			Payload:   payload,
-		})
-		if err != nil {
-			return err
+		if suspend != nil {
+			if op, err = s.startSuspendTx(ctx, tx, sbx, op, *suspend); err != nil {
+				return err
+			}
 		}
 		created = true
 		return nil
@@ -200,6 +189,79 @@ func (s *Store) acceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxI
 		return StopOperation{}, Sandbox{}, Job{}, false, err
 	}
 	return op, sbx, job, created, nil
+}
+
+// suspendNotRunningTx records, for a suspend (suspend set) that found the
+// sandbox stopping or stopped by op, the refusal not_running during suspend,
+// so the sandbox's memory record says why this suspend keeps nothing. A
+// repeat of a suspend (op is one) records nothing: its own row and record
+// stay as they are.
+func suspendNotRunningTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, op StopOperation, suspend *MemorySettings) error {
+	if suspend == nil || op.Memory {
+		return nil
+	}
+	return recordMemoryOutcomeTx(ctx, tx, sbx.OwnerID, sbx.ID, "", MemoryRefusedNotRunning, MemoryDuringSuspend)
+}
+
+// startStopTx writes a new stop of the locked sandbox sbx: the pending
+// operation, the move to archiving, the stop.requested event and the
+// [JobStop]. An empty reason is a stop somebody asked for (the user or the
+// auto-stop); a reason makes it the server's own (see [Store.AcceptInternalStop])
+// and stays in error_reason. The caller has checked the state and, for an
+// error row, ended the operation it still had.
+func startStopTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, force bool, reason string) (StopOperation, Sandbox, Job, error) {
+	op, err := insertStopTx(ctx, tx, sbx.OwnerID, sbx, force)
+	if err != nil {
+		return StopOperation{}, Sandbox{}, Job{}, err
+	}
+	out, err := scanSandbox(tx.QueryRow(ctx, `
+		UPDATE sandboxes SET
+			state = 'archiving', version = version + 1, stop_operation_id = $3,
+			error_reason = $4, ssh_endpoint = NULL, ssh_host_key = NULL,
+			updated_at = now()
+		WHERE id = $1 AND version = $2 AND deleted_at IS NULL
+		RETURNING `+sandboxCols, sbx.ID, sbx.Version, op.ID, reason))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return StopOperation{}, Sandbox{}, Job{}, ErrConflict
+	}
+	if err != nil {
+		return StopOperation{}, Sandbox{}, Job{}, fmtError("accept stop transition", err)
+	}
+	data := map[string]any{"operationId": op.ID, "force": force}
+	if reason != "" {
+		data["reason"] = reason
+	}
+	if err := insertEventTx(ctx, tx, out, EventInput{Type: "stop.requested", Data: mustJSON(data)}); err != nil {
+		return StopOperation{}, Sandbox{}, Job{}, err
+	}
+	// A queued resume can no longer be the current intent. The initial
+	// provision job is deliberately not cancelled: archiving needs its
+	// disk first.
+	if _, err := tx.Exec(ctx, `
+		UPDATE jobs SET state = 'cancelled', updated_at = now()
+		WHERE sandbox_id = $1 AND owner_id = $2 AND state = 'queued'
+		  AND kind = 'sandbox.resume'`, out.ID, out.OwnerID); err != nil {
+		return StopOperation{}, Sandbox{}, Job{}, fmtError("cancel resume jobs", err)
+	}
+	payload, err := marshalJobPayload(StopPayload{
+		OperationID: op.ID,
+		NodeID:      derefString(out.NodeID),
+		VMID:        out.ID,
+		Force:       force,
+	})
+	if err != nil {
+		return StopOperation{}, Sandbox{}, Job{}, err
+	}
+	job, err := enqueueJobTx(ctx, tx, JobInput{
+		Kind:      JobStop,
+		OwnerID:   out.OwnerID,
+		SandboxID: &out.ID,
+		Payload:   payload,
+	})
+	if err != nil {
+		return StopOperation{}, Sandbox{}, Job{}, err
+	}
+	return op, out, job, nil
 }
 
 // insertStopTx writes the first StopOperation of a stop request.
@@ -385,13 +447,28 @@ type FinalizeStopParams struct {
 	// transaction rechecks both conditions and answers [ErrNoRestorableData]
 	// when either fails. It excludes DiskErased.
 	DiskInStore bool
+
+	// FinalGenerationID is the generation this stop cut from the stopped
+	// disk; the zero value means it cut none. A kept disk that is in no
+	// completed generation is recorded in kept_disk_unsaved: an internal stop
+	// without one sets it, a stop with one clears it, and a requested stop
+	// without one leaves it as it is.
+	FinalGenerationID uuid.UUID
+
+	// NoFinalGeneration records that the worker did not cut a final generation
+	// because the account has zero data retention on. If the setting is off when
+	// the stop finalizes (it was turned off meanwhile), the disk would be kept
+	// without the save the stop skips: the finalization answers
+	// [ErrRetentionChanged] and the stop runs again.
+	NoFinalGeneration bool
 }
 
 // FinalizeSandboxStop completes an owner-scoped stop after the node
 // confirmed the VM is off: it is fenced by the actual [JobStop] claim, the
 // sandbox version and the operation row, releases the vCPU/memory
 // reservation exactly once, keeps the disk and desired shape, marks the
-// sandbox archived with its stopped timestamp and the operation completed.
+// sandbox archived with its stopped timestamp and the operation completed. An
+// internal stop's reason stays in error_reason and is added to both events.
 // Duplicate delivery of an already completed stop returns the canonical rows
 // unchanged. A superseded operation answers [ErrStopSuperseded]; a deleted or
 // foreign sandbox [ErrNotFound]; a state or version mismatch [ErrConflict].
@@ -407,6 +484,11 @@ func (s *Store) FinalizeSandboxStop(ctx context.Context, jobID uuid.UUID, worker
 		op  StopOperation
 	)
 	err := s.runTx(ctx, "finalize sandbox stop", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		payload, err := lockJobKindFenceTx(ctx, tx, jobID, worker, token, p.Owner, p.SandboxID, JobStop)
 		if err != nil {
 			return err
@@ -449,6 +531,10 @@ func (s *Store) FinalizeSandboxStop(ctx context.Context, jobID uuid.UUID, worker
 				return err
 			}
 		}
+		unsaved, err := keptDiskUnsavedTx(ctx, tx, sbx, p)
+		if err != nil {
+			return err
+		}
 		// An erased disk, or one only in the object store, releases its
 		// disk reservation too.
 		release := releaseSandboxComputeTx(ctx, tx, sbx)
@@ -458,6 +544,7 @@ func (s *Store) FinalizeSandboxStop(ctx context.Context, jobID uuid.UUID, worker
 		if release != nil {
 			return release
 		}
+		previous := sbx.State
 		// A kept disk is local to the node StopVM ran on, which is node_id.
 		// It may differ from disk_node_id when the stop took over a resume
 		// that was restoring the disk on another node (disk_node_id NULL).
@@ -466,12 +553,13 @@ func (s *Store) FinalizeSandboxStop(ctx context.Context, jobID uuid.UUID, worker
 				state = 'archived', version = version + 1,
 				reserved_vcpus = 0, reserved_memory_mib = 0,
 				disk_node_id = CASE WHEN $4 THEN NULL ELSE node_id END,
-				stopped_at = now(), error_reason = '',
+				kept_disk_unsaved = $5,
+				stopped_at = now(),
 				ssh_endpoint = NULL, ssh_host_key = NULL, updated_at = now()
 			WHERE id = $1 AND owner_id = $2 AND version = $3 AND state = 'archiving'
 			  AND deleted_at IS NULL
 			RETURNING `+sandboxCols,
-			p.SandboxID, p.Owner, sbx.Version, p.DiskErased || p.DiskInStore)
+			p.SandboxID, p.Owner, sbx.Version, p.DiskErased || p.DiskInStore, unsaved)
 		sbx, err = scanSandbox(row)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrConflict
@@ -483,15 +571,48 @@ func (s *Store) FinalizeSandboxStop(ctx context.Context, jobID uuid.UUID, worker
 		if err != nil {
 			return err
 		}
-		return insertEventTx(ctx, tx, sbx, EventInput{
+		if err := insertEventTx(ctx, tx, sbx, EventInput{
 			Type: "stop.completed",
-			Data: mustJSON(stopCompletedData(op, p.DiskErased)),
-		})
+			Data: mustJSON(stopCompletedData(op, p.DiskErased, sbx.ErrorReason)),
+		}); err != nil {
+			return err
+		}
+		if err := insertStateEventTx(ctx, tx, sbx, previous, reasonEvent(sbx.ErrorReason)); err != nil {
+			return err
+		}
+		// Zero data retention: the sandbox that just stopped is deleted in the
+		// same transaction, so it is never archived for anyone to see.
+		// NoFinalGeneration: the worker skipped the save because it saw the
+		// setting on; off now, the disk would be kept unsaved.
+		sbx, err = s.acceptZDRDeletionIfOnTx(ctx, tx, sbx, p.NoFinalGeneration)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, StopOperation{}, err
 	}
 	return sbx, op, nil
+}
+
+// keptDiskUnsavedTx is the stop's value for kept_disk_unsaved (see
+// [FinalizeStopParams.FinalGenerationID]); no disk kept is never unsaved.
+func keptDiskUnsavedTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, p FinalizeStopParams) (bool, error) {
+	if p.DiskErased || p.DiskInStore {
+		return false, nil
+	}
+	if p.FinalGenerationID != uuid.Nil() {
+		var saved bool
+		if err := tx.QueryRow(ctx, `
+			SELECT EXISTS (SELECT 1 FROM snapshots
+				WHERE id = $1 AND sandbox_id = $2 AND chain_id = $3
+				  AND status = 'completed' AND purged_at IS NULL AND deleted_at IS NULL)`,
+			p.FinalGenerationID, sbx.ID, sbx.ChainID).Scan(&saved); err != nil {
+			return false, fmtError("final generation check", err)
+		}
+		if saved {
+			return false, nil
+		}
+	}
+	return sbx.ErrorReason != "" || sbx.KeptDiskUnsaved, nil
 }
 
 // requireDiskInStoreTx checks, under the sandbox row lock, that the locked
@@ -511,9 +632,22 @@ func requireDiskInStoreTx(ctx context.Context, tx pgx.Tx, sbx Sandbox) error {
 	return nil
 }
 
-// stopCompletedData is the stop.completed event body; an erased disk says so.
-func stopCompletedData(op StopOperation, erased bool) map[string]any {
+// reasonEvent is a state event whose data carries reason, or no data without
+// one.
+func reasonEvent(reason string) EventInput {
+	if reason == "" {
+		return EventInput{}
+	}
+	return EventInput{Data: mustJSON(map[string]any{"reason": reason})}
+}
+
+// stopCompletedData is the stop.completed event body; an erased disk says so,
+// and so does a stop that has a reason.
+func stopCompletedData(op StopOperation, erased bool, reason string) map[string]any {
 	data := map[string]any{"operationId": op.ID, "forced": op.Forced}
+	if reason != "" {
+		data["reason"] = reason
+	}
 	if erased {
 		data["erased"] = true
 	}

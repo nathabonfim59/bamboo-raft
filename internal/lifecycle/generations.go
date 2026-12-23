@@ -53,6 +53,9 @@ const (
 	snapshotTickMin = time.Second
 	// snapshotPageSize pages the due and pending scans.
 	snapshotPageSize = 100
+	// snapshotUnsupported is the failure reason of a SnapshotVM call to a
+	// node that does not implement it.
+	snapshotUnsupported = "unsupported"
 	// warnOnceCap bounds the per-Worker refusal log memory.
 	warnOnceCap = 4096
 )
@@ -285,6 +288,8 @@ func generationFailure(err error) string {
 		return "disk_full"
 	case codes.InvalidArgument:
 		return "rejected"
+	case codes.Unimplemented:
+		return snapshotUnsupported
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "timeout"

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/node/jailer"
+	"github.com/nathabonfim59/bamboo-raft/internal/node/memhelper"
 )
 
 // TestMain dispatches the jailer's re-exec helpers FIRST (a selected helper
@@ -17,6 +18,13 @@ import (
 // production QEMU argv included).
 func TestMain(m *testing.M) {
 	jailer.RunHelperIfSelected()
+	// The memory helper re-executes this binary too (the KVM memory tests
+	// use the real one); like the jailer's, it never returns when selected.
+	memhelper.RunIfSelected()
+	if cfg := os.Getenv(outkChildEnv); cfg != "" {
+		// A node process of the output KVM tests (output_kvm_helpers_test.go).
+		os.Exit(outkChildMain(cfg))
+	}
 	if os.Getenv(jailArgvHelperEnv) == "1" {
 		maintQMPHelper()
 		jailArgvHelper()
@@ -33,7 +41,7 @@ func TestMain(m *testing.M) {
 // suite recursively, so it is not a unit case.
 func TestTestMainDispatchesJailerHelperFirst(t *testing.T) {
 	cmd := exec.Command(os.Args[0], jailer.HelperArg, "x", "y", "z")
-	cmd.Env = []string{jailArgvHelperEnv + "=1"}
+	cmd.Env = []string{jailArgvHelperEnv + "=1", jailRaceEnv}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

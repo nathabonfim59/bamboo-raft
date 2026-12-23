@@ -1,0 +1,28 @@
+# An edge-only host against pebble: ACME with extra roots and the test DNS
+# server, on an unprivileged port that hosted URLs carry.
+bbraft_server_roles: edge
+bbraft_server_edge_domain: on.example.test
+bbraft_server_edge_listen: "[::]:8443"
+bbraft_server_edge_url_port: 8443
+bbraft_server_edge_tls_mode: acme
+bbraft_server_edge_acme_directory: https://127.0.0.1:14000/dir
+bbraft_server_edge_acme_email: admin@example.com
+bbraft_server_edge_acme_ca_src: "{{ playbook_dir }}/phase3/files/ca.pem"
+bbraft_server_edge_dns_provider: challtestsrv
+bbraft_server_edge_challtestsrv_url: http://127.0.0.1:8055
+
+p3_present:
+  - '-roles "edge"'
+  - '-edge.url-port "8443"'
+  - '-edge.listen "[::]:8443"'
+  - '-edge.acme.ca-file "{{ bbraft_server_config_dir }}/edge-acme-ca.pem"'
+  - '-edge.dns-provider "challtestsrv"'
+  - '-edge.challtestsrv.url "http://127.0.0.1:8055"'
+p3_absent:
+  - -edge.dnsimple.token-file
+  - -edge.api-host
+  - -edge.api-upstream
+  - -edge.dns.nameservers
+p3_files:
+  - { name: edge-acme-ca.pem, mode: "0640" }
+p3_missing: [edge-dnsimple-token, edge-tls.crt, edge-tls.key]

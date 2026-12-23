@@ -1,0 +1,7 @@
+{
+  "ok": true,
+  "type": "agent.hello",
+  "sandboxId": "bx_2k7m9p4q",
+  "ackedSeq": 40,
+  "maxParallel": 24
+}

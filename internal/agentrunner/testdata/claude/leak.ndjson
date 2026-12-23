@@ -1,0 +1,7 @@
+# hand-written; an error result and a dying process that both print the environment's key and the prompt.
+# The test's key is sk-test-canary-0123456789 and its prompt PROMPT-CANARY-do-the-secret-thing.
+#wait-user
+{"type":"result","subtype":"success","is_error":true,"result":"Invalid key sk-test-canary-0123456789 for PROMPT-CANARY-do-the-secret-thing\nsecond line","session_id":"sess-1","modelUsage":{}}
+#wait-user
+#stderr fatal: sk-test-canary-0123456789 PROMPT-CANARY-do-the-secret-thing
+#exit 1

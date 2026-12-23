@@ -28,9 +28,12 @@ const (
 
 	// GuestQMPPath and GuestSerialPath are the only control paths QEMU needs
 	// inside the chroot. The host QMP socket is qmp.sock in the pinned control
-	// directory supplied in LaunchSpec.ControlDir.
+	// directory supplied in LaunchSpec.ControlDir. GuestLazyPath is the node's
+	// NBD export socket (lazy.sock in the same directory) that a
+	// LaunchSpec.Lazy launch's lazy block node connects to.
 	GuestQMPPath    = "/control/qmp.sock"
 	GuestSerialPath = "/serial.log"
+	GuestLazyPath   = "/control/lazy.sock"
 
 	maxDescriptorName = 32
 	maxDescriptors    = 64
@@ -248,9 +251,10 @@ type LaunchSpec struct {
 	// read-only.
 	Disks []string
 	// ControlDir is a pinned per-VM directory. It may contain only qmp.sock
-	// and serial.log, so VM manifests, disks and host directories cannot be
-	// exposed accidentally. Start clones its mount, non-recursively and
-	// nosuid/nodev/noexec, and the helper attaches that clone at /control.
+	// and serial.log (plus the node's lazy.sock when Lazy is set), so VM
+	// manifests, disks and host directories cannot be exposed accidentally.
+	// Start clones its mount, non-recursively and nosuid/nodev/noexec, and
+	// the helper attaches that clone at /control.
 	ControlDir *os.File
 	// SerialLog is a pinned per-VM regular file, attached at /serial.log the
 	// same way as ControlDir.
@@ -265,6 +269,31 @@ type LaunchSpec struct {
 	// the argv must carry -S and no -netdev, -device or -object. It is an
 	// explicit mode: a VM spec never gets these looser descriptor rules.
 	Maintenance bool
+	// Lazy allows exactly one extra -blockdev, the read-only qcow2 "lazy" node
+	// over the node's NBD export at GuestLazyPath, directly before the
+	// overlay (see validateLazyBlockdev). It is not a disk: it has no entry in
+	// Files or Disks. The control directory must then hold lazy.sock, a unix
+	// socket the node created (mode 0600, owned by the node's uid); without
+	// Lazy that entry is refused like any other, and so is an NBD node in the
+	// argv. Both forms accept it, VM and Maintenance.
+	Lazy bool
+	// LazySocket is the inode of the lazy.sock the node bound for this
+	// launch, its listener: required with Lazy, zero without. Validation and
+	// the hand-over to the attempt uid both refuse any other inode at that
+	// name, so the socket QEMU reaches is always the node's own. The node
+	// binds a fresh one for every launch; reclaim removes it.
+	LazySocket LazySocketID
+	// Resume marks a memory resume's launch: the argv must then carry exactly
+	// one "-incoming defer" (QEMU waits, paused, for the node's
+	// migrate-incoming of the snapshot), which every other launch, VM or
+	// Maintenance, refuses. A guest never boots its disk under an argv that
+	// could load RAM, nor loads RAM under a boot's argv.
+	Resume bool
+
+	// machine is the versioned machine type a guest launch must carry, set by
+	// Manager.Start from SetMachine and never by a caller. Empty accepts the
+	// q35 alias. Maintenance launches always use the alias.
+	machine string
 }
 
 // Validate checks the spec exactly as Start does before any reservation:
@@ -330,8 +359,18 @@ func (s LaunchSpec) validate() ([]bool, error) {
 	if err := s.Limits.Validate(); err != nil {
 		return nil, err
 	}
-	if err := validateControlEntries(s.ControlDir); err != nil {
+	lazySock, err := validateControlLazyEntries(s.ControlDir, s.Lazy)
+	if err != nil {
 		return nil, err
+	}
+	switch {
+	case s.Lazy && s.LazySocket == (LazySocketID{}):
+		return nil, errors.New("jailer: a lazy launch needs LaunchSpec.LazySocket, the node's listener")
+	case s.Lazy && lazySock != inodeIdentity(s.LazySocket):
+		return nil, fmt.Errorf("jailer: %s is not the node's listener (inode %d:%d, want %d:%d)",
+			LazySocketName, lazySock.Dev, lazySock.Ino, s.LazySocket.Dev, s.LazySocket.Ino)
+	case !s.Lazy && s.LazySocket != (LazySocketID{}):
+		return nil, errors.New("jailer: LaunchSpec.LazySocket without Lazy")
 	}
 	formats, err := validateDiskChain(s)
 	if err != nil {
@@ -479,22 +518,141 @@ func (s LaunchSpec) descriptor(name string) *os.File {
 	return s.Files[i].File
 }
 
+// validateControlEntries is validateControlLazyEntries for a launch without
+// the lazy layer.
 func validateControlEntries(dir *os.File) error {
+	_, err := validateControlLazyEntries(dir, false)
+	return err
+}
+
+// validateControlLazyEntries accepts serial.log and, only when lazy is set, the
+// node's lazy.sock; anything else is refused, and so is a pre-existing QMP
+// socket. lazy.sock is inspected without following a link, through the pinned
+// directory descriptor.
+func validateControlLazyEntries(dir *os.File, lazy bool) (inodeIdentity, error) {
 	if _, err := dir.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("jailer: rewind control directory: %w", err)
+		return inodeIdentity{}, fmt.Errorf("jailer: rewind control directory: %w", err)
 	}
 	entries, err := dir.ReadDir(-1)
 	if err != nil {
-		return fmt.Errorf("jailer: inspect control directory: %w", err)
+		return inodeIdentity{}, fmt.Errorf("jailer: inspect control directory: %w", err)
 	}
+	var lazySock inodeIdentity
+	haveLazy := false
 	for _, entry := range entries {
 		switch entry.Name() {
 		case "serial.log":
 		case "qmp.sock":
-			return errors.New("jailer: refusing a pre-existing QMP socket")
+			return inodeIdentity{}, errors.New("jailer: refusing a pre-existing QMP socket")
+		case LazySocketName:
+			if !lazy {
+				return inodeIdentity{}, fmt.Errorf("jailer: control directory contains %q without a lazy launch", entry.Name())
+			}
+			if lazySock, err = statLazySocket(dir, uint32(os.Geteuid())); err != nil {
+				return inodeIdentity{}, err
+			}
+			haveLazy = true
 		default:
-			return fmt.Errorf("jailer: control directory contains non-control entry %q", entry.Name())
+			return inodeIdentity{}, fmt.Errorf("jailer: control directory contains non-control entry %q", entry.Name())
 		}
+	}
+	if lazy && !haveLazy {
+		return inodeIdentity{}, fmt.Errorf("jailer: a lazy launch needs %s in the control directory", LazySocketName)
+	}
+	return lazySock, nil
+}
+
+// LazySocketID identifies the inode of the node's lazy.sock listener.
+type LazySocketID struct {
+	Dev uint64
+	Ino uint64
+}
+
+// LazySocket is a control directory's lazy.sock opened as a bare path
+// descriptor (O_PATH, no link followed) and its status as of the open. Every
+// decision and the chown go through that one descriptor, so they concern the
+// same inode even if the name is replaced meanwhile. The jailer's Start and
+// the node's reclaim share it.
+type LazySocket struct {
+	f  *os.File
+	st unix.Stat_t
+}
+
+// OpenLazySocket opens lazy.sock in dir (a pinned control directory) without
+// following a link and requires it to be a unix socket. It checks nothing
+// else; use Dev, Ino, UID and Mode, or Chown.
+func OpenLazySocket(dir *os.File) (*LazySocket, error) {
+	fd, err := unix.Openat(int(dir.Fd()), LazySocketName, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("jailer: open %s: %w", LazySocketName, err)
+	}
+	f := os.NewFile(uintptr(fd), LazySocketName)
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		f.Close()
+		return nil, fmt.Errorf("jailer: inspect %s: %w", LazySocketName, err)
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		f.Close()
+		return nil, fmt.Errorf("jailer: %s is not a unix socket", LazySocketName)
+	}
+	return &LazySocket{f: f, st: st}, nil
+}
+
+// Dev and Ino identify the inode that was opened.
+func (s *LazySocket) Dev() uint64 { return uint64(s.st.Dev) }
+
+// Ino is the inode number; see Dev.
+func (s *LazySocket) Ino() uint64 { return s.st.Ino }
+
+// UID is the owner at open time.
+func (s *LazySocket) UID() uint32 { return s.st.Uid }
+
+// Chown sets the opened inode's owner and group (fchownat with AT_EMPTY_PATH
+// on the O_PATH descriptor); a swapped name is never involved.
+func (s *LazySocket) Chown(uid, gid int) error {
+	return unix.Fchownat(int(s.f.Fd()), "", uid, gid, unix.AT_EMPTY_PATH)
+}
+
+// Close releases the descriptor.
+func (s *LazySocket) Close() error { return s.f.Close() }
+
+// check requires the opened inode to be mode exactly 0600 and owned by
+// nodeUID (see checkLazySocket).
+func (s *LazySocket) check(nodeUID uint32) error { return checkLazySocket(s.st, nodeUID) }
+
+func (s *LazySocket) identity() inodeIdentity { return inodeIdentity{Dev: s.Dev(), Ino: s.Ino()} }
+
+// statLazySocket opens lazy.sock, requires checkLazySocket's shape and returns
+// the inode it saw.
+func statLazySocket(dir *os.File, nodeUID uint32) (inodeIdentity, error) {
+	sock, err := OpenLazySocket(dir)
+	if err != nil {
+		return inodeIdentity{}, err
+	}
+	defer sock.Close()
+	if err := sock.check(nodeUID); err != nil {
+		return inodeIdentity{}, err
+	}
+	return sock.identity(), nil
+}
+
+// LazySocketName is the node's lazy layer NBD socket in a VM's control
+// directory (GuestLazyPath inside the jail).
+const LazySocketName = "lazy.sock"
+
+// checkLazySocket requires lazy.sock to be a unix socket, mode exactly 0600
+// and owned by the node (nodeUID): the listener is the node's, and Start
+// hands the socket to the attempt uid only afterwards.
+func checkLazySocket(st unix.Stat_t, nodeUID uint32) error {
+	if st.Mode&unix.S_IFMT != unix.S_IFSOCK {
+		return fmt.Errorf("jailer: %s is not a unix socket", LazySocketName)
+	}
+	if perm := st.Mode & 0o7777; perm != 0o600 {
+		return fmt.Errorf("jailer: %s has mode %04o, want 0600", LazySocketName, perm)
+	}
+	if st.Uid != nodeUID {
+		return fmt.Errorf("jailer: %s is owned by uid %d, want the node's uid %d", LazySocketName, st.Uid, nodeUID)
 	}
 	return nil
 }

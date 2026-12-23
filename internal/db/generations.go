@@ -67,6 +67,10 @@ type Generation struct {
 	CompletedAt *time.Time
 	DeadlineAt  time.Time
 	PurgedAt    *time.Time
+	// DeletedAt is when its owner deleted the generation (DELETE
+	// /snapshots/{id}): from then on it is hidden from every list, restore and
+	// fork, and the collector deletes its data once nothing reads it.
+	DeletedAt *time.Time
 	// JobID and LeaseToken are the lifecycle job and the claim that own a
 	// pending attempt. Both are zero on completed and failed rows and on
 	// rows written before the owner columns existed.
@@ -96,7 +100,7 @@ type GenerationResult struct {
 
 const generationCols = `id, owner_id, sandbox_id, chain_id, generation, status, manifest_key, node_id,
 	image, disk_bytes, chunks, chunks_uploaded, bytes_uploaded, content_bytes, frozen,
-	error, cut_at, started_at, completed_at, deadline_at, purged_at, job_id, lease_token`
+	error, cut_at, started_at, completed_at, deadline_at, purged_at, job_id, lease_token, deleted_at`
 
 func scanGeneration(row scanner) (Generation, error) {
 	var (
@@ -115,7 +119,7 @@ func scanGeneration(row scanner) (Generation, error) {
 	err := row.Scan(&g.ID, &g.OwnerID, &g.SandboxID, &g.ChainID, &number, &g.Status,
 		&g.ManifestKey, &g.NodeID, &image, &disk, &chunks, &uploaded, &bytesUp, &content,
 		&frozen, &g.Error, &g.CutAt, &g.StartedAt, &g.CompletedAt, &g.DeadlineAt, &g.PurgedAt,
-		&jobID, &token)
+		&jobID, &token, &g.DeletedAt)
 	if err != nil {
 		return Generation{}, err
 	}
@@ -269,9 +273,16 @@ func (s *Store) BeginGeneration(ctx context.Context, p BeginGenerationParams) (G
 
 		row := tx.QueryRow(ctx, `
 			INSERT INTO snapshots (id, owner_id, sandbox_id, chain_id, generation, kind, status,
-				manifest_key, node_id, job_id, lease_token, deadline_at)
-			VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10,
-				now() + make_interval(secs => $11::float8))
+				manifest_key, node_id, job_id, lease_token, deadline_at,
+				environment_version_id, no_env, disk_env_versions, disk_foreign, monitoring)
+			-- the disk record and the monitoring setting as they are now: the
+			-- sandbox row is locked, and a start cannot run while a generation
+			-- is cut
+			SELECT $1::uuid, $2::uuid, s.id, $4::uuid, $5::bigint, $6::text, 'pending',
+				$7::text, $8::text, $9::uuid, $10::uuid,
+				now() + make_interval(secs => $11::float8),
+				s.environment_version_id, s.no_env, s.disk_env_versions, s.disk_foreign, s.monitoring
+			FROM sandboxes s WHERE s.id = $3
 			RETURNING `+generationCols,
 			uuid.NewV7(), p.Owner, p.SandboxID, chain, number, kind,
 			snapformat.ManifestKey(chain.String(), uint32(number)), *node, p.JobID, p.LeaseToken,
@@ -417,22 +428,47 @@ func (s *Store) finishGeneration(ctx context.Context, op string, id uuid.UUID, t
 	return out, nil
 }
 
+// ErrNewestSnapshotDeleted is [Store.LatestGeneration]'s answer when the
+// sandbox's newest completed generation was deleted by its owner: a restore
+// never falls back to an older one. It matches [ErrSnapshotDataExpired]
+// (errors.Is), so a resume, fork or move without the sandbox's disk answers
+// snapshot_data_expired; the disk on a node, if the sandbox still has one,
+// keeps the data.
+var ErrNewestSnapshotDeleted = fmt.Errorf("db: the sandbox's newest snapshot was deleted: %w", ErrSnapshotDataExpired)
+
 // LatestGeneration is the sandbox's newest completed, unpurged generation
-// across all of its chains, ordered by cut time then number; ok is false when
-// there is none or the sandbox is missing, foreign or deleted.
+// across all of its chains, ordered by cut time then number: the one a
+// restore, fork or move of the sandbox starts from. ok is false when there is
+// none and when the sandbox is missing, foreign or deleted; when that newest
+// generation was deleted by its owner it answers [ErrNewestSnapshotDeleted].
 func (s *Store) LatestGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) (Generation, bool, error) {
+	return s.latestGeneration(ctx, owner, sandboxID, false)
+}
+
+// LatestVisibleGeneration is the newest generation the owner can still see:
+// as [Store.LatestGeneration], but a deleted generation is skipped instead of
+// ending the search. GET /sandboxes/{id}/snapshots/latest answers it.
+func (s *Store) LatestVisibleGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) (Generation, bool, error) {
+	return s.latestGeneration(ctx, owner, sandboxID, true)
+}
+
+func (s *Store) latestGeneration(ctx context.Context, owner uuid.UUID, sandboxID string, skipDeleted bool) (Generation, bool, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT `+generationCols+` FROM snapshots
 		WHERE owner_id = $1 AND sandbox_id = $2 AND status = 'completed' AND purged_at IS NULL
+		  AND (NOT $3 OR deleted_at IS NULL)
 		  AND sandbox_id IN (SELECT id FROM sandboxes WHERE id = $2 AND owner_id = $1 AND deleted_at IS NULL)
 		ORDER BY cut_at DESC, generation DESC, id DESC
-		LIMIT 1`, owner, sandboxID)
+		LIMIT 1`, owner, sandboxID, skipDeleted)
 	g, err := scanGeneration(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Generation{}, false, nil
 	}
 	if err != nil {
 		return Generation{}, false, fmtError("latest generation", err)
+	}
+	if g.DeletedAt != nil {
+		return Generation{}, false, ErrNewestSnapshotDeleted
 	}
 	return g, true, nil
 }
@@ -458,7 +494,7 @@ type GenerationListQuery struct {
 
 // ListGenerations lists completed, unpurged generations by (cut time, id),
 // newest first unless Ascending, and the cursor of the next page (nil at the
-// end). Pending, failed and purged rows are never listed.
+// end). Pending, failed, purged and deleted rows are never listed.
 func (s *Store) ListGenerations(ctx context.Context, q GenerationListQuery) ([]Generation, *GenerationCursor, error) {
 	limit := clamp(q.Limit, 1, 200, 50)
 	args := []any{q.Owner}
@@ -468,7 +504,7 @@ func (s *Store) ListGenerations(ctx context.Context, q GenerationListQuery) ([]G
 		owned += ` AND id = $2`
 	}
 	where := []string{
-		"owner_id = $1", "status = 'completed'", "purged_at IS NULL",
+		"owner_id = $1", "status = 'completed'", "purged_at IS NULL", "deleted_at IS NULL",
 		"sandbox_id IN (" + owned + ")",
 	}
 	order := `cut_at DESC, id DESC`

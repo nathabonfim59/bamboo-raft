@@ -250,7 +250,11 @@ func TestPlaceFailFastWithHangingNode(t *testing.T) {
 	placeStartServer(t, e, "node-hang", &placeHangingNode{Node: nodefake.New("node-hang", t.TempDir())})
 	placeNodes(t, e, map[string]db.Resources{"node-ok": {VCPUs: 8, MemoryMiB: 16384, DiskGiB: 100}})
 
-	const budget = 400 * time.Millisecond
+	// The production budget: the probes, the rank grace and the admission
+	// transaction need room on a loaded machine. It is still far under the 5 s
+	// probe timeout, so without the cut the hanging probe would hold placement
+	// past budget+1s and fail the checks below.
+	const budget = scheduler.DefaultFailFastBudget
 	s := e.scheduler(scheduler.Options{FailFastBudget: budget})
 	start := time.Now()
 	res, err := s.Admit(t.Context(), scheduler.AdmitRequest{

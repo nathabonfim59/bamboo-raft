@@ -108,11 +108,8 @@ func TestDeletionWorkerLifecycle(t *testing.T) {
 		t.Fatalf("attempt count: %d", n)
 	}
 
-	// Confirmed node cleanup: completed, capacity back, exactly once.
-	done, err := s.CompleteDeletion(t.Context(), own, op.ID)
-	if err != nil {
-		t.Fatalf("complete: %v", err)
-	}
+	// Every step proved: completed, capacity back, exactly once.
+	done := finishDeletion(t, s, own, op.ID)
 	if done.Status != db.DeletionCompleted || done.CompletedAt == nil || done.Stage != db.StageCompleted {
 		t.Fatalf("done: %+v", done)
 	}
@@ -122,16 +119,13 @@ func TestDeletionWorkerLifecycle(t *testing.T) {
 	if n := count(t, s, `SELECT reserved_vcpus + reserved_memory_mib + reserved_disk_gib FROM sandboxes WHERE id = $1`, res.Sandbox.ID); n != 0 {
 		t.Fatalf("sandbox reservation not cleared: %d", n)
 	}
-	// Duplicate delivery: idempotent completion, no double release.
-	repeat, err := s.CompleteDeletion(t.Context(), own, op.ID)
-	if err != nil || repeat.Status != db.DeletionCompleted {
-		t.Fatalf("repeat complete: %v %+v", err, repeat)
-	}
+	// Again: nothing is released twice.
+	finishDeletion(t, s, own, op.ID)
 	if got := nodeReserved(t, s, "node-a"); got.VCPUs != 0 {
 		t.Fatalf("double release: %+v", got)
 	}
-	if _, err := s.CompleteDeletion(t.Context(), other, op.ID); !errors.Is(err, db.ErrNotFound) {
-		t.Fatalf("foreign complete: %v", err)
+	if _, err := s.DeletionSteps(t.Context(), other, op.ID); !errors.Is(err, db.ErrNotFound) {
+		t.Fatalf("foreign steps: %v", err)
 	}
 }
 
@@ -141,9 +135,7 @@ func TestDeletionAfterCompletionReplaysOperation(t *testing.T) {
 	own := owner(t, s)
 	res := create(t, s, db.CreateSandboxParams{Owner: own})
 	op := acceptDelete(t, s, own, res.Sandbox.ID)
-	if _, err := s.CompleteDeletion(t.Context(), own, op.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, op.ID)
 	// A late DELETE returns the completed operation, not an error and not
 	// a second one.
 	late := acceptDelete(t, s, own, res.Sandbox.ID)

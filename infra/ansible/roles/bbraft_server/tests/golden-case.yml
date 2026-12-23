@@ -1,0 +1,106 @@
+# One case of golden.yml.
+- name: "Temporary root ({{ bbraft_server_golden_case.name }})"
+  ansible.builtin.tempfile:
+    state: directory
+    suffix: bbraft-server-golden
+  register: bbraft_server_golden_root
+
+- name: Point every path into the temporary root
+  ansible.builtin.set_fact:
+    bbraft_server_config_dir: "{{ bbraft_server_golden_root.path }}/tree/etc"
+    bbraft_server_state_dir: "{{ bbraft_server_golden_root.path }}/tree/state"
+    bbraft_server_binary_path: "{{ bbraft_server_golden_root.path }}/tree/bin/bbraft-server"
+    bbraft_server_unit_path: "{{ bbraft_server_golden_root.path }}/tree/unit/bbraft-server.service"
+    bbraft_server_s3_enabled: "{{ bbraft_server_golden_case.s3 }}"
+    bbraft_server_s3_dir: "{{ bbraft_server_golden_root.path }}/tree/s3"
+    bbraft_server_file_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_server_file_group: "{{ ansible_facts['user_gid'] }}"
+    bbraft_server_binary_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_server_binary_group: "{{ ansible_facts['user_gid'] }}"
+    bbraft_server_unit_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_server_unit_group: "{{ ansible_facts['user_gid'] }}"
+    bbraft_server_s3_dir_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_server_s3_dir_group: "{{ ansible_facts['user_gid'] }}"
+    bbraft_server_s3_secret_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_server_s3_secret_group: "{{ ansible_facts['user_gid'] }}"
+
+- name: Create the simulated service directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0750"
+  loop:
+    - "{{ bbraft_server_config_dir }}"
+    - "{{ bbraft_server_state_dir }}"
+    - "{{ bbraft_server_binary_path | dirname }}"
+    - "{{ bbraft_server_unit_path | dirname }}"
+
+- name: Validate the inputs
+  ansible.builtin.include_role:
+    name: bbraft_server
+    tasks_from: validate
+
+- name: Render the files and the unit
+  ansible.builtin.include_role:
+    name: bbraft_server
+    tasks_from: files
+
+- name: List every file the role wrote
+  ansible.builtin.find:
+    paths: "{{ bbraft_server_golden_root.path }}/tree"
+    recurse: true
+    hidden: true
+    file_type: file
+  register: bbraft_server_golden_found
+
+- name: Write the file manifest
+  ansible.builtin.copy:
+    dest: "{{ bbraft_server_golden_root.path }}/files"
+    mode: "0600"
+    content: |
+      {% for f in bbraft_server_golden_found.files | sort(attribute='path') %}
+      {{ f.mode }} {{ f.path | replace(bbraft_server_golden_root.path, '@ROOT@') }}
+      {% endfor %}
+
+- name: Copy the unit for normalization
+  ansible.builtin.copy:
+    src: "{{ bbraft_server_unit_path }}"
+    dest: "{{ bbraft_server_golden_root.path }}/service"
+    remote_src: true
+    mode: "0600"
+
+- name: Replace the temporary root in the unit
+  ansible.builtin.replace:
+    path: "{{ bbraft_server_golden_root.path }}/service"
+    regexp: "{{ bbraft_server_golden_root.path | regex_escape }}"
+    replace: "@ROOT@"
+
+- name: Name the outputs to compare
+  ansible.builtin.set_fact:
+    bbraft_server_golden_outputs: >-
+      {{ [
+           {'actual': bbraft_server_golden_root.path ~ '/service', 'golden': bbraft_server_golden_case.name ~ '.service'},
+           {'actual': bbraft_server_golden_root.path ~ '/files', 'golden': bbraft_server_golden_case.name ~ '.files'},
+         ]
+         + ([{'actual': bbraft_server_golden_root.path ~ '/tree/s3/s3.env', 'golden': bbraft_server_golden_case.name ~ '.env'}]
+            if bbraft_server_golden_case.s3 else []) }}
+
+- name: Update the golden files
+  ansible.builtin.copy:
+    src: "{{ item.actual }}"
+    dest: "{{ bbraft_server_golden_dir }}/{{ item.golden }}"
+    remote_src: true
+    mode: "0644"
+  loop: "{{ bbraft_server_golden_outputs }}"
+  when: bbraft_server_golden_update | bool
+
+- name: The output is byte-identical to the golden file
+  ansible.builtin.command:
+    argv: [diff, -u, "{{ bbraft_server_golden_dir }}/{{ item.golden }}", "{{ item.actual }}"]
+  loop: "{{ bbraft_server_golden_outputs }}"
+  changed_when: false
+
+- name: Remove the temporary root
+  ansible.builtin.file:
+    path: "{{ bbraft_server_golden_root.path }}"
+    state: absent

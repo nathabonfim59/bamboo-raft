@@ -33,6 +33,8 @@ type bitmapFakeQMP struct {
 	// sticky keeps the bitmap's state unchanged by enable (a QEMU that
 	// replies OK without doing it), to prove the post-condition check.
 	sticky bool
+	// machines is the query-machines reply (TestQueryQ35Machine).
+	machines []any
 }
 
 func bitmapStartFake(t *testing.T, bitmaps ...BlockDirtyBitmap) *bitmapFakeQMP {
@@ -128,6 +130,8 @@ func (f *bitmapFakeQMP) handle(cmd string, args jsontext.Value) (any, string) {
 	switch cmd {
 	case "qmp_capabilities":
 		return map[string]any{}, ""
+	case "query-machines":
+		return f.machines, ""
 	case "query-named-block-nodes":
 		if !a.Flat {
 			return nil, "test wants flat=true"

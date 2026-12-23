@@ -1,0 +1,28 @@
+# An inventory that sets none of the optional features must keep rendering the
+# same bytes. This play renders into a temporary tree, replaces the tree's path
+# with @ROOT@ and compares the unit, the environment file and the list of files
+# written (with modes) against tests/golden/.
+#
+# The golden files were produced by the role as it was before the edge,
+# webhooks and quota variables existed. Regenerate them only for a deliberate
+# change of the default output: -e bbraft_server_golden_update=true
+- name: Default inventories render byte-identical output
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars_files:
+    - vars.yml
+  vars:
+    bbraft_server_binary_src: "{{ playbook_dir }}/fixtures/bbraft-server"
+    bbraft_server_master_key_source: "{{ playbook_dir }}/fixtures/master-key"
+    bbraft_server_manage_service: false
+    bbraft_server_golden_update: false
+    bbraft_server_golden_dir: "{{ playbook_dir }}/golden"
+  tasks:
+    - name: Render and compare each golden case
+      ansible.builtin.include_tasks: golden-case.yml
+      loop:
+        - { name: default, s3: false }
+        - { name: s3, s3: true }
+      loop_control:
+        loop_var: bbraft_server_golden_case

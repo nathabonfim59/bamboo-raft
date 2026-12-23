@@ -1,0 +1,63 @@
+{
+  "bootId": "boot-0192f5a0-7c1e",
+  "items": [
+    {
+      "seq": 41,
+      "kind": "event",
+      "event": {
+        "id": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f60",
+        "type": "prompt",
+        "timestamp": 1797501600000,
+        "taskId": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f60",
+        "conversationId": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f61",
+        "data": {"status": "running", "prompt": "Fix the failing test."}
+      }
+    },
+    {
+      "seq": 42,
+      "kind": "delta",
+      "delta": {
+        "eventId": "msg_01",
+        "messageId": "msg_01",
+        "conversationId": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f61",
+        "promptId": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f60",
+        "offset": 12,
+        "text": "Looking at the test."
+      }
+    },
+    {
+      "seq": 44,
+      "kind": "run",
+      "run": {
+        "promptId": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f60",
+        "status": "failed",
+        "error": "harness exited with status 1",
+        "model": "claude-opus-5-5",
+        "speed": "standard"
+      }
+    },
+    {
+      "seq": 45,
+      "kind": "steer_result",
+      "steerResult": {
+        "id": "0192f5a1-0000-7000-8000-000000000001",
+        "conversationId": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f61",
+        "mode": "fallback",
+        "native": false
+      }
+    },
+    {
+      "seq": 46,
+      "kind": "conversation",
+      "conversation": {
+        "id": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f61",
+        "createdAt": "2026-12-17T09:00:00Z",
+        "lastPromptAt": "2026-12-17T10:00:00Z",
+        "prompts": 4,
+        "lastHarness": "claude",
+        "lastModel": "claude-opus-5-5",
+        "lastPromptPreview": "Fix the failing test."
+      }
+    }
+  ]
+}

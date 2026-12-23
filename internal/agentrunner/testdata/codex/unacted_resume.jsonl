@@ -1,0 +1,10 @@
+# hand-written: the next process of unacted.jsonl resumes its thread and runs the continuation.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_u","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_u2","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_u","turn":{"id":"turn_u2","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_u2","clientId":null,"content":[{"type":"text","text":"the steer","text_elements":[]}]},"threadId":"thr_u","turnId":"turn_u2"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_u2","text":""},"threadId":"thr_u","turnId":"turn_u2"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_u","turnId":"turn_u2","itemId":"msg_u2","delta":"Continued"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_u2","text":"Continued"},"threadId":"thr_u","turnId":"turn_u2"}}
+{"method":"turn/completed","params":{"threadId":"thr_u","turn":{"id":"turn_u2","items":[],"status":"completed","error":null}}}

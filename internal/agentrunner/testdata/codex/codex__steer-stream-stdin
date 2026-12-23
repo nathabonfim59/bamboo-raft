@@ -1,0 +1,6 @@
+#M0-ENCODING raw
+{"id":1,"method":"initialize","params":{"clientInfo":{"name":"m0","title":"m0","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":2,"method":"thread/start","params":{"cwd":"/home/user/m0repo","approvalPolicy":"never","sandbox":"danger-full-access"}}
+{"id":3,"method":"turn/start","params":{"threadId":"01a28291-bb9c-7be2-8339-7c95204bb546","input":[{"type":"text","text":"M0 task: write the file the script wants, then report."}]}}
+{"id":4,"method":"turn/steer","params":{"threadId":"01a28291-bb9c-7be2-8339-7c95204bb546","input":[{"type":"text","text":"M0STEER-7f3a please also say the word pineapple"}],"expectedTurnId":"01a28291-bba9-7fc2-892e-63a86cc4212e"}}

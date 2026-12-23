@@ -59,7 +59,7 @@ Install from the Debian 13 netinst ISO. At **Partition disks** choose
 | Partition | Size | Mount | Notes |
 |---|---|---|---|
 | 1 primary, ext4, bootable | 80 GB | `/` | OS, packages, Postgres |
-| 2 primary, swap | 4 GB | – | |
+| 2 primary, swap | 4 GB | – | the `swap` role [encrypts it](../infra/README.md#encrypted-swap) |
 | 3 primary, ext4 | rest | `/var/lib/bbraft` | node data and guest images |
 
 At **Software selection** pick *SSH server* and *standard system utilities*.
@@ -84,7 +84,7 @@ mkswap -L bbraft-swap /dev/sda2
 mkfs.ext4 -L bbraft-data /dev/sda3
 # fstab: replace the old swap UUID with sda2's, add sda3 on /var/lib/bbraft
 blkid /dev/sda2 /dev/sda3; editor /etc/fstab
-echo "RESUME=UUID=$(blkid -s UUID -o value /dev/sda2)" > /etc/initramfs-tools/conf.d/resume
+echo RESUME=none > /etc/initramfs-tools/conf.d/resume   # encrypted swap can't hold a hibernation image
 update-initramfs -u
 mkdir -p /var/lib/bbraft && mount /var/lib/bbraft && swapon -a
 reboot

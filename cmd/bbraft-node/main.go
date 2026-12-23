@@ -3,9 +3,10 @@
 // back) and serves nodev1.Node over that link, reconnecting
 // after drops without touching running VMs.
 //
-// Phase 0.5 links are plaintext TCP, so server.addr is restricted to
-// localhost, loopback and private IPs (see docs/node.md). TLS is a later
-// phase.
+// Phase 0.5 links are plaintext TCP by default, so server.addr is restricted
+// to localhost, loopback and private IPs (see docs/node.md). -server.tls
+// dials TLS 1.3 instead, verified against the system roots or
+// -server.tls-ca-file, and then any host is allowed.
 package main
 
 import (
@@ -21,6 +22,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"uuid"
@@ -28,7 +31,9 @@ import (
 	"google.golang.org/grpc"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/node"
+	"github.com/nathabonfim59/bamboo-raft/internal/node/hostswap"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/jailer"
+	"github.com/nathabonfim59/bamboo-raft/internal/node/memhelper"
 	nodenet "github.com/nathabonfim59/bamboo-raft/internal/node/net"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/qemu"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodelink"
@@ -42,9 +47,11 @@ import (
 const shutdownTimeout = 20 * time.Second
 
 func main() {
-	// The jailer's re-exec helpers run before flags, environment or
-	// credentials are read; a selected helper never returns.
+	// The jailer's and the memory helper's re-exec helpers run before
+	// flags, environment or credentials are read; a selected helper never
+	// returns.
 	jailer.RunHelperIfSelected()
+	memhelper.RunIfSelected()
 	if version.Requested(os.Args[1:]) {
 		fmt.Println("bbraft-node", version.Version)
 		return
@@ -60,6 +67,8 @@ func main() {
 type vmManager interface {
 	Register(*grpc.Server)
 	Shutdown(context.Context) error
+	// Fence stops every running VM after the self-fence bound of silence.
+	Fence(context.Context, uint32)
 }
 
 // nodeNetwork is the command's view of per-VM networking: the published
@@ -97,6 +106,8 @@ type deps struct {
 	// command, which closes it after the node manager shuts down.
 	newNetwork func(cfg nodenet.Config, log *slog.Logger) (nodeNetwork, error)
 	serve      func(ctx context.Context, cfg nodelink.DialConfig, srv *grpc.Server) error
+	// watchSwap warns about host swap that is not encrypted until ctx ends.
+	watchSwap func(ctx context.Context, log *slog.Logger)
 
 	// Jailed production (tap) startup, in this order: read-only host
 	// proofs, the cgroup mutation, the reclaimer, the jailer (with the
@@ -128,6 +139,8 @@ func realDeps() deps {
 			return nodenet.New(cfg, nodenet.Deps{Logger: log})
 		},
 		serve: nodelink.Serve,
+		// Operators add swap to running nodes, so look again now and then.
+		watchSwap: func(ctx context.Context, log *slog.Logger) { hostswap.System().Watch(ctx, log, time.Hour) },
 
 		jailHost:     realJailHost,
 		jailCgroup:   prepareJailCgroup,
@@ -153,6 +166,12 @@ func run(args []string, stderr io.Writer) error {
 // to the server until ctx ends. The manager's lifetime is the process, not
 // one link: a dropped connection or reconnect never stops a VM.
 func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (retErr error) {
+	// The self-fence clock starts with the process: a node that never reaches
+	// the server still fences at start+self_fence_seconds, and every read from
+	// the server (RPCs, keepalive pings) moves it.
+	lastContact := new(atomic.Int64)
+	lastContact.Store(time.Now().UnixNano())
+
 	o, err := parseFlags(args, stderr, d.lookupEnv, d.hostname)
 	if err != nil {
 		return err
@@ -278,6 +297,9 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 
 	var jm *jailer.Manager
 	var qemuVersion string
+	// machine is the versioned type the q35 alias means on this QEMU, resolved
+	// by the CPU probe; every guest boot uses it.
+	var machine string
 	// The probe QEMU's Phase 2 schema check; nil defers it to the first VM.
 	var phase2 *qemu.Phase2Support
 	if jail != nil {
@@ -293,6 +315,7 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 			return err
 		}
 		jm, qemuVersion = ev.jailer, ev.evidence.QEMUVersion
+		machine = ev.evidence.Machine
 		host = ev.evidence.Host
 		phase2 = ev.evidence.Phase2
 	} else {
@@ -315,7 +338,9 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 			return cpuRealizeError(cpu, err)
 		}
 		phase2 = evidence.Phase2
+		machine = evidence.Machine
 		log.Info("cpu realized",
+			"machine", evidence.Machine,
 			"cpu_option", cpu.String(),
 			"status", evidence.Status,
 			"cpus", evidence.CPUs,
@@ -323,6 +348,15 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 			"pid", evidence.PID,
 		)
 	}
+	if !qemu.ValidMachineName(machine) {
+		return fmt.Errorf("the CPU probe resolved no versioned q35 machine type (got %q); refusing to start", machine)
+	}
+	if jm != nil {
+		if err := jm.SetMachine(machine); err != nil {
+			return err
+		}
+	}
+	log.Info("guest machine type pinned", "machine", machine)
 	// Production TAP networking is constructed from the exact validated plan
 	// only after the CPU probe succeeded. The command owns the handle: the
 	// manager borrows it. This defer is registered before the manager's
@@ -346,6 +380,12 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 			"bridge", plan.Tap.Bridge,
 			"prefix", plan.Tap.Prefix,
 		)
+		// The relay from guests to the AI proxy; a no-op without the flag.
+		stopForward, err := startAIProxy(ctx, &o.aiproxy, plan.Tap.Gateway, log)
+		if err != nil {
+			return err
+		}
+		defer stopForward()
 	}
 	cfg := node.Config{
 		NodeID:          o.nodeID,
@@ -363,9 +403,24 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 		Log:             log,
 		Nested:          mode,
 		CPUFeatures:     cpu.Features,
+		Machine:         machine,
 		Store:           objects,
 		ChunkCacheBytes: int64(o.chunkCacheBytes),
-		Phase2:          phase2,
+
+		OutputJournalMax:           o.outputJournalMax,
+		OutputJournalMaxPerSandbox: o.outputJournalMaxPerSandbox,
+		MemorySnapshotsMax:         o.memorySnapshotsMax,
+		Phase2:                     phase2,
+
+		PortStreamsPerVM:     uint32(o.portStreamsPerVM),
+		PortStreams:          uint32(o.portStreams),
+		PortMark:             o.portMark,
+		HealthInterval:       o.healthInterval,
+		LazyFetchParallel:    o.lazyFetchParallel,
+		LazyFetchTimeout:     o.lazyFetchTimeout,
+		ReadOrderWindow:      o.readOrderWindow,
+		LazyReconnectSeconds: uint32(o.lazyReconnectSeconds),
+		SelfFenceSeconds:     uint32(o.selfFenceSeconds),
 	}
 	if jm != nil {
 		admitted := host
@@ -399,20 +454,50 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 
 	srv := grpc.NewServer(nodelink.ServerOptions()...)
 	mgr.Register(srv)
-	log.Info("bbraft-node ready",
+	logArgs := []any{
 		"version", version.Version,
 		"node_id", o.nodeID,
 		"server_addr", o.serverAddr,
+		"server_tls", o.serverTLS,
+	}
+	if o.tlsConfig != nil {
+		logArgs = append(logArgs, "server_tls_server_name", o.tlsConfig.ServerName)
+	}
+	logArgs = append(logArgs,
 		"vcpus", capacity.GetVcpus(),
 		"memory_mib", capacity.GetMemoryMib(),
 		"disk_gib", capacity.GetDiskGib(),
+		"lazy_fetch_parallel", o.lazyFetchParallel,
+		"lazy_fetch_timeout", o.lazyFetchTimeout,
+		"read_order_window", o.readOrderWindow,
+		"lazy_reconnect_seconds", o.lazyReconnectSeconds,
+		"self_fence_seconds", o.selfFenceSeconds,
 	)
+	log.Info("bbraft-node ready", logArgs...)
+
+	// The watchdog and the link share the last-contact clock seeded above.
+	fenceCtx, stopFence := context.WithCancel(ctx)
+	defer stopFence()
+	var swapWatch sync.WaitGroup
+	swapWatch.Go(func() { d.watchSwap(fenceCtx, log) })
+	defer func() {
+		stopFence()
+		swapWatch.Wait()
+	}()
+	go watchSelfFence(fenceCtx, fenceConfig{
+		Seconds:     uint32(o.selfFenceSeconds),
+		LastContact: lastContact,
+		Fence:       mgr.Fence,
+	})
+
 	return d.serve(ctx, nodelink.DialConfig{
-		Addr:    o.serverAddr,
-		NodeID:  o.nodeID,
-		Token:   token,
-		Version: version.Version,
-		Log:     log,
+		Addr:        o.serverAddr,
+		NodeID:      o.nodeID,
+		Token:       token,
+		Version:     version.Version,
+		TLS:         o.tlsConfig,
+		LastContact: lastContact,
+		Log:         log,
 	}, srv)
 }
 

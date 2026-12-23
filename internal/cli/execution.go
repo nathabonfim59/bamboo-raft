@@ -43,6 +43,12 @@ const (
 	execSyncMaxBytes     = 32 << 20
 	execMaxFrameBytes    = 32 << 20
 
+	// execSyncAnswerMaxBytes bounds the finished answer of a synchronous
+	// command only: up to 8 MiB of each of stdout and stderr, and a control
+	// byte escapes to six bytes of JSON (2 x 8 MiB x 6 = 96 MiB), plus the
+	// envelope. Error bodies keep execSyncMaxBytes.
+	execSyncAnswerMaxBytes = 100 << 20
+
 	// execClientGrace waits past the server's own execution grace so a healthy
 	// server always gets to send its terminal timeout envelope first.
 	execClientGrace = api.DefaultCommandExecutionGrace + 5*time.Second
@@ -258,7 +264,7 @@ func execClientBound(seconds int64) time.Duration {
 
 // execRunSync validates and renders a synchronous command envelope.
 func execRunSync(ctx, requestCtx context.Context, resp *http.Response, out ExecutionOutput, result ExecutionResult) (ExecutionResult, error) {
-	raw, err := execReadLimited(resp.Body, execSyncMaxBytes)
+	raw, err := execReadLimited(resp.Body, execSyncAnswerMaxBytes)
 	if err != nil {
 		if failure := execBodyReadFailure(ctx, requestCtx, err); failure != nil {
 			return result, failure

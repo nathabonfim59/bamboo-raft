@@ -25,13 +25,25 @@ const (
 	cutExportName = "cut"
 )
 
-// Allocation depths that belong to the sandbox (its own layer, not the
-// base image). On a live cut the export is the fleece node (depth 1) over
-// rootdisk (depth 2) over the base; on a STOPPED export rootdisk is depth 1.
-const (
-	liveSandboxDepth    = 2
-	stoppedSandboxDepth = 1
-)
+// sandboxDepths returns the allocation depths of a cut's export that belong
+// to the sandbox (not the base image): maxDepth is the deepest of them,
+// lazyDepth the lazy layer's, 0 without one.
+//
+// A live cut exports the fleece node (depth 1) over rootdisk (2); a STOPPED
+// export is rootdisk itself (1). The base image follows, except while a lazy
+// restore is not hydrated: then its lazy layer sits between them and holds the
+// restored disk, which is the sandbox's.
+func sandboxDepths(live, lazy bool) (maxDepth, lazyDepth uint32) {
+	maxDepth = 1 // rootdisk
+	if live {
+		maxDepth++ // the fleece node above it
+	}
+	if lazy {
+		maxDepth++
+		lazyDepth = maxDepth
+	}
+	return maxDepth, lazyDepth
+}
 
 // cutDiskOptions configures openNBDDisk.
 type cutDiskOptions struct {
@@ -41,19 +53,22 @@ type cutDiskOptions struct {
 	Conns int
 	// MaxDepth is the deepest allocation depth counted as the sandbox's.
 	MaxDepth uint32
+	// LazyDepth is the lazy layer's allocation depth, 0 without one.
+	LazyDepth uint32
 	// PeerPID is the QEMU pid every connection's SO_PEERCRED must match.
 	PeerPID int
 }
 
 // nbdDisk implements disksnap.Disk over a small pool of NBD connections to
 // one export. ReadChunk is safe for concurrent use: each call takes a
-// connection from the pool. Dirty and Allocated query the first connection,
-// which serializes its own requests.
+// connection from the pool. Dirty, Allocated and Unchanged query the first
+// connection, which serializes its own requests.
 type nbdDisk struct {
-	clients  []*nbd.Client
-	pool     chan *nbd.Client
-	size     uint64
-	maxDepth uint32
+	clients   []*nbd.Client
+	pool      chan *nbd.Client
+	size      uint64
+	maxDepth  uint32
+	lazyDepth uint32
 }
 
 // cutDisk is a snapshot disk the caller must close.
@@ -61,6 +76,7 @@ type cutDisk interface {
 	Size() uint64
 	Dirty(ctx context.Context) iter.Seq2[uint64, error]
 	Allocated(ctx context.Context) iter.Seq2[uint64, error]
+	Unchanged(ctx context.Context) iter.Seq2[uint64, error]
 	ReadChunk(ctx context.Context, i uint64, buf []byte) ([]byte, error)
 	Close() error
 }
@@ -74,7 +90,7 @@ func openNBDDisk(ctx context.Context, opts cutDiskOptions) (cutDisk, error) {
 	if opts.MaxDepth == 0 {
 		return nil, errors.New("nbd disk: no sandbox allocation depth")
 	}
-	d := &nbdDisk{pool: make(chan *nbd.Client, opts.Conns), maxDepth: opts.MaxDepth}
+	d := &nbdDisk{pool: make(chan *nbd.Client, opts.Conns), maxDepth: opts.MaxDepth, lazyDepth: opts.LazyDepth}
 	for range opts.Conns {
 		c, err := nbd.Dial(ctx, opts.Socket, nbd.Options{
 			Export:       cutExportName,
@@ -125,6 +141,51 @@ func (d *nbdDisk) Dirty(ctx context.Context) iter.Seq2[uint64, error] {
 // extent in it has an allocation depth in 1..maxDepth.
 func (d *nbdDisk) Allocated(ctx context.Context) iter.Seq2[uint64, error] {
 	return d.chunks(ctx, cutAllocationContext, func(depth uint32) bool { return depth >= 1 && depth <= d.maxDepth })
+}
+
+// Unchanged implements disksnap.SourceDisk: the chunks every byte of which is
+// at the lazy layer's depth. Without a lazy layer there are none.
+func (d *nbdDisk) Unchanged(ctx context.Context) iter.Seq2[uint64, error] {
+	return func(yield func(uint64, error) bool) {
+		if d.lazyDepth == 0 {
+			return
+		}
+		if len(d.clients) == 0 {
+			yield(0, errors.New("nbd disk: closed"))
+			return
+		}
+		extents := d.clients[0].Extents(ctx, cutAllocationContext, 0, d.size)
+		wholeChunks(extents, d.size, d.lazyDepth)(yield)
+	}
+}
+
+// wholeChunks yields, ascending, the chunks of a size byte disk that lie
+// entirely in extents (ascending) flagged flags.
+func wholeChunks(extents iter.Seq2[nbd.Extent, error], size uint64, flags uint32) iter.Seq2[uint64, error] {
+	return func(yield func(uint64, error) bool) {
+		// [start, end) is the run of matching bytes seen so far; next is
+		// the first chunk of it not yielded yet.
+		var start, end, next uint64
+		for e, err := range extents {
+			if err != nil {
+				yield(0, err)
+				return
+			}
+			if e.Flags != flags || e.Length == 0 {
+				continue
+			}
+			if e.Offset != end || end == start {
+				start = e.Offset
+				next = (start + snapformat.ChunkSize - 1) / snapformat.ChunkSize
+			}
+			end = e.Offset + e.Length
+			for ; next*snapformat.ChunkSize < size && min((next+1)*snapformat.ChunkSize, size) <= end; next++ {
+				if !yield(next, nil) {
+					return
+				}
+			}
+		}
+	}
 }
 
 // chunks yields, ascending and each once, the chunks any extent of

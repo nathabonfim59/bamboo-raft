@@ -26,6 +26,7 @@ const (
 	fixtureListHeader = 11
 	fixtureListBatch  = 12
 	fixtureEnd        = 8
+	fixtureWalkBatch  = 13
 )
 
 // fixtureEntry is one valid list entry DTO for path/name.
@@ -163,6 +164,73 @@ func runHelperFixture(name string) int {
 		readFixtureRequest()
 		writeFixturePID()
 		time.Sleep(30 * time.Second)
+		return 0
+	case "walk-ok":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"paths":["/home/user/a","/tmp/b"]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":2,"truncated":true,"errors":["/home/user/x: permission denied"]}`))
+		return 0
+	case "walk-count-mismatch":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"paths":["/home/user/a"]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":2}`))
+		return 0
+	case "walk-bad-path":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"paths":["/etc/passwd"]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":1}`))
+		return 0
+	case "walk-unclean-path":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"paths":["/home/user/a/../b"]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":1}`))
+		return 0
+	case "walk-wrong-kind":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"matches":[{"path":"/home/user/a","line":1,"content":"x"}]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":1}`))
+		return 0
+	case "walk-paths-for-find":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"paths":["/home/user/a"]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":1}`))
+		return 0
+	case "walk-bad-match":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"matches":[{"path":"/home/user/a","line":0,"content":"x"}]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":1}`))
+		return 0
+	case "walk-long-match":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"matches":[{"path":"/home/user/a","line":1,"content":"`+strings.Repeat("a", 501)+`"}]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":1}`))
+		return 0
+	case "walk-empty-batch":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":0}`))
+		return 0
+	case "walk-too-many-errors":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":0,"errors":[`+strings.TrimSuffix(strings.Repeat(`"e",`, 101), ",")+`]}`))
+		return 0
+	case "walk-over-limit":
+		// One more path than a search may answer with.
+		readFixtureRequest()
+		writeFixtureFrame(fixtureWalkBatch, []byte(`{"paths":[`+strings.TrimSuffix(strings.Repeat(`"/tmp/p",`, 10_001), ",")+`]}`))
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"count":10001}`))
+		return 0
+	case "replace-count-mismatch":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"results":[]}`))
+		return 0
+	case "replace-unknown-error":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"results":[{"error":"weird"}]}`))
+		return 0
+	case "replace-inconsistent":
+		readFixtureRequest()
+		writeFixtureFrame(fixtureFrameResult, []byte(`{"results":[{"ok":true,"error":"failed"}]}`))
 		return 0
 	default:
 		os.Stderr.WriteString("unknown helper fixture\n")

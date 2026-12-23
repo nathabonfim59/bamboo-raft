@@ -1,0 +1,26 @@
+# Layout (a) with a certificate the operator supplies from the vault.
+bbraft_server_edge_domain: on.example.test
+bbraft_server_edge_listen: "0.0.0.0:443"
+bbraft_server_edge_api_host: api.example.test
+bbraft_server_edge_api_upstream: 127.0.0.1:7700
+bbraft_server_edge_tls_mode: static
+bbraft_server_edge_tls_cert: placeholder-edge-tls-cert
+bbraft_server_edge_tls_key: placeholder-edge-tls-key-not-real
+
+p3_privileged: true
+p3_present:
+  - '-edge.tls-mode "static"'
+  - '-edge.tls-cert-file "{{ bbraft_server_config_dir }}/edge-tls.crt"'
+  - '-edge.tls-key-file "{{ bbraft_server_config_dir }}/edge-tls.key"'
+p3_absent:
+  - placeholder-edge-tls-cert
+  - -edge.acme.
+  - -edge.dns-provider
+  - -edge.dnsimple.token-file
+p3_files:
+  - { name: edge-tls.crt, mode: "0640" }
+  - { name: edge-tls.key, mode: "0600" }
+p3_contents:
+  - { name: edge-tls.crt, value: "{{ bbraft_server_edge_tls_cert }}" }
+  - { name: edge-tls.key, value: "{{ bbraft_server_edge_tls_key }}" }
+p3_missing: [edge-dnsimple-token, edge-acme-ca.pem]

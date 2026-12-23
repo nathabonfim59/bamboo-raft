@@ -2,13 +2,14 @@ package cli
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/api"
+	"github.com/nathabonfim59/bamboo-raft/internal/testport"
 )
 
 // loginFakeTerminal answers ReadLine and ReadSecret from fixed lists and
@@ -193,9 +194,7 @@ func TestLoginInteractive(t *testing.T) {
 	})
 
 	t.Run("unreachable server is explained", func(t *testing.T) {
-		dead := httptest.NewServer(http.NotFoundHandler())
-		deadURL := dead.URL
-		dead.Close()
+		deadURL := fmt.Sprintf("http://127.0.0.1:%d", testport.Reserve(t, 1)[0])
 		term := &loginFakeTerminal{lines: []string{deadURL}, secrets: []string{loginTestKey}}
 		env := loginTestEnv(t, nil, term, nil)
 		if status := env.run(t, "login"); status == 0 {

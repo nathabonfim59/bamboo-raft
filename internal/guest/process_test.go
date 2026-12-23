@@ -929,8 +929,13 @@ func TestProcessHostileSymlinks(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := newProcHarness(t, base, nil)
-	_, err := b.c.GetProcess(t.Context(), &guestv1.GetProcessRequest{ProcessId: id})
-	wantCode(t, err, codes.Internal)
+	out, err := b.c.GetProcess(t.Context(), &guestv1.GetProcessRequest{ProcessId: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Stdout) != 0 || out.Process.StdoutSize != 0 {
+		t.Fatalf("the planted link reads as %q, size %d, want empty", out.Stdout, out.Process.StdoutSize)
+	}
 	if got := readFileOrEmpty(outside); got != "poison" {
 		t.Fatalf("symlink target modified through the planted link: %q", got)
 	}
@@ -1159,8 +1164,9 @@ func TestProcessOversizedMetadata(t *testing.T) {
 }
 
 // TestProcessAfterShutdown: the state directory closes with the service.
-// New starts fail closed, and reads through the shared pin fail rather
-// than serving data from a re-opened path.
+// New starts are refused UNAVAILABLE (a start that comes while the agent
+// stops must not fail with an internal error), and reads through the shared
+// pin fail rather than serving data from a re-opened path.
 func TestProcessAfterShutdown(t *testing.T) {
 	h := newProcTempHarness(t, nil)
 	const id = 225
@@ -1169,7 +1175,7 @@ func TestProcessAfterShutdown(t *testing.T) {
 	h.shutdown()
 
 	_, err := h.c.StartProcess(t.Context(), &guestv1.StartProcessRequest{ProcessId: 226, Command: "echo y"})
-	wantCode(t, err, codes.Internal)
+	wantCode(t, err, codes.Unavailable)
 	_, err = h.c.GetProcess(t.Context(), &guestv1.GetProcessRequest{ProcessId: id})
 	wantCode(t, err, codes.Internal)
 }
@@ -1473,16 +1479,19 @@ func TestProcessSpecialFilesRefused(t *testing.T) {
 	}
 
 	h := newProcHarness(t, base, nil)
-	// Recovery: the FIFO metadata is invisible; the FIFO log fails the
-	// read fast instead of blocking until a writer appears.
+	// Recovery: the FIFO metadata is invisible; the FIFO log reads as empty
+	// at once instead of blocking until a writer appears.
 	if _, err := h.c.GetProcess(t.Context(), &guestv1.GetProcessRequest{ProcessId: 251}); status.Code(err) != codes.NotFound {
 		t.Fatalf("FIFO metadata recovered as a process: %v", err)
 	}
 	err := procRunWithDeadline(t, 3*time.Second, "GetProcess with FIFO log", func() error {
-		_, err := h.c.GetProcess(t.Context(), &guestv1.GetProcessRequest{ProcessId: 250})
+		out, err := h.c.GetProcess(t.Context(), &guestv1.GetProcessRequest{ProcessId: 250})
+		if err == nil && len(out.Stdout) != 0 {
+			t.Errorf("a FIFO log has %q", out.Stdout)
+		}
 		return err
 	})
-	wantCode(t, err, codes.Internal)
+	wantCode(t, err, codes.OK)
 	// Start: the FIFO at the fresh id's log name fails fast.
 	err = procRunWithDeadline(t, 3*time.Second, "StartProcess with FIFO log", func() error {
 		_, err := h.c.StartProcess(t.Context(), &guestv1.StartProcessRequest{ProcessId: 252, Command: "echo x"})

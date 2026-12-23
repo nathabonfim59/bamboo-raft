@@ -91,7 +91,9 @@ type AcceptSnapshotSaveParams struct {
 // AcceptSnapshotSave atomically starts a new saved-snapshot generation. It
 // serializes same-name saves, rejects a save while the current generation is
 // saving, refuses a source that is not an own live ready/idle/running sandbox
-// (or whose stored data expired), and enqueues the leased save job. The
+// (or whose stored data expired), and enqueues the leased save job. A
+// generation-backed save also takes a stopped (archived) source that has a
+// completed generation to pin. The
 // previous ready generation stays untouched (non-current but ready) until the
 // new one completes.
 func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSaveParams) (SavedSnapshot, error) {
@@ -117,6 +119,19 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 
 	var out SavedSnapshot
 	err := s.runTx(ctx, "accept snapshot save", func(ctx context.Context, tx pgx.Tx) error {
+		account, err := s.lockQuotaTx(ctx, tx, p.Owner)
+		if err != nil {
+			return err
+		}
+		// Zero data retention keeps no saved snapshot. A plain read: a save
+		// that races the enabling is ordered before it, and its snapshot is
+		// deleted by the pass that follows the enabling (or the sweep, once the
+		// save has completed).
+		if r, err := readRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		} else if r.ZDR() {
+			return ErrZeroDataRetention
+		}
 		if err := lockSnapshotNameTx(ctx, tx, p.Owner, p.Name); err != nil {
 			return err
 		}
@@ -130,7 +145,7 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 			enabled       bool
 			dataExpiredAt *time.Time
 		)
-		err := tx.QueryRow(ctx, `
+		err = tx.QueryRow(ctx, `
 			SELECT state, machine_type, reserved_disk_gib, node_id, deleted_at, snapshots_enabled, data_expired_at
 			FROM sandboxes WHERE id = $1 AND owner_id = $2 FOR SHARE`,
 			p.SandboxID, p.Owner).Scan(&state, &machineType, &diskGiB, &nodeID, &deletedAt, &enabled, &dataExpiredAt)
@@ -160,6 +175,13 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 		if !snapshotSourceReady(state) && !stopped {
 			return ErrSnapshotSourceNotReady
 		}
+		if stopped {
+			// A stopped source is refused here, not by a failed row later,
+			// when it has nothing to pin.
+			if err := stoppedSaveGenerationTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
+				return err
+			}
+		}
 		sourceNode := ""
 		if nodeID != nil {
 			sourceNode = *nodeID
@@ -182,6 +204,9 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 		if current != nil && current.Status == SnapshotSaving {
 			return ErrSnapshotSaveInProgress
 		}
+		if err := admitSnapshotNameTx(ctx, tx, account, p.Name); err != nil {
+			return err
+		}
 		// Generations are monotonic for the lifetime of the name, even
 		// after a delete and reuse, so a late job can never be mistaken for
 		// a newer generation.
@@ -191,7 +216,9 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 				generation = row.Generation + 1
 			}
 		}
+		var previousID any // the pointer being retired, for its prefetch list
 		if current != nil {
+			previousID = current.ID
 			if _, err := tx.Exec(ctx, `
 				UPDATE saved_snapshots SET is_current = false, updated_at = now()
 				WHERE id = $1 AND owner_id = $2 AND is_current`, current.ID, p.Owner); err != nil {
@@ -202,14 +229,19 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 		row := tx.QueryRow(ctx, `
 			INSERT INTO saved_snapshots
 				(id, owner_id, name, sandbox_id, status, artifact_id, generation,
-				 machine_type, disk_gib, node_id, is_current)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true)
+				 machine_type, disk_gib, node_id, is_current, read_order)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true,
+				-- re-saving a name keeps its learned prefetch list
+				(SELECT read_order FROM saved_snapshots WHERE id = $11::uuid AND owner_id = $2))
 			RETURNING `+snapshotCols,
 			uuid.NewV7(), p.Owner, p.Name, p.SandboxID, SnapshotSaving,
-			p.ArtifactID, generation, machineType, diskGiB, storedNode)
+			p.ArtifactID, generation, machineType, diskGiB, storedNode, previousID)
 		out, err = scanSnapshot(row)
 		if err != nil {
 			return fmtError("insert snapshot generation", err)
+		}
+		if err := saveDiskTx(ctx, tx, p.SandboxID, out.ID, false); err != nil {
+			return err
 		}
 
 		payload, err := marshalJobPayload(SaveSnapshotPayload{
@@ -562,7 +594,7 @@ func (s *Store) CompleteSnapshotSave(ctx context.Context, p CompleteSnapshotSave
 				SELECT EXISTS (
 					SELECT 1 FROM snapshots
 					WHERE id = $1 AND owner_id = $2 AND sandbox_id = $3
-					  AND status = 'completed' AND purged_at IS NULL)`,
+					  AND status = 'completed' AND purged_at IS NULL AND deleted_at IS NULL)`,
 				*p.GenerationID, p.Owner, row.SandboxID).Scan(&owned); err != nil {
 				return fmtError("snapshot save generation read", err)
 			}
@@ -575,6 +607,9 @@ func (s *Store) CompleteSnapshotSave(ctx context.Context, p CompleteSnapshotSave
 				return err
 			}
 			nodeID = &merged
+			if err := saveDiskTx(ctx, tx, row.SandboxID, row.ID, true); err != nil {
+				return err
+			}
 		}
 		current := currentSnapshot(rows)
 		switch {
@@ -1423,6 +1458,30 @@ func snapshotCanonicalDisk(snap SavedSnapshot) uint64 {
 		floor = 251
 	}
 	return max(snap.DiskGiB, floor)
+}
+
+// stoppedSaveGenerationTx admits a generation-backed save of a stopped source
+// only when [Store.LatestGeneration] would find a generation to pin: none
+// completed is [ErrSnapshotSourceNotReady], and a newest generation its owner
+// deleted is [ErrNewestSnapshotDeleted] (an older one never stands in). The
+// save job checks again, since a generation can still go before it runs.
+func stoppedSaveGenerationTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID string) error {
+	var deleted bool
+	err := tx.QueryRow(ctx, `
+		SELECT deleted_at IS NOT NULL FROM snapshots
+		WHERE owner_id = $1 AND sandbox_id = $2 AND status = 'completed' AND purged_at IS NULL
+		ORDER BY cut_at DESC, generation DESC, id DESC
+		LIMIT 1`, owner, sandboxID).Scan(&deleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSnapshotSourceNotReady
+	}
+	if err != nil {
+		return fmtError("snapshot source generation read", err)
+	}
+	if deleted {
+		return ErrNewestSnapshotDeleted
+	}
+	return nil
 }
 
 // snapshotSourceReady reports the states a save may start from.

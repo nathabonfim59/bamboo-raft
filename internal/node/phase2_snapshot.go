@@ -47,11 +47,27 @@ var errSnapshotFenced = errors.New("node: snapshot fenced by DeleteVM")
 // argument (the capability gate) is a FAILED_PRECONDITION right after the
 // store check. Calls for one VM are serialized with each other and with
 // StopVM, StartVM's disk phase and DeleteVM through the VM operation gate.
-func (m *Manager) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest) (*nodev1.Generation, error) {
+func (m *Manager) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest) (_ *nodev1.Generation, err error) {
+	// One WARN for a failure after the work began, with the error the
+	// caller gets (deferred first, so it runs last).
+	start := time.Now()
+	trace := &snapshotTrace{}
+	defer func() {
+		name := "" // a refused chain id has no manifest key (and logs nothing)
+		if snapformat.ValidChainID(req.GetChainId()) {
+			name = snapformat.ManifestKey(req.GetChainId(), req.GetGeneration())
+		}
+		m.logSnapshotFailure("SnapshotVM", req.GetSandboxId(), name, trace, start, err)
+	}()
 	if err := m.beginNodeOperation(); err != nil {
 		return nil, err
 	}
 	defer m.wg.Done()
+	ctx, end, err := m.beginWork(ctx, req.GetSandboxId(), "SnapshotVM")
+	if err != nil {
+		return nil, err
+	}
+	defer end(&err)
 	if m.cfg.Store == nil {
 		return nil, status.Error(codes.FailedPrecondition, "this node has no object store")
 	}
@@ -76,7 +92,7 @@ func (m *Manager) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest)
 	// operation gate itself; a READY VM is cut live under the gate. A VM
 	// that stops while this call waits for the gate goes the STOPPED way.
 	if vmStateOf(v) == nodev1.VMState_VM_STATE_STOPPED {
-		return m.snapshotStopped(opCtx, v, req)
+		return m.snapshotStopped(opCtx, v, req, trace)
 	}
 	if err := acquireVMOperation(opCtx, v); err != nil {
 		return nil, err
@@ -98,7 +114,7 @@ func (m *Manager) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest)
 	case nodev1.VMState_VM_STATE_STOPPED:
 		v.mu.Unlock()
 		releaseVMOperation(v)
-		return m.snapshotStopped(opCtx, v, req)
+		return m.snapshotStopped(opCtx, v, req, trace)
 	default:
 		state := v.state
 		v.mu.Unlock()
@@ -113,7 +129,7 @@ func (m *Manager) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest)
 	job := liveCut{
 		v: v, proc: v.process, guest: v.client, meta: v.meta,
 		qmp: cmpQMP(v.snapshotClient, qmpOf(v.process)),
-		req: req, freeze: req.Freeze == nil || req.GetFreeze(),
+		req: req, freeze: req.Freeze == nil || req.GetFreeze(), trace: trace,
 	}
 	// Published after the deleting check under the same lock: a DeleteVM
 	// either set deleting first (and the check above refused) or finds this
@@ -128,7 +144,7 @@ func (m *Manager) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest)
 		v.mu.Unlock()
 	}()
 	gen, err := m.snapshotLive(cutCtx, &job)
-	if errors.Is(context.Cause(cutCtx), errSnapshotFenced) {
+	if cause := context.Cause(cutCtx); errors.Is(cause, errSnapshotFenced) || errors.Is(cause, errSandboxErased) {
 		return nil, status.Errorf(codes.Aborted, "sandbox %s deleted during the snapshot: %v", v.id, err)
 	}
 	if err != nil {
@@ -166,6 +182,7 @@ type liveCut struct {
 	budget uint64 // fleece reservation, bytes
 	fleece *os.File
 	run    *snapshotRun
+	trace  *snapshotTrace
 }
 
 // snapshotLive runs a READY VM's cut (spike method A): fleece, marker,
@@ -191,6 +208,15 @@ func (m *Manager) snapshotLive(ctx context.Context, c *liveCut) (*nodev1.Generat
 	if !ok || size == 0 {
 		return nil, status.Errorf(codes.Internal, "sandbox %s: invalid disk size", id)
 	}
+
+	c.trace.at(snapStepPrepare)
+	// A hydration's stream job leaves rootdisk before anything of the cut
+	// joins it, and returns after the cut's teardown.
+	source, resume, err := m.pauseHydration(ctx, c)
+	if err != nil {
+		return nil, fmt.Errorf("pause hydration: %w", err)
+	}
+	defer resume()
 
 	// A cut an earlier call could not settle is merged back first: its
 	// leftovers would refuse this cut's names.
@@ -241,6 +267,7 @@ func (m *Manager) snapshotLive(ctx context.Context, c *liveCut) (*nodev1.Generat
 		return m.failCut(c, err)
 	}
 
+	c.trace.at(snapStepExport)
 	qemuSock, hostSock := m.nbdSocketPaths(id)
 	if err := c.qmp.Execute(ctx, "nbd-server-start", map[string]any{
 		"addr": map[string]any{"type": "unix", "data": map[string]any{"path": qemuSock}},
@@ -257,7 +284,8 @@ func (m *Manager) snapshotLive(ctx context.Context, c *liveCut) (*nodev1.Generat
 	if open == nil {
 		open = openNBDDisk
 	}
-	disk, err := open(ctx, cutDiskOptions{Socket: hostSock, Conns: disksnap.DefaultWorkers, MaxDepth: liveSandboxDepth, PeerPID: c.proc.PID()})
+	maxDepth, lazyDepth := sandboxDepths(true, source != nil)
+	disk, err := open(ctx, cutDiskOptions{Socket: hostSock, Conns: disksnap.DefaultWorkers, MaxDepth: maxDepth, LazyDepth: lazyDepth, PeerPID: c.proc.PID()})
 	if err != nil {
 		return m.failCut(c, fmt.Errorf("open cut export: %w", err))
 	}
@@ -265,22 +293,25 @@ func (m *Manager) snapshotLive(ctx context.Context, c *liveCut) (*nodev1.Generat
 		disk.Close()
 		return m.failCut(c, fmt.Errorf("cut export is %d bytes, the disk %d", disk.Size(), size))
 	}
+	c.trace.at(snapStepUpload)
 	params := disksnap.Params{
-		Prev: prev, Full: full,
+		Prev: prev, Full: full, Source: source,
 		ChainID: c.req.GetChainId(), Generation: c.req.GetGeneration(),
 		SandboxID: id, Image: c.meta.Image, ImageSHA256: img.RootSHA256,
 		CreatedAt: cutAt, Workers: disksnap.DefaultWorkers,
 	}
-	manifest, stats, err := disksnap.Snapshot(ctx, snapshotStore{m.cfg.Store}, m.guardFleece(c, disk), params)
+	manifest, stats, err := disksnap.Snapshot(ctx, m.uploadStore(id), m.guardFleece(c, disk), params)
 	if closeErr := disk.Close(); closeErr != nil {
 		m.log.Debug("node: close cut export", "sandbox", id, "error", closeErr)
 	}
 	if err != nil {
 		return m.failCut(c, err)
 	}
+	c.trace.at(snapStepFinish)
 	if err := m.finishCut(c, manifest); err != nil {
 		return nil, err
 	}
+	m.logSnapshot(id, snapformat.ManifestKey(manifest.ChainID, manifest.Generation), stats)
 	return &nodev1.Generation{
 		ManifestKey:     snapformat.ManifestKey(manifest.ChainID, manifest.Generation),
 		ChainId:         manifest.ChainID,
@@ -303,6 +334,7 @@ func (m *Manager) snapshotLive(ctx context.Context, c *liveCut) (*nodev1.Generat
 func (m *Manager) cutLive(ctx context.Context, c *liveCut) (time.Time, error) {
 	transaction := func(ctx context.Context) error { return cutTransaction(ctx, c.qmp, true) }
 	if !c.freeze {
+		c.trace.at(snapStepCut)
 		if err := transaction(ctx); err != nil {
 			return time.Time{}, err
 		}
@@ -322,9 +354,11 @@ func (m *Manager) cutLive(ctx context.Context, c *liveCut) (time.Time, error) {
 		}
 		return time.Time{}, cause
 	}
+	c.trace.at(snapStepFreeze)
 	if err := m.freezeSnapshotAttempt(ctx, c.guest, run); err != nil {
 		return fail(fmt.Errorf("freeze guest: %w", err))
 	}
+	c.trace.at(snapStepCut)
 	leaseCtx, cancel := context.WithDeadline(ctx, run.deadline)
 	err := transaction(leaseCtx)
 	cancel()
@@ -337,6 +371,7 @@ func (m *Manager) cutLive(ctx context.Context, c *liveCut) (time.Time, error) {
 	}
 	// The same lease must still be held: a replacement token means the
 	// guest thawed (lease expiry, agent restart) before or during the cut.
+	c.trace.at(snapStepVerifyLease)
 	verifyCtx, cancelVerify := context.WithTimeout(context.Background(), m.cfg.SnapshotCleanupTimeout)
 	err = m.freezeSnapshotAttempt(verifyCtx, c.guest, run)
 	cancelVerify()
@@ -346,6 +381,7 @@ func (m *Manager) cutLive(ctx context.Context, c *liveCut) (time.Time, error) {
 	if run.leaseChanged {
 		return fail(errors.New("freeze lease changed during the cut"))
 	}
+	c.trace.at(snapStepThaw)
 	if err := m.thawSnapshot(c.guest, run); err != nil {
 		return fail(err)
 	}
@@ -387,7 +423,7 @@ func cutTransaction(ctx context.Context, client *qmp.Client, live bool) error {
 // stores bbraft-dirty cleanly. The marker covers a node restart during the
 // session: bbraft-cut is not persistent, so a lost session forces a full
 // scan.
-func (m *Manager) snapshotStopped(ctx context.Context, v *vm, req *nodev1.SnapshotVMRequest) (*nodev1.Generation, error) {
+func (m *Manager) snapshotStopped(ctx context.Context, v *vm, req *nodev1.SnapshotVMRequest, trace *snapshotTrace) (*nodev1.Generation, error) {
 	var gen *nodev1.Generation
 	err := m.maintenance(ctx, v, func(ctx context.Context, s *maintSession) error {
 		v.mu.Lock()
@@ -399,7 +435,7 @@ func (m *Manager) snapshotStopped(ctx context.Context, v *vm, req *nodev1.Snapsh
 			return status.Errorf(codes.FailedPrecondition, "sandbox %s is %s", v.id, vmStateName(state))
 		}
 		var err error
-		gen, err = m.readStoppedCut(ctx, v, s, meta, req)
+		gen, err = m.readStoppedCut(ctx, v, s, meta, req, trace)
 		return err
 	})
 	if err != nil {
@@ -409,7 +445,7 @@ func (m *Manager) snapshotStopped(ctx context.Context, v *vm, req *nodev1.Snapsh
 }
 
 // readStoppedCut is snapshotStopped's work inside the session.
-func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, meta storage.VMMeta, req *nodev1.SnapshotVMRequest) (*nodev1.Generation, error) {
+func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, meta storage.VMMeta, req *nodev1.SnapshotVMRequest, trace *snapshotTrace) (*nodev1.Generation, error) {
 	id := v.id
 	client := s.QMP()
 	switch sup, known := m.learnPhase2(ctx, client); {
@@ -426,6 +462,7 @@ func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, me
 	if !ok || size == 0 {
 		return nil, status.Errorf(codes.Internal, "sandbox %s: invalid disk size", id)
 	}
+	trace.at(snapStepPrepare)
 	prev, full := m.previousManifest(id, meta.Image, img.RootSHA256, size)
 	if err := m.store.SetSnapshotInProgress(id); err != nil {
 		return nil, fmt.Errorf("record snapshot in progress: %w", err)
@@ -451,10 +488,12 @@ func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, me
 		}
 		return nil, cause
 	}
+	trace.at(snapStepCut)
 	if err := cutTransaction(ctx, client, false); err != nil {
 		return fail(err)
 	}
 	cutAt := m.now()
+	trace.at(snapStepExport)
 	host, err := s.StartNBD(ctx)
 	if err != nil {
 		return fail(err)
@@ -469,7 +508,12 @@ func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, me
 	if open == nil {
 		open = openNBDDisk
 	}
-	disk, err := open(ctx, cutDiskOptions{Socket: host, Conns: disksnap.DefaultWorkers, MaxDepth: stoppedSandboxDepth, PeerPID: s.PID()})
+	var source *snapformat.Manifest // the lazy layer's, while there is one
+	if lz := hydratingLazy(v); lz != nil {
+		source = lz.o.Manifest
+	}
+	maxDepth, lazyDepth := sandboxDepths(false, source != nil)
+	disk, err := open(ctx, cutDiskOptions{Socket: host, Conns: disksnap.DefaultWorkers, MaxDepth: maxDepth, LazyDepth: lazyDepth, PeerPID: s.PID()})
 	if err != nil {
 		return fail(fmt.Errorf("open cut export: %w", err))
 	}
@@ -477,8 +521,9 @@ func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, me
 		disk.Close()
 		return fail(fmt.Errorf("cut export is %d bytes, the disk %d", disk.Size(), size))
 	}
-	manifest, stats, err := disksnap.Snapshot(ctx, snapshotStore{m.cfg.Store}, disk, disksnap.Params{
-		Prev: prev, Full: full,
+	trace.at(snapStepUpload)
+	manifest, stats, err := disksnap.Snapshot(ctx, m.uploadStore(id), disk, disksnap.Params{
+		Prev: prev, Full: full, Source: source,
 		ChainID: req.GetChainId(), Generation: req.GetGeneration(),
 		SandboxID: id, Image: meta.Image, ImageSHA256: img.RootSHA256,
 		CreatedAt: cutAt, Workers: disksnap.DefaultWorkers,
@@ -490,6 +535,7 @@ func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, me
 		return fail(err)
 	}
 
+	trace.at(snapStepFinish)
 	cctx, cancel := context.WithTimeout(context.Background(), m.cfg.SnapshotCleanupTimeout)
 	defer cancel()
 	if err := s.StopNBD(cctx); err != nil {
@@ -506,6 +552,8 @@ func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, me
 	if err != nil {
 		return fail(fmt.Errorf("record last manifest %s: %w", key, err))
 	}
+	// The written generation is the most recent manifest of the node (D14).
+	m.recent.note(key, id)
 	if err := m.store.ClearFullScanNext(id); err != nil {
 		m.log.Warn("node: clear full scan next", "sandbox", id, "error", err)
 	}
@@ -516,6 +564,7 @@ func (m *Manager) readStoppedCut(ctx context.Context, v *vm, s *maintSession, me
 	if err := m.store.ClearSnapshotInProgress(id); err != nil {
 		m.log.Warn("node: clear snapshot marker", "sandbox", id, "error", err)
 	}
+	m.logSnapshot(id, key, stats)
 	return &nodev1.Generation{
 		ManifestKey:     key,
 		ChainId:         manifest.ChainID,
@@ -554,6 +603,8 @@ func (m *Manager) finishCut(c *liveCut, manifest *snapformat.Manifest) error {
 		_, ferr := m.failCut(c, fmt.Errorf("record last manifest %s: %w", key, err))
 		return ferr
 	}
+	// The written generation is the most recent manifest of the node (D14).
+	m.recent.note(key, id)
 	if err := m.store.ClearFullScanNext(id); err != nil {
 		// A stale flag costs one more full scan, nothing else.
 		m.log.Warn("node: clear full scan next", "sandbox", id, "error", err)
@@ -707,6 +758,12 @@ func (m *Manager) releaseFleeceLocked(v *vm) {
 	v.fleeceGiB = 0
 }
 
+// logSnapshot records what a written generation cost.
+func (m *Manager) logSnapshot(id, key string, stats disksnap.Stats) {
+	m.log.Info("node: snapshot written", "sandbox", id, "manifest", key, "chunks", stats.Chunks,
+		"chunks_read", stats.ChunksRead, "chunks_from_source", stats.ChunksFromSource, "chunks_uploaded", stats.ChunksUploaded)
+}
+
 // guardFleece wraps disk so every chunk read first checks the fleece's
 // bounds: its allocated size within the reservation, and the data
 // directory's free space above the floor.
@@ -780,6 +837,32 @@ func markStoreError(err error) error {
 
 func (s snapshotStore) PutIfAbsent(ctx context.Context, key string, r io.Reader, size int64) error {
 	return markStoreError(s.Store.PutIfAbsent(ctx, key, r, size))
+}
+
+// uploadStore is the snapshotStore of a SnapshotVM of sandbox. It begins no Put
+// once the call is cut off, and notes one that ended without an answer from the
+// store, which an erase has to wait for (work.go).
+type uploadStore struct {
+	snapshotStore
+	work    *sandboxWork
+	sandbox string
+}
+
+func (m *Manager) uploadStore(sandbox string) uploadStore {
+	return uploadStore{snapshotStore: snapshotStore{m.cfg.Store}, work: &m.work, sandbox: sandbox}
+}
+
+func (s uploadStore) PutIfAbsent(ctx context.Context, key string, r io.Reader, size int64) error {
+	if err := ctx.Err(); err != nil {
+		return markStoreError(err)
+	}
+	err := s.snapshotStore.PutIfAbsent(ctx, key, r, size)
+	if err != nil && !errors.Is(err, objstore.ErrExists) {
+		// The store's error doesn't tell a refusal from a lost answer, and a
+		// refusal may follow a try whose answer was lost: all of them count.
+		s.work.putUnanswered(s.sandbox)
+	}
+	return err
 }
 
 func (s snapshotStore) Get(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error) {

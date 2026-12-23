@@ -1,0 +1,5 @@
+# hand-written: vibe stops on SIGTERM the way its help says: it exits with status 3. It has a child (a tool).
+#child
+{"id":"assistant-h","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","createdAt":1,"updatedAt":1,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Busy"}],"source":"harness","outcome":null}
+#wait-sigterm
+#exit 3

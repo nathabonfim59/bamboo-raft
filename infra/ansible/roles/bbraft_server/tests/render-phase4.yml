@@ -1,0 +1,161 @@
+# Renders the unit into a temporary tree and asserts the Phase 4 lines: the
+# sync memory flag, the logs flags, the setup timeout, the telemetry flag, and
+# GOMEMLIMIT and MemoryMax. No user, systemd unit or service is touched.
+#   -e bbraft_server_expect_gomemlimit=N, -e bbraft_server_expect_memory_max=N:
+#      the values the unit must carry (default 896 and 1152: 4 nodes, 256 MiB)
+#   -e bbraft_server_expect_flags=1: the changed flag values of run.sh
+#   -e bbraft_server_expect_loki=1: the log sink flags of phase4.sh (default 0:
+#      none of them; the sink is off by default)
+- name: Render and assert the Phase 4 unit lines
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars_files:
+    - vars.yml
+  vars:
+    bbraft_server_binary_src: "{{ playbook_dir }}/fixtures/bbraft-server"
+    bbraft_server_master_key_source: "{{ playbook_dir }}/fixtures/master-key"
+    bbraft_server_manage_service: false
+    bbraft_server_expect_gomemlimit: 896
+    bbraft_server_expect_memory_max: 1152
+    bbraft_server_expect_flags: 0
+    bbraft_server_expect_loki: 0
+    # 0: no -pool.agents line; 1: the pool is on with agents pi,opencode and a
+    # 15m timeout (phase4.sh); 2: agents set but the pool off, so no pool flag.
+    bbraft_server_expect_pool_agents: 0
+  tasks:
+    - name: Temporary root
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: bbraft-server-phase4
+      register: root
+
+    - name: Point every path into the temporary root
+      ansible.builtin.set_fact:
+        bbraft_server_config_dir: "{{ root.path }}/etc"
+        bbraft_server_state_dir: "{{ root.path }}/state"
+        bbraft_server_binary_path: "{{ root.path }}/bin/bbraft-server"
+        bbraft_server_unit_path: "{{ root.path }}/unit/bbraft-server.service"
+        bbraft_server_file_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_file_group: "{{ ansible_facts['user_gid'] }}"
+        bbraft_server_binary_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_binary_group: "{{ ansible_facts['user_gid'] }}"
+        bbraft_server_unit_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_unit_group: "{{ ansible_facts['user_gid'] }}"
+
+    - name: Put the credential paths under the temporary config directory
+      ansible.builtin.set_fact:
+        bbraft_server_database_url_file: "{{ bbraft_server_config_dir }}/database-url"
+        bbraft_server_gateway_token_file: "{{ bbraft_server_config_dir }}/gateway-token"
+        bbraft_server_api_keys_file: "{{ bbraft_server_config_dir }}/api-keys.json"
+        bbraft_server_node_tokens_file: "{{ bbraft_server_config_dir }}/node-tokens.json"
+        bbraft_server_master_key_file: "{{ bbraft_server_config_dir }}/secrets-master-key"
+
+    - name: Create the simulated service directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop:
+        - "{{ bbraft_server_config_dir }}"
+        - "{{ bbraft_server_state_dir }}"
+        - "{{ bbraft_server_binary_path | dirname }}"
+        - "{{ bbraft_server_unit_path | dirname }}"
+
+    - name: Validate the inputs
+      ansible.builtin.include_role:
+        name: bbraft_server
+        tasks_from: validate
+
+    - name: Render the files and the unit
+      ansible.builtin.include_role:
+        name: bbraft_server
+        tasks_from: files
+
+    - name: Read the unit
+      ansible.builtin.slurp:
+        src: "{{ bbraft_server_unit_path }}"
+      register: unit_raw
+
+    - name: Take the lines of the unit
+      ansible.builtin.set_fact:
+        unit: "{{ unit_raw.content | b64decode }}"
+        unit_lines: "{{ (unit_raw.content | b64decode).splitlines() | map('trim') | list }}"
+
+    - name: The memory limits are in the unit, as the planning numbers say
+      ansible.builtin.assert:
+        that:
+          - "('Environment=GOMEMLIMIT=' ~ bbraft_server_expect_gomemlimit ~ 'MiB') in unit_lines"
+          - "('MemoryMax=' ~ bbraft_server_expect_memory_max ~ 'M') in unit_lines"
+          - (unit | regex_findall('(?m)^MemoryMax=', multiline=true) | length) == 1
+          - (unit | regex_findall('(?m)^Environment=GOMEMLIMIT=', multiline=true) | length) == 1
+          - bbraft_server_expect_memory_max | int > bbraft_server_expect_gomemlimit | int
+        quiet: true
+
+    - name: The default flags are the binary's defaults
+      ansible.builtin.assert:
+        that:
+          - "'-commands.sync-memory-mib \"256\" \\\\' in unit_lines"
+          - "'-lifecycle.setup-timeout-seconds \"3600\" \\\\' in unit_lines"
+          - "'-logs.hourly-budget-mib \"0\" \\\\' in unit_lines"
+          - "'-logs.spool-max-mib \"256\" \\\\' in unit_lines"
+          - "'-logs.command-retention-days \"90\" \\\\' in unit_lines"
+          - "'-logs.process-retention-hours \"72\" \\\\' in unit_lines"
+          - "'-logs.agent-result-retention-days \"7\" \\\\' in unit_lines"
+          - "'-telemetry.allow-private-targets \\\\' not in unit_lines"
+          - "'-telemetry.ca-file' not in unit"
+        quiet: true
+      when: bbraft_server_expect_flags | int == 0
+
+    - name: The changed flags carry their values
+      ansible.builtin.assert:
+        that:
+          - "'-commands.sync-memory-mib \"512\" \\\\' in unit_lines"
+          - "'-lifecycle.setup-timeout-seconds \"600\" \\\\' in unit_lines"
+          - "'-logs.hourly-budget-mib \"-1\" \\\\' in unit_lines"
+          - "'-logs.spool-max-mib \"64\" \\\\' in unit_lines"
+          - "'-logs.command-retention-days \"30\" \\\\' in unit_lines"
+          - "'-logs.process-retention-hours \"24\" \\\\' in unit_lines"
+          - "'-logs.agent-result-retention-days \"3\" \\\\' in unit_lines"
+          - "'-telemetry.allow-private-targets \\\\' in unit_lines"
+        quiet: true
+      when: bbraft_server_expect_flags | int == 1
+
+    - name: The pool's agents are off by default
+      ansible.builtin.assert:
+        that:
+          - "'-pool.agents' not in unit"
+        quiet: true
+      when: bbraft_server_expect_pool_agents | int in [0, 2]
+
+    - name: The pool's agents carry their values
+      ansible.builtin.assert:
+        that:
+          - "'-pool.size \"default=1\" \\\\' in unit_lines"
+          - "'-pool.agents \"pi,opencode\" \\\\' in unit_lines"
+          - "'-pool.agents-timeout \"15m\" \\\\' in unit_lines"
+        quiet: true
+      when: bbraft_server_expect_pool_agents | int == 1
+
+    - name: The log sink is off by default
+      ansible.builtin.assert:
+        that:
+          - "'-logs.loki' not in unit"
+        quiet: true
+      when: bbraft_server_expect_loki | int == 0
+
+    - name: The log sink flags carry their values
+      ansible.builtin.assert:
+        that:
+          - "'-logs.loki-url \"http://logs.example.test:3100\" \\\\' in unit_lines"
+          - "'-logs.loki-tenant \"bbraft\" \\\\' in unit_lines"
+          - "'-logs.loki-output \\\\' in unit_lines"
+          - "'-logs.loki-retention \"720h\" \\\\' in unit_lines"
+          - "'-logs.loki-queue-mib \"32\" \\\\' in unit_lines"
+        quiet: true
+      when: bbraft_server_expect_loki | int == 1
+
+    - name: Remove the temporary root
+      ansible.builtin.file:
+        path: "{{ root.path }}"
+        state: absent

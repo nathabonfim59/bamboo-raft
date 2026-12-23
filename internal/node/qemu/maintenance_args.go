@@ -47,17 +47,16 @@ func (c Config) MaintenanceArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	if err := c.validateLazy(true); err != nil {
+		return nil, err
+	}
 	cpu, err := c.CPU()
 	if err != nil {
 		return nil, err
 	}
-	base := "driver=qcow2,node-name=base,read-only=on,file.driver=file,file.node-name=basefile," +
-		"file.filename=" + fdArg(MaintenanceBaseDiskFD) + ",file.cache.direct=off,file.cache.no-flush=off"
-	overlay := "driver=qcow2,node-name=" + rootDiskNode + ",lazy-refcounts=off,backing=base,file.driver=file," +
-		"file.node-name=rootfile,file.filename=" + fdArg(MaintenanceOverlayFD) + ",file.cache.direct=off,file.cache.no-flush=off"
-	return []string{
+	argv := []string{
 		"-name", MaintenanceName(c.SandboxID),
-		"-machine", "q35,accel=kvm",
+		"-machine", guestMachineArg(DefaultMachine), // maintenance holds no guest state: the alias is fine
 		"-cpu", cpu.String(),
 		"-nodefaults",
 		"-no-user-config",
@@ -67,14 +66,15 @@ func (c Config) MaintenanceArgs() ([]string, error) {
 		"-smp", strconv.FormatUint(uint64(c.VCPUs), 10),
 		"-kernel", fdArg(MaintenanceKernelFD),
 		"-initrd", fdArg(MaintenanceInitrdFD),
-		"-blockdev", base,
-		"-blockdev", overlay,
-		"-chardev", "file,id=serial0,path=" + JailSerialPath + ",append=on",
+	}
+	argv = append(argv, blockdevArgs(c.jailedBlockdevs(MaintenanceBaseDiskFD, MaintenanceOverlayFD))...)
+	return append(argv,
+		"-chardev", "file,id=serial0,path="+JailSerialPath+",append=on",
 		"-serial", "chardev:serial0",
-		"-qmp", "unix:" + JailQMPPath + ",server=on,wait=off",
+		"-qmp", "unix:"+JailQMPPath+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,
-	}, nil
+	), nil
 }
 
 // PlainMaintenanceArgs is MaintenanceArgs for the non-jailed launcher: argv0
@@ -85,17 +85,17 @@ func (c Config) PlainMaintenanceArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	if err := c.validateLazy(false); err != nil {
+		return nil, err
+	}
 	cpu, err := c.CPU()
 	if err != nil {
 		return nil, err
 	}
-	blockdev := "driver=qcow2,node-name=" + rootDiskNode + ",lazy-refcounts=off," +
-		"file.driver=file,file.node-name=rootfile,file.filename=" + c.DiskPath +
-		",file.cache.direct=off,file.cache.no-flush=off"
-	return []string{
+	argv := []string{
 		cmp.Or(c.Binary, DefaultBinary),
 		"-name", MaintenanceName(c.SandboxID),
-		"-machine", "q35,accel=kvm",
+		"-machine", guestMachineArg(DefaultMachine), // maintenance holds no guest state: the alias is fine
 		"-cpu", cpu.String(),
 		"-nodefaults",
 		"-no-user-config",
@@ -105,11 +105,13 @@ func (c Config) PlainMaintenanceArgs() ([]string, error) {
 		"-smp", strconv.FormatUint(uint64(c.VCPUs), 10),
 		"-kernel", filepath.Join(c.ImageDir, "kernel"),
 		"-initrd", filepath.Join(c.ImageDir, "initrd"),
-		"-blockdev", blockdev,
-		"-chardev", "file,id=serial0,path=" + c.SerialPath() + ",append=on",
+	}
+	argv = append(argv, blockdevArgs(c.plainBlockdevs())...)
+	return append(argv,
+		"-chardev", "file,id=serial0,path="+c.SerialPath()+",append=on",
 		"-serial", "chardev:serial0",
-		"-qmp", "unix:" + c.QMPPath() + ",server=on,wait=off",
+		"-qmp", "unix:"+c.QMPPath()+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,
-	}, nil
+	), nil
 }

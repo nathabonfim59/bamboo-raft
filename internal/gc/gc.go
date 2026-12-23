@@ -52,6 +52,27 @@
 // a flag older than the snapshot timeout plus the margin plus ten minutes is
 // stale: the collector clears it at start and then every minute, and a sweep
 // that finds a stale flag takes it over.
+//
+// # What a round proves
+//
+// Every round is recorded (db.Store.GCStartRound): when it started (database
+// time), its grace cut (its own clock minus the grace: every object older was
+// a candidate) and how it ended. Only a round that ran every listing to its
+// end and swept every batch is completed; a round that hit an error, found
+// the fence held (skipped), or whose listing ended because its context was
+// cut is not, and proves nothing. A deletion's snapshots step waits for a
+// completed round that started after its writes plus the grace
+// (internal/lifecycle, deletion_gc.go), and the collector starts such a round
+// as soon as one is due (db.Store.GCRoundDue) instead of waiting for its
+// interval.
+//
+// The chunks a batch deletes are named in an epoch, committed before the
+// batch deletes its first object (db.Store.GCIssueEpochs): the nodes drop
+// their cached copies of them (DropChunks), and a deletion's caches step waits
+// until every node reports the epoch of the round that proved it. Before it
+// deletes the manifest of a generation a deletion tracks, the round reads it,
+// and at its end records how many of its chunks stayed because a live
+// manifest names them or because they are younger than the grace cut.
 package gc
 
 import (
@@ -62,6 +83,8 @@ import (
 	"log/slog"
 	"time"
 
+	"uuid"
+
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/objstore"
 	"github.com/nathabonfim59/bamboo-raft/internal/snapformat"
@@ -70,9 +93,9 @@ import (
 // Defaults of the collector.
 const (
 	// DefaultInterval is the time between rounds.
-	DefaultInterval = 6 * time.Hour
+	DefaultInterval = db.DefaultGCInterval
 	// DefaultGrace is how old an object must be before it can be deleted.
-	DefaultGrace = 24 * time.Hour
+	DefaultGrace = db.DefaultGCGrace
 	// DefaultHistory is how long completed generations other than the latest
 	// stay live.
 	DefaultHistory = 24 * time.Hour
@@ -83,7 +106,7 @@ const (
 	DefaultSnapshotTimeout = 600 * time.Second
 	// DefaultPendingMargin is added to an in-flight attempt's deadline before
 	// the sweep stops waiting for it.
-	DefaultPendingMargin = time.Minute
+	DefaultPendingMargin = db.DefaultGCPendingMargin
 	// DefaultPollInterval is how often the fence rechecks for in-flight
 	// attempts.
 	DefaultPollInterval = 2 * time.Second
@@ -96,8 +119,16 @@ const (
 	// firstRoundDelay is the wait before the first round after start.
 	firstRoundDelay = time.Minute
 	// endSweepTimeout bounds clearing the flag after a sweep, which must
-	// happen even when the round's context is gone.
+	// happen even when the round's context is gone; it bounds recording the
+	// end of a round too.
 	endSweepTimeout = 30 * time.Second
+	// abandonAfter is how long a round may stay running before a collector
+	// takes its process for dead and marks it abandoned.
+	abandonAfter = 24 * time.Hour
+	// dueRetryMin is the first wait before a round that a deletion is due for
+	// runs again after it failed or was skipped; it doubles up to the
+	// interval.
+	dueRetryMin = time.Minute
 )
 
 // Errors of a round.
@@ -116,7 +147,19 @@ type Store interface {
 	GCRecoverStaleSweep(ctx context.Context, staleAfter time.Duration) (bool, error)
 	GCInFlightGenerations(ctx context.Context, margin time.Duration) ([]db.GCInFlightGeneration, error)
 	GCPurgeGenerations(ctx context.Context, historyCutoff time.Time, manifestKeys []string) ([]string, error)
+
+	// The round's records (db/gc_rounds.go).
+	GCStartRound(ctx context.Context, holder string, graceCut time.Time) (db.GCRound, error)
+	GCEndRound(ctx context.Context, id int64, end db.GCRoundEnd) (db.GCRound, error)
+	GCAbandonRounds(ctx context.Context, olderThan time.Duration) (int64, error)
+	GCRoundDue(ctx context.Context) (bool, error)
+	GCPublishSettings(ctx context.Context, set db.GCSettings) error
+	GCIssueEpochs(ctx context.Context, roundID int64, hashes []snapformat.Hash) (int64, error)
+	GCTrackedManifests(ctx context.Context, manifestKeys []string) (map[string]uuid.UUID, error)
+	GCRecordSweeps(ctx context.Context, roundID int64, sweeps []db.GCGenerationSweep) error
 }
+
+var _ Store = (*db.Store)(nil)
 
 // Options configures a Collector. Store, Objects and Logger are required.
 type Options struct {
@@ -143,6 +186,14 @@ type Options struct {
 	// Now is the clock the grace and history ages are measured on (compared
 	// with the objects' modification times); nil uses time.Now. Tests set it.
 	Now func() time.Time
+
+	// Holder names this collector in its round records; empty picks a new
+	// random name.
+	Holder string
+	// CheckInterval is for tests only: how often Run looks for a stale flag
+	// and for a round a deletion is due for. Zero selects the real minute;
+	// no flag, variable or configuration sets it.
+	CheckInterval time.Duration
 }
 
 // Summary is what one round did.
@@ -162,6 +213,10 @@ type Summary struct {
 	// Skipped is true when another sweep held the fence and the round
 	// stopped without finishing.
 	Skipped bool
+	// RoundID is the round's record; Epochs is the number of epochs it
+	// issued and LastEpoch the last one (0 when it issued none).
+	RoundID           int64
+	Epochs, LastEpoch int64
 }
 
 // Collector runs rounds. Construct it with New.
@@ -175,6 +230,8 @@ type Collector struct {
 	maxWait, margin, poll    time.Duration
 	staleAfter               time.Duration
 	now                      func() time.Time
+	holder                   string
+	checkEvery               time.Duration
 }
 
 // New validates opts and returns a Collector.
@@ -183,7 +240,7 @@ func New(opts Options) (*Collector, error) {
 		return nil, errors.New("gc: New needs a Store, an object store and a logger")
 	}
 	if opts.Interval < 0 || opts.Grace < 0 || opts.History < 0 || opts.Batch < 0 ||
-		opts.SnapshotTimeout < 0 || opts.PendingMargin < 0 || opts.PollInterval < 0 {
+		opts.SnapshotTimeout < 0 || opts.PendingMargin < 0 || opts.PollInterval < 0 || opts.CheckInterval < 0 {
 		return nil, errors.New("gc: durations and batch must not be negative")
 	}
 	c := &Collector{
@@ -197,6 +254,12 @@ func New(opts Options) (*Collector, error) {
 		margin:   durationOr(opts.PendingMargin, DefaultPendingMargin),
 		poll:     durationOr(opts.PollInterval, DefaultPollInterval),
 		now:      opts.Now,
+		holder:   opts.Holder,
+
+		checkEvery: durationOr(opts.CheckInterval, recoverEvery),
+	}
+	if c.holder == "" {
+		c.holder = "gc-" + uuid.NewV7().String()
 	}
 	if c.batch == 0 {
 		c.batch = DefaultBatch
@@ -216,31 +279,87 @@ func durationOr(d, def time.Duration) time.Duration {
 	return d
 }
 
-// Run recovers a stale sweeping flag, then runs a round every interval (the
-// first shortly after start) and looks for a stale flag every minute, until
-// ctx ends. A failed round is logged and the next one starts on schedule.
+// Run publishes its settings, recovers a stale sweeping flag, then runs a
+// round every interval (the first shortly after start) and looks every minute
+// for a stale flag and for a round a deletion is due for, until ctx ends. A
+// failed round is logged and the next one starts on schedule; a due round that
+// failed or was skipped is tried again after a backoff of a minute doubling up
+// to the interval.
 func (c *Collector) Run(ctx context.Context) error {
+	published := c.publish(ctx)
 	c.recoverStale(ctx)
 	round := time.NewTimer(min(firstRoundDelay, c.interval))
 	defer round.Stop()
-	recoverTick := time.NewTicker(recoverEvery)
+	recoverTick := time.NewTicker(c.checkEvery)
 	defer recoverTick.Stop()
+	var (
+		dueBackoff time.Duration
+		dueAfter   time.Time
+	)
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
 		case <-recoverTick.C:
-			c.recoverStale(ctx)
-		case <-round.C:
-			if _, err := c.Round(ctx); err != nil && ctx.Err() == nil {
-				c.log.Warn("gc round failed", "error", err)
+			if !published {
+				published = c.publish(ctx)
 			}
+			c.recoverStale(ctx)
+			if time.Now().Before(dueAfter) || !c.roundDue(ctx) {
+				continue
+			}
+			if c.runRound(ctx) {
+				dueBackoff, dueAfter = 0, time.Time{}
+				continue
+			}
+			dueBackoff = min(max(2*dueBackoff, dueRetryMin), c.interval)
+			dueAfter = time.Now().Add(dueBackoff)
+		case <-round.C:
+			c.runRound(ctx)
 			round.Reset(c.interval)
 		}
 	}
 }
 
+// runRound runs one round, logs a failure and reports whether it completed.
+func (c *Collector) runRound(ctx context.Context) bool {
+	sum, err := c.Round(ctx)
+	if err != nil && ctx.Err() == nil {
+		c.log.Warn("gc round failed", "error", err)
+	}
+	return err == nil && !sum.Skipped
+}
+
+// publish records the collector's grace and interval and reports whether it
+// could.
+func (c *Collector) publish(ctx context.Context) bool {
+	err := c.store.GCPublishSettings(ctx, db.GCSettings{Grace: c.grace, Interval: c.interval})
+	if err != nil && ctx.Err() == nil {
+		c.log.Warn("gc settings not published; trying again", "error", err)
+	}
+	return err == nil
+}
+
+// roundDue reports whether a deletion waits for a round now.
+func (c *Collector) roundDue(ctx context.Context) bool {
+	due, err := c.store.GCRoundDue(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			c.log.Warn("gc due round check failed", "error", err)
+		}
+		return false
+	}
+	return due
+}
+
 func (c *Collector) recoverStale(ctx context.Context) {
+	if n, err := c.store.GCAbandonRounds(ctx, abandonAfter); err != nil {
+		if ctx.Err() == nil {
+			c.log.Warn("gc abandoned round check failed", "error", err)
+		}
+	} else if n > 0 {
+		c.log.Warn("gc marked rounds of a dead process abandoned", "rounds", n)
+	}
 	cleared, err := c.store.GCRecoverStaleSweep(ctx, c.staleAfter)
 	switch {
 	case err != nil:
@@ -256,17 +375,24 @@ func (c *Collector) recoverStale(ctx context.Context) {
 // already read and the running summary.
 type round struct {
 	c          *Collector
+	id         int64     // the round's record
 	cutoff     time.Time // history cutoff for liveness
 	graceCut   time.Time // objects modified after this are too young to delete
 	marked     map[snapformat.Hash]struct{}
 	read       map[string]struct{}
 	sum        Summary
 	waitLogged bool
+	// tracked holds the chunks of the deleted manifests a deletion tracks,
+	// by generation; young the unmarked chunks the listing found too young.
+	tracked map[uuid.UUID]map[snapformat.Hash]struct{}
+	young   map[snapformat.Hash]struct{}
 }
 
-// Round runs one mark and sweep and logs its summary. A round that cannot
-// finish returns its error together with the summary of what it did; a round
-// that finds another sweep holding the fence returns Skipped and no error.
+// Round runs one mark and sweep, records it and logs its summary. A round
+// that cannot finish returns its error together with the summary of what it
+// did; a round that finds another sweep holding the fence returns Skipped and
+// no error. Only a round that returns no error and is not skipped is recorded
+// as completed.
 func (c *Collector) Round(ctx context.Context) (Summary, error) {
 	now := c.now()
 	r := &round{
@@ -275,11 +401,24 @@ func (c *Collector) Round(ctx context.Context) (Summary, error) {
 		graceCut: now.Add(-c.grace),
 		marked:   map[snapformat.Hash]struct{}{},
 		read:     map[string]struct{}{},
+		tracked:  map[uuid.UUID]map[snapformat.Hash]struct{}{},
+		young:    map[snapformat.Hash]struct{}{},
 	}
-	err := r.run(ctx)
+	rec, err := c.store.GCStartRound(ctx, c.holder, r.graceCut)
+	if err != nil {
+		err = fmt.Errorf("gc: record round start: %w", err)
+		c.log.Warn("gc round aborted", "error", err)
+		return r.sum, err
+	}
+	r.id, r.sum.RoundID = rec.ID, rec.ID
+	err = r.run(ctx)
+	if err == nil {
+		err = r.recordSweeps(ctx)
+	}
 	if errors.Is(err, errSkipped) {
 		err = nil
 	}
+	err = errors.Join(err, r.end(ctx, err))
 	r.sum.ChunksMarked = len(r.marked)
 	attrs := []any{
 		"manifests_marked", r.sum.ManifestsMarked, "chunks_marked", r.sum.ChunksMarked,
@@ -287,12 +426,92 @@ func (c *Collector) Round(ctx context.Context) (Summary, error) {
 		"manifests_deleted", r.sum.ManifestsDeleted, "bytes_freed", r.sum.BytesFreed,
 		"batches", r.sum.Batches, "skipped", r.sum.Skipped,
 	}
+	attrs = append(attrs, "round", r.id, "epochs", r.sum.Epochs, "last_epoch", r.sum.LastEpoch)
 	if err != nil {
 		c.log.Warn("gc round aborted", append(attrs, "error", err)...)
 	} else {
 		c.log.Info("gc round finished", attrs...)
 	}
 	return r.sum, err
+}
+
+// end records how the round ended, even when its context is gone. A round
+// that ended without an error is completed unless it was skipped.
+func (r *round) end(ctx context.Context, runErr error) error {
+	end := db.GCRoundEnd{Status: db.GCRoundCompleted}
+	switch {
+	case runErr != nil:
+		end = db.GCRoundEnd{Status: db.GCRoundFailed, ErrorKind: errorKind(ctx, runErr)}
+	case r.sum.Skipped:
+		end.Status = db.GCRoundSkipped
+	}
+	end.Summary = roundSummary{
+		ManifestsMarked: r.sum.ManifestsMarked, ChunksMarked: len(r.marked), ChunksKept: r.sum.ChunksKept,
+		ChunksDeleted: r.sum.ChunksDeleted, ManifestsDeleted: r.sum.ManifestsDeleted,
+		BytesFreed: r.sum.BytesFreed, Batches: r.sum.Batches, Epochs: r.sum.Epochs,
+	}
+	endCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), endSweepTimeout)
+	defer cancel()
+	if _, err := r.c.store.GCEndRound(endCtx, r.id, end); err != nil {
+		return fmt.Errorf("gc: record round end: %w", err)
+	}
+	return nil
+}
+
+// roundSummary is the summary a round's record keeps: counts only.
+type roundSummary struct {
+	ManifestsMarked  int   `json:"manifestsMarked"`
+	ChunksMarked     int   `json:"chunksMarked"`
+	ChunksKept       int   `json:"chunksKept"`
+	ChunksDeleted    int   `json:"chunksDeleted"`
+	ManifestsDeleted int   `json:"manifestsDeleted"`
+	BytesFreed       int64 `json:"bytesFreed"`
+	Batches          int   `json:"batches"`
+	Epochs           int64 `json:"epochs"`
+}
+
+// roundError is an error of a round with the kind its record shows.
+type roundError struct {
+	kind db.GCErrorKind
+	err  error
+}
+
+func (e *roundError) Error() string { return e.err.Error() }
+func (e *roundError) Unwrap() error { return e.err }
+
+// failure wraps err with the kind a failed round records.
+func failure(kind db.GCErrorKind, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &roundError{kind: kind, err: err}
+}
+
+// errorKind classifies the error that ended a round.
+func errorKind(ctx context.Context, err error) db.GCErrorKind {
+	switch {
+	case errors.Is(err, ErrPendingTimeout):
+		return db.GCErrorPendingTimeout
+	case ctx.Err() != nil, errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return db.GCErrorCancelled
+	}
+	if re, ok := errors.AsType[*roundError](err); ok {
+		return re.kind
+	}
+	return db.GCErrorDatabase
+}
+
+// errListCut ends a listing that stopped because its context was cut: it may
+// have stopped quietly, so it is never taken for a complete one.
+var errListCut = errors.New("gc: listing cut short")
+
+// listEnded checks the end of a listing loop: a listing whose context is
+// done did not necessarily run to its end.
+func listEnded(ctx context.Context, what string) error {
+	if err := ctx.Err(); err != nil {
+		return failure(db.GCErrorCancelled, fmt.Errorf("gc: list %s: %w: %w", what, errListCut, err))
+	}
+	return nil
 }
 
 func (r *round) run(ctx context.Context) error {
@@ -309,7 +528,7 @@ func (r *round) run(ctx context.Context) error {
 	var candidates []objstore.Info
 	for info, err := range r.c.objects.List(ctx, snapformat.ManifestPrefix) {
 		if err != nil {
-			return fmt.Errorf("gc: list manifests: %w", err)
+			return failure(db.GCErrorList, fmt.Errorf("gc: list manifests: %w", err))
 		}
 		if _, _, perr := snapformat.ParseManifestKey(info.Key); perr != nil {
 			continue // not ours: never touched
@@ -321,6 +540,9 @@ func (r *round) run(ctx context.Context) error {
 		if err := r.mark(ctx, info.Key); err != nil {
 			return err
 		}
+	}
+	if err := listEnded(ctx, "manifests"); err != nil {
+		return err
 	}
 
 	for len(candidates) > 0 {
@@ -343,13 +565,16 @@ func (r *round) run(ctx context.Context) error {
 	}
 	for info, err := range r.c.objects.List(ctx, snapformat.ChunkPrefix) {
 		if err != nil {
-			return fmt.Errorf("gc: list chunks: %w", err)
+			return failure(db.GCErrorList, fmt.Errorf("gc: list chunks: %w", err))
 		}
 		hash, perr := snapformat.ParseChunkKey(info.Key)
 		if perr != nil {
 			continue // not ours: never touched
 		}
 		if _, ok := r.marked[hash]; ok || !info.Modified.Before(r.graceCut) {
+			if !ok {
+				r.young[hash] = struct{}{}
+			}
 			r.sum.ChunksKept++
 			continue
 		}
@@ -360,7 +585,35 @@ func (r *round) run(ctx context.Context) error {
 			}
 		}
 	}
+	if err := listEnded(ctx, "chunks"); err != nil {
+		return err
+	}
 	return flush()
+}
+
+// recordSweeps records, for every tracked manifest the round deleted, how
+// many of its chunks stayed because a live manifest names them or because
+// they are younger than the grace cut.
+func (r *round) recordSweeps(ctx context.Context) error {
+	if len(r.tracked) == 0 {
+		return nil
+	}
+	sweeps := make([]db.GCGenerationSweep, 0, len(r.tracked))
+	for id, chunks := range r.tracked {
+		sw := db.GCGenerationSweep{GenerationID: id, Chunks: int64(len(chunks))}
+		for h := range chunks {
+			if _, ok := r.marked[h]; ok {
+				sw.ChunksShared++
+			} else if _, ok := r.young[h]; ok {
+				sw.ChunksYoung++
+			}
+		}
+		sweeps = append(sweeps, sw)
+	}
+	if err := r.c.store.GCRecordSweeps(ctx, r.id, sweeps); err != nil {
+		return failure(db.GCErrorDatabase, err)
+	}
+	return nil
 }
 
 // mark reads one manifest object and adds its chunks to the mark. A missing
@@ -370,22 +623,9 @@ func (r *round) mark(ctx context.Context, key string) error {
 	if _, ok := r.read[key]; ok {
 		return nil
 	}
-	rc, err := r.c.objects.Get(ctx, key, 0, -1)
-	if errors.Is(err, objstore.ErrNotFound) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("gc: read manifest %s: %w", key, err)
-	}
-	defer rc.Close()
-	// The object is a zstd frame; the decoder bounds the decoded size.
-	raw, err := io.ReadAll(io.LimitReader(rc, snapformat.MaxManifestBytes+1))
-	if err != nil {
-		return fmt.Errorf("gc: read manifest %s: %w", key, err)
-	}
-	m, err := snapformat.DecodeManifest(raw)
-	if err != nil {
-		return fmt.Errorf("gc: manifest %s: %w", key, err)
+	m, found, err := r.readManifest(ctx, key)
+	if err != nil || !found {
+		return err
 	}
 	for _, e := range m.Chunks {
 		if !e.Zero {
@@ -395,6 +635,29 @@ func (r *round) mark(ctx context.Context, key string) error {
 	r.read[key] = struct{}{}
 	r.sum.ManifestsMarked++
 	return nil
+}
+
+// readManifest reads and decodes one manifest object; found is false when it
+// does not exist.
+func (r *round) readManifest(ctx context.Context, key string) (m *snapformat.Manifest, found bool, err error) {
+	rc, err := r.c.objects.Get(ctx, key, 0, -1)
+	if errors.Is(err, objstore.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, failure(db.GCErrorRead, fmt.Errorf("gc: read manifest %s: %w", key, err))
+	}
+	defer rc.Close()
+	// The object is a zstd frame; the decoder bounds the decoded size.
+	raw, err := io.ReadAll(io.LimitReader(rc, snapformat.MaxManifestBytes+1))
+	if err != nil {
+		return nil, false, failure(db.GCErrorRead, fmt.Errorf("gc: read manifest %s: %w", key, err))
+	}
+	m, err = snapformat.DecodeManifest(raw)
+	if err != nil {
+		return nil, false, failure(db.GCErrorRead, fmt.Errorf("gc: manifest %s: %w", key, err))
+	}
+	return m, true, nil
 }
 
 // fenced runs fn as one batch under the sweep fence: flag set, pending
@@ -451,7 +714,7 @@ func (r *round) waitInFlight(ctx context.Context) error {
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return failure(db.GCErrorCancelled, ctx.Err())
 		case <-timer.C:
 			return ErrPendingTimeout
 		case <-time.After(r.c.poll):
@@ -484,6 +747,11 @@ func (r *round) sweepManifests(ctx context.Context, batch []objstore.Info) error
 	for i, info := range batch {
 		keys[i] = info.Key
 	}
+	// Read before the purge: a tracked generation's row is still unpurged.
+	tracked, err := r.c.store.GCTrackedManifests(ctx, keys)
+	if err != nil {
+		return err
+	}
 	declined, err := r.c.store.GCPurgeGenerations(ctx, r.cutoff, keys)
 	if err != nil {
 		return err
@@ -499,8 +767,13 @@ func (r *round) sweepManifests(ctx context.Context, batch []objstore.Info) error
 		if _, ok := kept[info.Key]; ok {
 			continue
 		}
+		if id, ok := tracked[info.Key]; ok {
+			if err := r.track(ctx, id, info.Key); err != nil {
+				return err
+			}
+		}
 		if err := r.c.objects.Delete(ctx, info.Key); err != nil {
-			return fmt.Errorf("gc: delete manifest: %w", err)
+			return failure(db.GCErrorDelete, fmt.Errorf("gc: delete manifest: %w", err))
 		}
 		r.sum.ManifestsDeleted++
 		r.sum.BytesFreed += info.Size
@@ -508,9 +781,29 @@ func (r *round) sweepManifests(ctx context.Context, batch []objstore.Info) error
 	return nil
 }
 
+// track remembers the chunks of a tracked manifest about to be deleted.
+func (r *round) track(ctx context.Context, id uuid.UUID, key string) error {
+	m, found, err := r.readManifest(ctx, key)
+	if err != nil || !found {
+		return err
+	}
+	chunks := map[snapformat.Hash]struct{}{}
+	for _, e := range m.Chunks {
+		if !e.Zero {
+			chunks[e.Hash] = struct{}{}
+		}
+	}
+	r.tracked[id] = chunks
+	return nil
+}
+
 // sweepChunks deletes a batch of chunk candidates that the re-mark did not
-// claim.
+// claim. Their hashes are issued as epochs, committed, before the first one
+// is deleted, so that no chunk leaves the store without the nodes being able
+// to learn it.
 func (r *round) sweepChunks(ctx context.Context, batch []objstore.Info) error {
+	dead := make([]objstore.Info, 0, len(batch))
+	hashes := make([]snapformat.Hash, 0, len(batch))
 	for _, info := range batch {
 		hash, err := snapformat.ParseChunkKey(info.Key)
 		if err != nil {
@@ -520,8 +813,21 @@ func (r *round) sweepChunks(ctx context.Context, batch []objstore.Info) error {
 			r.sum.ChunksKept++
 			continue
 		}
+		dead = append(dead, info)
+		hashes = append(hashes, hash)
+	}
+	if len(dead) == 0 {
+		return nil
+	}
+	last, err := r.c.store.GCIssueEpochs(ctx, r.id, hashes)
+	if err != nil {
+		return failure(db.GCErrorDatabase, fmt.Errorf("gc: issue epochs: %w", err))
+	}
+	r.sum.Epochs += int64((len(hashes) + db.MaxEpochHashes - 1) / db.MaxEpochHashes)
+	r.sum.LastEpoch = last
+	for _, info := range dead {
 		if err := r.c.objects.Delete(ctx, info.Key); err != nil {
-			return fmt.Errorf("gc: delete chunk: %w", err)
+			return failure(db.GCErrorDelete, fmt.Errorf("gc: delete chunk: %w", err))
 		}
 		r.sum.ChunksDeleted++
 		r.sum.BytesFreed += info.Size

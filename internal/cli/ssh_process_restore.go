@@ -77,6 +77,16 @@ func restoreForegroundNoop(helperPath string, terminal *os.File, pgrp int) error
 
 // restoreForegroundNoopTimeout is restoreForegroundNoop with a bounded wait.
 func restoreForegroundNoopTimeout(helperPath string, terminal *os.File, pgrp int, timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	return restoreForegroundNoopUntil(helperPath, terminal, pgrp, timer.C)
+}
+
+// restoreForegroundNoopUntil is restoreForegroundNoop that gives up on the
+// helper when expire fires (a send or a close). The timeout variant is its
+// only production caller; tests pass a channel they control so the moment the
+// helper is abandoned is an event, not a guess about scheduling.
+func restoreForegroundNoopUntil(helperPath string, terminal *os.File, pgrp int, expire <-chan time.Time) error {
 	if pgrp <= 0 {
 		return &CLIError{Code: "terminal_restore_failed", Message: "original terminal process group is invalid"}
 	}
@@ -101,15 +111,13 @@ func restoreForegroundNoopTimeout(helperPath string, terminal *os.File, pgrp int
 	}
 	done := make(chan error, 1)
 	go func() { done <- command.Wait() }()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case err := <-done:
 		if err != nil {
 			return &CLIError{Code: "terminal_restore_failed", Message: "the terminal restore helper failed"}
 		}
 		return nil
-	case <-timer.C:
+	case <-expire:
 		// Direct pid only: the helper joined the original CLI group, so a group
 		// kill here would kill the parent CLI too.
 		if command.Process != nil {

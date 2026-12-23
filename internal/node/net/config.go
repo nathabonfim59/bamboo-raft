@@ -76,6 +76,24 @@ type Config struct {
 	// SSHPorts is the bounded pool of published ports. It is required when
 	// IngressAddr is set.
 	SSHPorts PortRange
+	// RawPorts is the pool of host ports Publish forwards to guests, for both
+	// TCP and UDP. The zero range disables raw ports. It requires IngressAddr
+	// and must not overlap SSHPorts; ingress is bound to IngressIface exactly
+	// like SSH.
+	RawPorts PortRange
+	// PortMark is the socket mark (SO_MARK) the node puts on connections it
+	// opens toward a guest, as DialGuest does for hosted ports and health
+	// probes. Zero disables node-to-guest dialing: no mark rules are rendered
+	// and DialGuest refuses with ErrNoPortMark. Every non-zero value is valid;
+	// the nftables rules copy it into conntrack so the input chain can admit
+	// the replies without letting a guest open anything toward the node.
+	PortMark uint32
+	// ForwardPort, when non-zero, is the one TCP port on Gateway a guest may
+	// connect to: the node's AI proxy relay listens there. The input chain
+	// admits exactly that port, from a guest address, to the gateway address;
+	// nothing else of the host opens. Zero renders no such rule. It must be at
+	// least 1024.
+	ForwardPort uint16
 	// StateDir holds one JSON allocation file per sandbox and is the restart
 	// identity. It must be an absolute, clean path.
 	StateDir string
@@ -141,6 +159,9 @@ func (c Config) Validate() error {
 	if err := c.validateIngress(); err != nil {
 		return err
 	}
+	if c.ForwardPort != 0 && c.ForwardPort < minPort {
+		return fmt.Errorf("nodenet: forward port %d is below %d", c.ForwardPort, minPort)
+	}
 	if len(c.StateDir) == 0 {
 		return errors.New("nodenet: state directory is empty")
 	}
@@ -150,7 +171,7 @@ func (c Config) Validate() error {
 	return nil
 }
 
-// validateIngress checks the SSH ingress address, port pool and optional
+// validateIngress checks the ingress address, port pools and optional
 // interface binding as one unit. The interface uses the same strict,
 // nft-safe naming as every other interface this package names and must never
 // be the guest bridge: binding ingress to the bridge would admit guest traffic.
@@ -183,13 +204,35 @@ func (c Config) validateIngress() error {
 		if c.SSHPorts.Min < minPort {
 			return fmt.Errorf("nodenet: SSH ingress ports must start at or above %d", minPort)
 		}
-		return nil
+		return c.validateRawPorts()
 	}
 	if c.SSHPorts != (PortRange{}) {
 		return errors.New("nodenet: SSH ingress ports are set without an ingress address")
 	}
+	if c.RawPorts != (PortRange{}) {
+		return errors.New("nodenet: raw ports are set without an ingress address")
+	}
 	if c.IngressIface != "" {
 		return errors.New("nodenet: SSH ingress interface is set without an ingress address")
+	}
+	return nil
+}
+
+// validateRawPorts checks the optional raw port pool against the SSH pool.
+func (c Config) validateRawPorts() error {
+	raw, ssh := c.RawPorts, c.SSHPorts
+	if raw == (PortRange{}) {
+		return nil
+	}
+	if raw.Len() == 0 {
+		return fmt.Errorf("nodenet: raw port range %d-%d is empty", raw.Min, raw.Max)
+	}
+	if raw.Min < minPort {
+		return fmt.Errorf("nodenet: raw ports must start at or above %d", minPort)
+	}
+	if raw.Min <= ssh.Max && ssh.Min <= raw.Max {
+		return fmt.Errorf("nodenet: raw port range %d-%d overlaps the SSH ingress port range %d-%d",
+			raw.Min, raw.Max, ssh.Min, ssh.Max)
 	}
 	return nil
 }

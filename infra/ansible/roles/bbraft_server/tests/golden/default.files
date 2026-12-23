@@ -1,0 +1,7 @@
+0755 @ROOT@/tree/bin/bbraft-server
+0640 @ROOT@/tree/etc/api-keys.json
+0640 @ROOT@/tree/etc/database-url
+0640 @ROOT@/tree/etc/gateway-token
+0640 @ROOT@/tree/etc/node-tokens.json
+0640 @ROOT@/tree/etc/secrets-master-key
+0644 @ROOT@/tree/unit/bbraft-server.service

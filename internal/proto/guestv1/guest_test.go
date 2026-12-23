@@ -47,6 +47,22 @@ func TestServiceShape(t *testing.T) {
 		"MoveFile":      {"bbraft.guest.v1.MoveFileRequest", "bbraft.node.v1.MoveFileResponse", false, false},
 		"ChmodFile":     {"bbraft.guest.v1.ChmodFileRequest", "bbraft.node.v1.FileInfo", false, false},
 		"AddSSHKey":     {"bbraft.guest.v1.AddSSHKeyRequest", "bbraft.guest.v1.AddSSHKeyResponse", false, false},
+		"OpenPort":      {"bbraft.node.v1.PortFrame", "bbraft.node.v1.PortFrame", true, true},
+		"Calls":         {"bbraft.node.v1.GuestCallResult", "bbraft.node.v1.GuestCall", true, true},
+		"EnsureDesktop": {"bbraft.guest.v1.EnsureDesktopRequest", "bbraft.node.v1.Desktop", false, false},
+
+		"ApplyEnvironment": {"bbraft.guest.v1.ApplyEnvironmentRequest", "bbraft.node.v1.ApplyEnvironmentResponse", false, false},
+		"ListProcesses":    {"bbraft.guest.v1.ListProcessesRequest", "bbraft.node.v1.ProcessList", false, false},
+		"Stats":            {"bbraft.guest.v1.StatsRequest", "bbraft.node.v1.SandboxSample", false, false},
+
+		"PrepareSuspend": {"bbraft.guest.v1.PrepareSuspendRequest", "bbraft.guest.v1.PrepareSuspendResponse", false, false},
+		"Resumed":        {"bbraft.guest.v1.ResumedRequest", "bbraft.guest.v1.ResumedResponse", false, false},
+		"SetHostname":    {"bbraft.guest.v1.SetHostnameRequest", "bbraft.guest.v1.SetHostnameResponse", false, false},
+
+		"SearchFiles":    {"bbraft.guest.v1.SearchFilesRequest", "bbraft.node.v1.SearchFilesResponse", false, false},
+		"FindInFiles":    {"bbraft.guest.v1.FindInFilesRequest", "bbraft.node.v1.FindInFilesResponse", false, false},
+		"ReplaceInFiles": {"bbraft.guest.v1.ReplaceInFilesRequest", "bbraft.node.v1.ReplaceInFilesResponse", false, false},
+		"RemoveSSHKeys":  {"bbraft.guest.v1.RemoveSSHKeysRequest", "bbraft.node.v1.RemoveSSHKeysResponse", false, false},
 	}
 
 	svc := guestv1.File_bbraft_guest_v1_guest_proto.Services().ByName("Guest")
@@ -76,7 +92,8 @@ func TestServiceShape(t *testing.T) {
 }
 
 // TestRequestsMirrorNodeWithoutSandboxID checks every guest request is a
-// field-for-field mirror of its nodev1 counterpart with sandbox_id removed.
+// field-for-field mirror of its nodev1 counterpart with sandbox_id removed,
+// and without the fields that are the node's own business.
 func TestRequestsMirrorNodeWithoutSandboxID(t *testing.T) {
 	guest := guestv1.File_bbraft_guest_v1_guest_proto.Messages()
 	node := nodev1.File_bbraft_node_v1_node_proto.Messages()
@@ -88,6 +105,16 @@ func TestRequestsMirrorNodeWithoutSandboxID(t *testing.T) {
 		"KillProcessRequest", "ReadFileRequest", "StatFileRequest",
 		"ListFilesRequest", "DeleteFileRequest", "MakeDirRequest",
 		"MoveFileRequest", "ChmodFileRequest", "AddSSHKeyRequest",
+		"EnsureDesktopRequest", "ApplyEnvironmentRequest", "ListProcessesRequest",
+		"SearchFilesRequest", "FindInFilesRequest", "ReplaceInFilesRequest",
+		"RemoveSSHKeysRequest",
+	}
+	// Fields the node acts on itself and never passes to the guest: the
+	// output journal (command_id, capture) and the SSH ingress.
+	nodeOnly := map[string][]string{
+		"ExecRequest":             {"command_id:string", "capture:message Capture,explicit"},
+		"StartProcessRequest":     {"command_id:string", "capture:message Capture,explicit"},
+		"ApplyEnvironmentRequest": {"open_ingress:bool"},
 	}
 	for _, name := range names {
 		g, n := messageByPath(guest, name), messageByPath(node, name)
@@ -95,8 +122,59 @@ func TestRequestsMirrorNodeWithoutSandboxID(t *testing.T) {
 			t.Errorf("%s: guest=%v node=%v, want both present", name, g != nil, n != nil)
 			continue
 		}
-		if got, want := sigs(g), sigs(n); !slices.Equal(got, want) {
-			t.Errorf("%s fields %v, want nodev1 minus sandbox_id %v", name, got, want)
+		want := sigs(n)
+		for _, f := range nodeOnly[name] {
+			i := slices.Index(want, f)
+			if i < 0 {
+				t.Errorf("nodev1 %s has no field %s", name, f)
+				continue
+			}
+			want = slices.Delete(want, i, i+1)
+		}
+		if got := sigs(g); !slices.Equal(got, want) {
+			t.Errorf("%s fields %v, want nodev1 minus sandbox_id and node-only fields %v", name, got, want)
+		}
+	}
+}
+
+// TestInspectorServiceShape pins the inspector-mode service: nodev1's
+// InspectTree and InspectRead without the inspector id (one guest is one
+// inspector), streaming nodev1's responses.
+func TestInspectorServiceShape(t *testing.T) {
+	svc := guestv1.File_bbraft_guest_v1_guest_proto.Services().ByName("Inspector")
+	if svc == nil {
+		t.Fatal("service bbraft.guest.v1.Inspector not found")
+	}
+	guest := guestv1.File_bbraft_guest_v1_guest_proto.Messages()
+	node := nodev1.File_bbraft_node_v1_node_proto.Messages()
+	tests := []struct {
+		method          protoreflect.Name
+		in, nodeIn, out protoreflect.Name
+	}{
+		{"Tree", "TreeRequest", "InspectTreeRequest", "InspectTreeResponse"},
+		{"Read", "ReadRequest", "InspectReadRequest", "InspectReadResponse"},
+	}
+	if got := svc.Methods().Len(); got != len(tests) {
+		t.Errorf("Inspector has %d methods, want %d", got, len(tests))
+	}
+	for _, tt := range tests {
+		m := svc.Methods().ByName(tt.method)
+		if m == nil {
+			t.Errorf("Inspector.%s: missing", tt.method)
+			continue
+		}
+		if got, want := m.Input().FullName(), "bbraft.guest.v1."+protoreflect.FullName(tt.in); got != want {
+			t.Errorf("Inspector.%s input %s, want %s", tt.method, got, want)
+		}
+		if got, want := m.Output().FullName(), "bbraft.node.v1."+protoreflect.FullName(tt.out); got != want {
+			t.Errorf("Inspector.%s output %s, want %s", tt.method, got, want)
+		}
+		if m.IsStreamingClient() || !m.IsStreamingServer() {
+			t.Errorf("Inspector.%s streaming client=%v server=%v, want a server stream", tt.method, m.IsStreamingClient(), m.IsStreamingServer())
+		}
+		want := slices.DeleteFunc(sigs(node.ByName(tt.nodeIn)), func(s string) bool { return s == "inspector_id:string" })
+		if got := sigs(guest.ByName(tt.in)); !slices.Equal(got, want) {
+			t.Errorf("%s fields %v, want nodev1 %s minus inspector_id %v", tt.in, got, tt.nodeIn, want)
 		}
 	}
 }
@@ -130,6 +208,15 @@ func TestAddSSHKeyResponseShape(t *testing.T) {
 	m := guestv1.File_bbraft_guest_v1_guest_proto.Messages().ByName("AddSSHKeyResponse")
 	if got, want := sigs(m), []string{"user:string", "host_key:string"}; !slices.Equal(got, want) {
 		t.Errorf("AddSSHKeyResponse fields %v, want %v", got, want)
+	}
+}
+
+// TestPingResponseShape: Phase 3 adds the health probe port to Ping, Phase 4
+// the environment revision, Phase 6 the desktop views capability.
+func TestPingResponseShape(t *testing.T) {
+	m := guestv1.File_bbraft_guest_v1_guest_proto.Messages().ByName("PingResponse")
+	if got, want := sigs(m), []string{"version:string", "health_port:uint32", "environment_revision:uint64", "desktop_views:bool"}; !slices.Equal(got, want) {
+		t.Errorf("PingResponse fields %v, want %v", got, want)
 	}
 }
 

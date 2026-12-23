@@ -12,10 +12,12 @@ import (
 // ReapOnce runs one maintenance round: fail stale claims, accept TTL
 // auto-stops, expire the stored data of sandboxes stopped past the
 // data-retention window, accept stopped-retention deletions, walk every
-// terminally failed job page from the oldest, fail pending snapshot
-// generations past their deadline, move the sandboxes of lost nodes, and
-// reconcile node VM inventories. Tests call it directly; Run calls it on the
-// reaper interval.
+// terminally failed job page from the oldest, queue starts without a job again,
+// erase expired and stale memory snapshots, fail pending snapshot
+// generations past their deadline, warn about nodes whose self-fence does not
+// fit the node-loss grace, move the sandboxes of lost nodes, and reconcile
+// node VM inventories. Tests call it directly; Run calls it on the reaper
+// interval.
 func (w *Worker) ReapOnce(ctx context.Context) {
 	if n, err := w.store.FailStaleJobs(ctx); err != nil {
 		w.log.Warn("fail stale jobs failed", "reason", classify(err))
@@ -25,8 +27,13 @@ func (w *Worker) ReapOnce(ctx context.Context) {
 	w.reapTTL(ctx)
 	w.reapDataExpiry(ctx)
 	w.reapStoppedRetention(ctx)
+	w.reapZDR(ctx)
 	w.reconcileFailedJobs(ctx)
+	w.requeueStrandedStarts(ctx)
+	w.reapMemoryExpiry(ctx, time.Now())
+	w.reapStaleMemory(ctx)
 	w.reconcilePendingGenerations(ctx)
+	w.reapSelfFence(ctx)
 	w.reapLostNodes(ctx)
 	w.reapDiskPressure(ctx)
 	w.reconcileVMs(ctx)
@@ -166,6 +173,19 @@ func (w *Worker) reconcileFailedJobs(ctx context.Context) {
 	}
 }
 
+// requeueStrandedStarts queues the starts again that have no job left: a server of
+// a build before the environment steps takes a redelivered start whose sandbox is
+// provisioned for finished and completes its job.
+func (w *Worker) requeueStrandedStarts(ctx context.Context) {
+	ids, err := w.store.RequeueStrandedStarts(ctx, failedJobsPageSize)
+	if err != nil {
+		w.log.Warn("stranded start scan failed", "reason", classify(err))
+	}
+	for _, id := range ids {
+		w.log.Warn("start without a job queued again", "sandbox", id)
+	}
+}
+
 // reconcileFailedJob repairs the durable state a terminal job left behind.
 // Snapshot jobs are not ours yet: B2 registers their handler later, so an
 // unrelated failed kind is left untouched.
@@ -214,7 +234,7 @@ func (w *Worker) reconcileFailedProvision(ctx context.Context, job db.Job) {
 		// must not mutate (or clean up) the later boot's retained disk.
 		return
 	}
-	if sbx.State != db.StateProvisioning && sbx.State != db.StateError {
+	if !db.StartingState(sbx.State) && sbx.State != db.StateError {
 		return
 	}
 
@@ -242,14 +262,14 @@ func (w *Worker) reconcileFailedProvision(ctx context.Context, job db.Job) {
 	if sbx.LifecycleGeneration != 0 {
 		return // a resume advanced the boot while we waited for the guard
 	}
-	if sbx.State == db.StateProvisioning {
+	if db.StartingState(sbx.State) {
 		if !CanTransition(sbx.State, db.StateError) {
 			return
 		}
 		_, err = w.store.TransitionSandbox(ctx, db.TransitionParams{
 			SandboxID:       sbx.ID,
 			Owner:           owner,
-			FromStates:      []db.SandboxState{db.StateProvisioning},
+			FromStates:      []db.SandboxState{sbx.State},
 			ExpectedVersion: sbx.Version,
 			To:              db.StateError,
 			ErrorReason:     "provision_failed",
@@ -268,7 +288,10 @@ func (w *Worker) reconcileFailedProvision(ctx context.Context, job db.Job) {
 	if sbx.State != db.StateError {
 		return
 	}
-	if err := w.deleteVMUnderGuard(opCtx, guard, sbx); err != nil {
+	if err := w.deleteNeverReady(opCtx, guard, sbx); err != nil {
+		if errors.Is(err, errDiskKept) {
+			return // it was ready once: VM reconciliation archives it
+		}
 		// Cleanup unconfirmed: keep the reservation for the next round.
 		w.log.Warn("failed provision cleanup pending", "sandbox", sandboxID, "reason", classify(err))
 		return
@@ -390,7 +413,7 @@ func (w *Worker) reconcileFailedStop(ctx context.Context, job db.Job) {
 }
 
 // reconcileFailedResume requeues a resume whose job exhausted its attempts
-// while the sandbox still sits in the failed job's own provisioning
+// while the sandbox is still being started in the failed job's own
 // generation: redelivery retries the boot or finalizes its failure. The
 // failed job's payload generation is bound to the canonical row before any
 // retry is built, so a stale failed generation can never trigger work on a
@@ -412,7 +435,7 @@ func (w *Worker) reconcileFailedResume(ctx context.Context, job db.Job) {
 	if sbx.LifecycleGeneration != failed.Generation {
 		return // the failed attempt is stale; a later boot owns the row
 	}
-	if sbx.State != db.StateProvisioning {
+	if !db.StartingState(sbx.State) {
 		return // ready, archived or otherwise moved on
 	}
 	if sbx.NodeID == nil || *sbx.NodeID == "" {
@@ -431,6 +454,7 @@ func (w *Worker) reconcileFailedResume(ctx context.Context, job db.Job) {
 		FromManifest: failed.FromManifest,
 		Image:        failed.Image,
 		EvictNode:    failed.EvictNode,
+		Started:      failed.Started,
 	})
 	if err != nil {
 		return

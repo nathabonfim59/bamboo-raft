@@ -675,8 +675,9 @@ e2e_teardown() { # $1 = original rc
       gone_leaks=1
     fi
     if [ -n "$owner_uuid" ] && [ -x "$work/pgenv" ] && [ -f "$work/secrets/database-url" ] && e2e_pg_env; then
-      for id in $(pg_query "SELECT id FROM public.sandboxes WHERE owner_id=:'owner'::uuid AND (reserved_vcpus>0 OR reserved_memory_mib>0 OR reserved_disk_gib>0) UNION SELECT target_id FROM public.deletion_operations WHERE owner_id=:'owner'::uuid AND kind='sandbox' AND status<>'completed'" \
-        -v owner="$owner_uuid" 2>/dev/null); do
+      for id in $(pg_query "SELECT id FROM public.sandboxes WHERE owner_id=:'owner'::uuid AND (reserved_vcpus>0 OR reserved_memory_mib>0 OR reserved_disk_gib>0)" \
+        -v owner="$owner_uuid" 2>/dev/null) \
+        $(pg_query "$E2E_DELETION_SHAPES_SQL" -v owner="$owner_uuid" 2>/dev/null | e2e_unreleased sandbox); do
         case " ${e2e_ids[*]:-} " in *" $id "*) ;; *) e2e_ids+=("$id");; esac
       done
     fi

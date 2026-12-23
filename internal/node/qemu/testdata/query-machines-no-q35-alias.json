@@ -1,0 +1,4 @@
+[
+  {"name": "pc-i440fx-10.0", "alias": "pc", "is-default": true, "cpu-max": 255},
+  {"name": "pc-q35-10.0", "is-default": false, "cpu-max": 4096}
+]

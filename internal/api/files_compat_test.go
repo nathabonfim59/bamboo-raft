@@ -52,6 +52,7 @@ func TestFilesSuccessMatchesPin(t *testing.T) {
 	env.writeDisk("/home/user/read.txt", []byte("hello"))
 	env.writeDisk("/home/user/delete.txt", []byte("bye"))
 	env.writeDisk("/home/user/move.txt", []byte("move"))
+	env.writeDisk("/home/user/replace.txt", []byte("hello hello"))
 
 	tests := []struct {
 		op      string
@@ -67,6 +68,9 @@ func TestFilesSuccessMatchesPin(t *testing.T) {
 		{"createFolder", base + "/files/folder", `{"path":"folder"}`, api.TypeFolderCreated},
 		{"moveFile", base + "/files/move", `{"source":"move.txt","destination":"moved.txt"}`, api.TypeFileMoved},
 		{"setFilePermissions", base + "/files/permissions", `{"path":"read.txt","mode":"600"}`, api.TypeFilePermissionsSet},
+		{"searchFiles", base + "/files/search?pattern=%2A.txt", "", api.TypeFileSearch},
+		{"findInFiles", base + "/files/find?pattern=hel%2B&regex=true", "", api.TypeFileFind},
+		{"replaceInFiles", base + "/files/replace", `{"paths":["replace.txt","missing.txt"],"pattern":"hello","newValue":"bye"}`, api.TypeFileReplaced},
 	}
 	for _, test := range tests {
 		t.Run(test.op, func(t *testing.T) {
@@ -102,6 +106,11 @@ func TestFilesDocumentedErrorsMatchPin(t *testing.T) {
 		{"folder invalid json", "createFolder", base + "/files/folder", `{"mode":"755"}`, 400, "invalid_json"},
 		{"move invalid json", "moveFile", base + "/files/move", `{"source":"a"}`, 400, "invalid_json"},
 		{"permissions invalid json", "setFilePermissions", base + "/files/permissions", `{"path":"a"}`, 400, "invalid_json"},
+		{"search invalid query", "searchFiles", base + "/files/search", "", 400, "invalid_query"},
+		{"search invalid path", "searchFiles", base + "/files/search?pattern=a&path=%2Fvar", "", 400, "invalid_path"},
+		{"find invalid query", "findInFiles", base + "/files/find?pattern=%28&regex=true", "", 400, "invalid_query"},
+		{"find invalid path", "findInFiles", base + "/files/find?pattern=a&path=%2Fvar", "", 400, "invalid_path"},
+		{"replace invalid json", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"a"}`, 400, "invalid_json"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -146,6 +155,12 @@ func fileTestRPCFor(op string) fileTestRPC {
 		return fileTestMove
 	case "setFilePermissions":
 		return fileTestChmod
+	case "searchFiles":
+		return fileTestSearch
+	case "findInFiles":
+		return fileTestFind
+	case "replaceInFiles":
+		return fileTestReplace
 	}
 	panic("unknown file operation " + op)
 }

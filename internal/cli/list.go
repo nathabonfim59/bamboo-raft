@@ -20,11 +20,11 @@ import (
 func sandboxStateGroup(letter rune) ([]api.SandboxState, bool) {
 	switch letter {
 	case 'r':
-		return []api.SandboxState{api.StateReady, api.StateCloning, api.StateIdle, api.StateRunning}, true
+		return []api.SandboxState{api.StateReady, api.StateIdle, api.StateRunning}, true
 	case 's':
 		return []api.SandboxState{api.StateArchived}, true
 	case 'p':
-		return []api.SandboxState{api.StateInit, api.StateProvisioning}, true
+		return []api.SandboxState{api.StateInit, api.StateProvisioning, api.StateProvisioned, api.StateCloning}, true
 	case 't':
 		return []api.SandboxState{api.StateArchiving}, true
 	case 'e':

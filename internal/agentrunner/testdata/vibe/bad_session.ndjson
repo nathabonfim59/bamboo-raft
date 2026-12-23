@@ -1,0 +1,3 @@
+# hand-written: an entry whose session id looks like a flag.
+#keep-session
+{"id":"assistant-b","sessionId":"--evil-flag","turnId":"turn-1","generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Hi"}],"outcome":{"type":"committed"}}

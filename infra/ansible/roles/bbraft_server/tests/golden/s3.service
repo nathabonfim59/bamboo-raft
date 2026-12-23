@@ -1,0 +1,87 @@
+# Managed by bamboo-raft infra/ansible (role bbraft_server).
+#
+# ExecStart names only flags and file paths. Credentials (database URL,
+# gateway token, master key, API keys, object-store secret) are read by the
+# binary from the files below; no secret value appears in this unit. ExecStart
+# values are quoted by bbraft_systemd_exec_quote, which escapes spaces, %, $,
+# " and \ and rejects
+# line breaks. ReadWritePaths uses bbraft_systemd_unit_quote, which keeps a
+# literal $ (no environment expansion outside ExecStart) and escapes %.
+[Unit]
+Description=bbraft control plane
+# After= only orders: garage.service (the object store, when it runs on this
+# host) starts first, and nothing is pulled in where it does not exist.
+After=network-online.target garage.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bbraft-server
+Group=bbraft-server
+UMask=0027
+# The environment file holds only the non-secret S3 settings. The secret is a
+# systemd credential: %d expands to the service's private credential directory,
+# where systemd places a private copy the service user can read (0440 through
+# a POSIX ACL; the binary accepts group read only in that directory). systemd does not
+# unquote EnvironmentFile= or LoadCredential=, so both paths stay verbatim
+# (bbraft_systemd_abs_path doubles % and refuses an unsafe path).
+EnvironmentFile=@ROOT@/tree/s3/s3.env
+LoadCredential=s3-secret-access-key:@ROOT@/tree/s3/s3-secret-access-key
+Environment=BBRAFT_S3_SECRET_ACCESS_KEY_FILE=%d/s3-secret-access-key
+ExecStart="@ROOT@/tree/bin/bbraft-server" \
+    -roles "all" \
+    -server.listen "127.0.0.1:7700" \
+    -node.listen "127.0.0.1:7701" \
+    -node.tokens-file "@ROOT@/tree/etc/node-tokens.json" \
+    -node.gateway-listen "127.0.0.1:7702" \
+    -node.gateway-token-file "@ROOT@/tree/etc/gateway-token" \
+    -database.url-file "@ROOT@/tree/etc/database-url" \
+    -auth.keys-file "@ROOT@/tree/etc/api-keys.json" \
+    -auth.key-prefix "bmb_" \
+    -secrets.master-key-file "@ROOT@/tree/etc/secrets-master-key" \
+    -commands.stream-max-seconds "7200" \
+    -commands.sync-memory-mib "256" \
+    -lifecycle.retry-seconds "5" \
+    -lifecycle.reaper-seconds "60" \
+    -lifecycle.job-poll-seconds "15" \
+    -lifecycle.snapshot-interval-seconds "60" \
+    -lifecycle.snapshot-timeout-seconds "600" \
+    -lifecycle.node-lost-seconds "120" \
+    -lifecycle.data-retention-seconds "1209600" \
+    -lifecycle.setup-timeout-seconds "3600" \
+    -logs.hourly-budget-mib "0" \
+    -logs.spool-max-mib "256" \
+    -logs.command-retention-days "90" \
+    -logs.process-retention-hours "72" \
+    -logs.agent-result-retention-days "7" \
+    -lifecycle.disk-low-percent "10"
+
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+# The Go runtime's soft limit, and the cgroup limit above it: a leak ends this
+# process, not the VMs on the same host (docs/deploy.md, "Planning numbers").
+Environment=GOMEMLIMIT=896MiB
+MemoryMax=1152M
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+RestrictRealtime=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ReadWritePaths="@ROOT@/tree/state"
+
+[Install]
+WantedBy=multi-user.target

@@ -73,6 +73,9 @@ type Store interface {
 	Sandbox(ctx context.Context, owner uuid.UUID, id string) (db.Sandbox, error)
 	// AcceptSandboxResume performs the atomic same-node resume admission.
 	AcceptSandboxResume(ctx context.Context, p db.ResumeParams) (db.ResumeAcceptance, error)
+	// StartNeedsEnvironment reports whether only a node with the environment
+	// feature can take a start that is not admitted yet.
+	StartNeedsEnvironment(ctx context.Context, r db.StartRequest) (bool, error)
 }
 
 // ResumeElsewhereStore is the database surface of resuming an archived
@@ -82,6 +85,13 @@ type ResumeElsewhereStore interface {
 	LatestGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) (db.Generation, bool, error)
 	OpenEvictionNodes(ctx context.Context, owner uuid.UUID, sandboxID string) ([]string, error)
 	AcceptSandboxResumeElsewhere(ctx context.Context, p db.ResumeElsewhereParams) (db.ResumeAcceptance, error)
+}
+
+// PoolStore is the database surface of the warm pool in admission: a create
+// that finds no node with room counts the ready pool VMs as room.
+// *db.Store implements it.
+type PoolStore interface {
+	NodesWithPoolRoom(ctx context.Context, need db.Resources, freshWithin time.Duration) ([]db.Node, error)
 }
 
 // NodeClient is the narrow node surface placement probes. The accepted
@@ -116,6 +126,30 @@ type Options struct {
 	// when an object store is configured. Nil keeps resume same-node only
 	// (Phase 1 behaviour).
 	ResumeElsewhere ResumeElsewhereStore
+
+	// RebalanceStore and Evictor enable rebalancing (-lifecycle.rebalance):
+	// a single create, fork or resume that Place refused for want of disk
+	// evicts safe stopped disks on one node and places again. Set both or
+	// neither, and only when an object store is configured. Nil keeps today's
+	// out_of_capacity answer without any extra query.
+	RebalanceStore RebalanceStore
+	Evictor        Evictor
+
+	// Pool enables the warm pool in admission: a single create from nothing
+	// first takes a ready pool VM ([db.CreateSandboxParams.TakePool]), and a
+	// create that finds no node with room makes ready pool VMs give theirs
+	// up. Nil leaves the pool alone.
+	Pool PoolStore
+	// PoolMaxAge is -pool.max-age: a take never hands out a ready pool VM
+	// older than this ([db.CreateSandboxParams.PoolMaxAge]). Required with
+	// Pool.
+	PoolMaxAge time.Duration
+	// PoolAgents is the canonical -pool.agents: a take
+	// only hands out a pool VM installed with exactly that set.
+	PoolAgents string
+	// MemorySnapshots is -lifecycle.memory-snapshots: off, a resume erases a
+	// kept memory snapshot instead of using it.
+	MemorySnapshots bool
 }
 
 // Scheduler performs placement and atomic admission. It is safe for
@@ -129,6 +163,12 @@ type Scheduler struct {
 	probeTimeout   time.Duration
 	failFastBudget time.Duration
 	elsewhere      ResumeElsewhereStore
+	rebalanceStore RebalanceStore // nil: rebalancing is off
+	evictor        Evictor
+	pool           PoolStore     // nil: the warm pool is off in admission
+	poolMaxAge     time.Duration // Options.PoolMaxAge
+	poolAgents     string        // Options.PoolAgents
+	memory         bool          // Options.MemorySnapshots
 }
 
 // New validates opts and returns a scheduler.
@@ -145,7 +185,15 @@ func New(opts Options) (*Scheduler, error) {
 	if opts.FreshWithin < 0 || opts.ProbeTimeout < 0 || opts.FailFastBudget < 0 {
 		return nil, errors.New("scheduler: durations must not be negative")
 	}
+	if opts.Pool != nil && opts.PoolMaxAge <= 0 {
+		return nil, errors.New("scheduler: the warm pool needs a PoolMaxAge")
+	}
+	if (opts.RebalanceStore == nil) != (opts.Evictor == nil) {
+		return nil, errors.New("scheduler: rebalancing needs both a RebalanceStore and an Evictor")
+	}
 	return &Scheduler{
+		rebalanceStore: opts.RebalanceStore,
+		evictor:        opts.Evictor,
 		store:          opts.Store,
 		dial:           opts.Dial,
 		log:            opts.Log,
@@ -154,6 +202,10 @@ func New(opts Options) (*Scheduler, error) {
 		probeTimeout:   cmp.Or(opts.ProbeTimeout, DefaultProbeTimeout),
 		failFastBudget: cmp.Or(opts.FailFastBudget, DefaultFailFastBudget),
 		elsewhere:      opts.ResumeElsewhere,
+		pool:           opts.Pool,
+		poolMaxAge:     opts.PoolMaxAge,
+		poolAgents:     opts.PoolAgents,
+		memory:         opts.MemorySnapshots,
 	}, nil
 }
 
@@ -197,6 +249,12 @@ type AdmitRequest struct {
 
 	// SnapshotsEnabled is the create's snapshots member; nil means on.
 	SnapshotsEnabled *bool
+	// Monitoring is the create's monitoring member; nil means on, or the setting
+	// of the copy of the same account the sandbox is made from.
+	Monitoring *bool
+	// CreatedByKeyID is the api_keys row of the key that made the request; nil
+	// for no key.
+	CreatedByKeyID *uuid.UUID
 
 	// Source, when set, restores the disk from one completed object-store
 	// generation on any placed node (exclusive with Restore and From): the
@@ -209,6 +267,15 @@ type AdmitRequest struct {
 	// restore (empty for an own-name restore). It travels with the create
 	// so the same transaction records the use, never the resolution.
 	ShareID string
+
+	// HostedPorts are written with the sandbox row. Placement ignores them.
+	HostedPorts []db.HostedPortSpec
+
+	// Environment chooses the environment the sandbox is pinned to. A sandbox
+	// that gets something of it is placed only on a node that can apply it.
+	Environment db.EnvironmentChoice
+	// Setup is what the first start does once. Placement ignores it.
+	Setup db.SetupInput
 }
 
 // Admit places and atomically creates one sandbox. The idempotency replay is
@@ -262,27 +329,7 @@ func (s *Scheduler) Admit(ctx context.Context, req AdmitRequest) (db.CreateSandb
 		}
 		source, machine, reserve, err := s.restore.ResolveRestore(ctx, req.Owner, req.From, req.TypeExplicit, req.MachineType)
 		if err != nil {
-			// Another duplicate may have committed while this request
-			// resolved a deleted or replaced name. Give the keyed replay
-			// one last bounded chance before returning the resolver error.
-			if res, found, rerr := s.finalReplay(callerCtx, ctx, req); rerr != nil {
-				return db.CreateSandboxResult{}, rerr
-			} else if found {
-				return res, nil
-			}
-			switch {
-			case callerCtx.Err() != nil:
-				// The caller's own cancellation/deadline wins and must
-				// reach the API as such, never as a lookup 500.
-				return db.CreateSandboxResult{}, callerCtx.Err()
-			case ctx.Err() != nil:
-				// The internal failFast budget ended while the caller is
-				// still waiting: this is the existing no-ready-machine
-				// admission refusal, not a control-plane fault.
-				return db.CreateSandboxResult{}, errors.Join(ErrNoNode, ctx.Err())
-			default:
-				return db.CreateSandboxResult{}, err
-			}
+			return s.replayOrRefuse(callerCtx, ctx, req, err)
 		}
 		req.Restore = &source
 		req.MachineType = machine
@@ -301,18 +348,40 @@ func (s *Scheduler) Admit(ctx context.Context, req AdmitRequest) (db.CreateSandb
 		}
 	}
 
+	if req.Restore != nil && req.Source != nil {
+		return db.CreateSandboxResult{}, errors.New("scheduler: admit takes a saved snapshot or a generation, not both")
+	}
+	needs, err := s.store.StartNeedsEnvironment(ctx, createStart(req))
+	if err != nil {
+		return s.replayOrRefuse(callerCtx, ctx, req, err)
+	}
 	if req.Restore != nil {
-		if req.Source != nil {
-			return db.CreateSandboxResult{}, errors.New("scheduler: admit takes a saved snapshot or a generation, not both")
-		}
-		return s.admitRestore(ctx, callerCtx, req)
+		return s.admitRestore(ctx, callerCtx, req, needs)
 	}
 
-	place := PlaceRequest{Reserve: req.Reserve}
+	if s.pool != nil && poolEligible(req) {
+		// No probe: the row says the VM is READY, and the provision job
+		// checks it (falling back to an ordinary boot on the same node).
+		p := createParams(req, "")
+		p.TakePool, p.PoolFresh, p.PoolMaxAge, p.PoolAgents = true, s.freshWithin, s.poolMaxAge, s.poolAgents
+		res, err := s.store.CreateSandbox(ctx, p)
+		if err == nil {
+			return res, nil
+		}
+		if !errors.Is(err, db.ErrNoPoolVM) {
+			return s.replayOrRefuse(callerCtx, ctx, req, err)
+		}
+	}
+
+	place := PlaceRequest{Reserve: req.Reserve, PoolRoom: s.pool != nil}
 	if req.Source != nil {
 		req.Reserve = sourceReserve(req)
 		place = sourcePlacement(req)
 	}
+	place.NeedEnvironment = needs
+	// A single create makes room when it is not failFast (a count batch goes
+	// through AdmitBatch and never does).
+	place.Rebalance = !req.FailFast
 	cands, err := s.Place(ctx, place)
 	if err != nil {
 		// A duplicate may have committed while placement ran; replay
@@ -328,7 +397,9 @@ func (s *Scheduler) Admit(ctx context.Context, req AdmitRequest) (db.CreateSandb
 		return db.CreateSandboxResult{}, err
 	}
 	for _, c := range cands {
-		res, err := s.store.CreateSandbox(ctx, createParams(req, c.Node.ID))
+		p := createParams(req, c.Node.ID)
+		p.YieldPool = c.Yield
+		res, err := s.store.CreateSandbox(ctx, p)
 		if err == nil {
 			return res, nil
 		}
@@ -347,11 +418,37 @@ func (s *Scheduler) Admit(ctx context.Context, req AdmitRequest) (db.CreateSandb
 	return db.CreateSandboxResult{}, ErrNoCapacity
 }
 
+// replayOrRefuse ends an admission whose lookup of the saved copy or of the
+// environment failed with err. Another duplicate may have committed while this
+// request looked up a deleted or replaced name, so the keyed replay gets one
+// last bounded chance first.
+func (s *Scheduler) replayOrRefuse(callerCtx, ctx context.Context, req AdmitRequest, err error) (db.CreateSandboxResult, error) {
+	if res, found, rerr := s.finalReplay(callerCtx, ctx, req); rerr != nil {
+		return db.CreateSandboxResult{}, rerr
+	} else if found {
+		return res, nil
+	}
+	switch {
+	case callerCtx.Err() != nil:
+		// The caller's own cancellation/deadline wins and must reach the
+		// API as such, never as a lookup 500.
+		return db.CreateSandboxResult{}, callerCtx.Err()
+	case ctx.Err() != nil:
+		// The internal failFast budget ended while the caller is still
+		// waiting: this is the existing no-ready-machine admission refusal,
+		// not a control-plane fault.
+		return db.CreateSandboxResult{}, errors.Join(ErrNoNode, ctx.Err())
+	default:
+		return db.CreateSandboxResult{}, err
+	}
+}
+
 // admitRestore places a create-from on the saved artifact's recorded node. It
 // has exactly one candidate: the node that holds the immutable generation. A
 // disconnected or full source node is a capacity/placement refusal, never a
 // reason to boot the same artifact elsewhere or to fall back to a fresh disk.
-func (s *Scheduler) admitRestore(ctx, callerCtx context.Context, req AdmitRequest) (db.CreateSandboxResult, error) {
+// So is, with needsEnvironment, a source node without the environment feature.
+func (s *Scheduler) admitRestore(ctx, callerCtx context.Context, req AdmitRequest, needsEnvironment bool) (db.CreateSandboxResult, error) {
 	source := req.Restore
 	if source == nil || source.NodeID == "" || req.MachineType == "" {
 		return db.CreateSandboxResult{}, db.ErrSnapshotNotFound
@@ -369,8 +466,12 @@ func (s *Scheduler) admitRestore(ctx, callerCtx context.Context, req AdmitReques
 		}
 		return db.CreateSandboxResult{}, ErrNoNode
 	}
-	if !fits(info, req.Reserve) {
-		s.logNoRoom("restore", source.NodeID, capacityShortfalls(info, req.Reserve))
+	if room := fits(info, req.Reserve); !room || !takesEnvironment(info, needsEnvironment) {
+		if !room {
+			s.logNoRoom("restore", source.NodeID, capacityShortfalls(info, req.Reserve))
+		} else {
+			s.log.Warn("restore refused", "node", source.NodeID, "reason", probeReason(errNoEnvironmentNode))
+		}
 		if res, found, rerr := s.finalReplay(callerCtx, ctx, req); rerr != nil {
 			return db.CreateSandboxResult{}, rerr
 		} else if found {
@@ -394,7 +495,12 @@ func (s *Scheduler) admitRestore(ctx, callerCtx context.Context, req AdmitReques
 		RequestSHA256:    req.RequestSHA256,
 		Restore:          source,
 		SnapshotsEnabled: req.SnapshotsEnabled,
+		Monitoring:       req.Monitoring,
+		CreatedByKeyID:   req.CreatedByKeyID,
 		ShareID:          source.ShareID,
+		HostedPorts:      req.HostedPorts,
+		Environment:      req.Environment,
+		Setup:            req.Setup,
 	})
 	switch {
 	case err == nil:
@@ -447,6 +553,9 @@ func (s *Scheduler) finalReplay(callerCtx, admitCtx context.Context, req AdmitRe
 // probe dials the node through the gateway and asks for its live inventory.
 // It closes the client before returning. A probe error is never echoed raw:
 // the caller logs the classification from the gateway and moves on.
+//
+// When it fails at or after ctx's deadline, ctx has ended: callers ask ctx
+// whether the time is up.
 func (s *Scheduler) probe(ctx context.Context, nodeID string) (*nodev1.InfoResponse, error) {
 	client, closer, err := s.dial(nodeID)
 	if err != nil {
@@ -457,12 +566,42 @@ func (s *Scheduler) probe(ctx context.Context, nodeID string) (*nodev1.InfoRespo
 	defer cancel()
 	info, err := client.Info(pctx, &nodev1.InfoRequest{})
 	if err != nil {
+		// The node keeps the deadline too, and its answer can be here before
+		// the timer of ctx has fired.
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			<-ctx.Done()
+		}
 		return nil, fmt.Errorf("info: %w", err)
 	}
 	if info.GetNodeId() != nodeID {
 		return nil, fmt.Errorf("info identifies node %q, want %q", info.GetNodeId(), nodeID)
 	}
 	return info, nil
+}
+
+// poolEligible reports whether a single create may take a pool VM: it is
+// made from nothing (no saved snapshot, generation or share) and hosts no
+// port at create (a hosted port's token is bound to the id the API minted,
+// and a take gives the sandbox the pool VM's id). Its type and size are
+// matched against the pool rows by the take itself.
+func poolEligible(req AdmitRequest) bool {
+	return req.From == "" && req.Restore == nil && req.Source == nil && req.ShareID == "" &&
+		len(req.HostedPorts) == 0
+}
+
+// withPoolRoom is the live offer of a node once its ready pool VMs gave up
+// room (what they hold on it): the node counts them as used. With no room it
+// is info itself.
+func withPoolRoom(info *nodev1.InfoResponse, room db.Resources) *nodev1.InfoResponse {
+	if room == (db.Resources{}) {
+		return info
+	}
+	return &nodev1.InfoResponse{
+		NodeId:      info.GetNodeId(),
+		Vcpus:       info.GetVcpus() + room.VCPUs,
+		MemoryMib:   info.GetMemoryMib() + room.MemoryMiB,
+		DiskFreeMib: info.GetDiskFreeMib() + room.DiskGiB*1024,
+	}
 }
 
 // fits checks that the live node still offers at least the requested totals.
@@ -538,6 +677,8 @@ func probeReason(err error) string {
 		return "probe timeout"
 	case errors.Is(err, context.Canceled):
 		return "probe cancelled"
+	case errors.Is(err, errNoEnvironmentNode):
+		return "no environment feature"
 	case errors.Is(err, db.ErrNoCapacity):
 		return "no capacity"
 	case errors.Is(err, db.ErrNotFound):

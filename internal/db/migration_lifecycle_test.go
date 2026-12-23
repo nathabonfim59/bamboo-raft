@@ -256,9 +256,8 @@ func TestPhase1MigrationDownRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := s.CompleteDeletion(t.Context(), own, op.ID); err != nil {
-			t.Fatal(err)
-		}
+		finishDeletion(t, s, own, op.ID)
+		deletionClearStepsForRollback(t, s)
 		provider := phase1Provider(t, s)
 		if _, err := provider.DownTo(t.Context(), 3); err != nil {
 			t.Fatalf("deleted-row rollback: %v", err)

@@ -1,0 +1,6 @@
+# hand-written: the process dies by itself while a child it started holds its stdout.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session_k1","configOptions":[{"type":"select","id":"model","category":"model","currentValue":"mock","options":[{"value":"mock","name":"mock-model"},{"value":"other","name":"other-model"}]},{"type":"select","id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}
+#child-hold-stdout
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Half"}}}}
+#exit 3

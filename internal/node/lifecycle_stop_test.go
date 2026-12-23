@@ -110,11 +110,11 @@ func (g *gatePing) disarm() {
 
 func (g *gatePing) Ping(context.Context, *guestv1.PingRequest) (*guestv1.PingResponse, error) {
 	g.mu.Lock()
-	release := g.release
+	release, entered := g.release, g.entered
 	armed := g.armed
 	g.mu.Unlock()
 	select {
-	case g.entered <- struct{}{}:
+	case entered <- struct{}{}:
 	default:
 	}
 	if armed {
@@ -125,10 +125,15 @@ func (g *gatePing) Ping(context.Context, *guestv1.PingRequest) (*guestv1.PingRes
 
 // flakyPing serves Ping from the real guest unless failing is set, which
 // makes a whole boot fail and a later one succeed.
+//
+// Each boot re-wraps it (wrap) while a Ping of an earlier boot may still be in
+// its handler, so Ping reads the guest it forwards to under mu, never through
+// the embedded field (which wrap also sets, for the other methods).
 type flakyPing struct {
 	guestv1.GuestServer
 	mu      sync.Mutex
 	failing bool
+	inner   guestv1.GuestServer // guarded by mu
 }
 
 func (f *flakyPing) setFailing(v bool) {
@@ -139,12 +144,12 @@ func (f *flakyPing) setFailing(v bool) {
 
 func (f *flakyPing) Ping(ctx context.Context, req *guestv1.PingRequest) (*guestv1.PingResponse, error) {
 	f.mu.Lock()
-	failing := f.failing
+	failing, inner := f.failing, f.inner
 	f.mu.Unlock()
 	if failing {
 		return nil, status.Error(codes.Unavailable, "guest not ready")
 	}
-	return f.GuestServer.Ping(ctx, req)
+	return inner.Ping(ctx, req)
 }
 
 // stopStartReopen shuts the harness's manager down and opens a fresh one on
@@ -399,6 +404,69 @@ func (p *qmpFakeProcess) QMP() *qmp.Client { return p.client }
 // the way a real qemu.Process's reaper closes its client on exit.
 func (p *qmpFakeProcess) Close() error {
 	return errors.Join(p.client.Close(), p.fakeProcess.Close())
+}
+
+// TestGracefulStopWaits: the grace is for a guest that may have been asked to
+// power off. Only without any QMP connection nobody can have asked it, and the
+// forced stop comes at once.
+func TestGracefulStopWaits(t *testing.T) {
+	// connected is a process whose QEMU refuses system_powerdown.
+	connected := func(t *testing.T) (*fakeQMPServer, *qmpFakeProcess) {
+		t.Helper()
+		server := startFakeQMP(t, "guest")
+		server.powerdownErr = errors.New("refused")
+		client, err := qmp.Dial(t.Context(), server.path, slog.New(slog.DiscardHandler))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { client.Close() })
+		return server, &qmpFakeProcess{fakeProcess: newFakeProcess(), client: client}
+	}
+	stop := func(t *testing.T, proc VMProcess, grace time.Duration) time.Duration {
+		t.Helper()
+		begin := time.Now()
+		if err := gracefulStop(proc, grace); err != nil {
+			t.Fatalf("gracefulStop: %v", err)
+		}
+		if !procDone(proc) {
+			t.Fatal("the process still runs")
+		}
+		return time.Since(begin)
+	}
+	const grace = 500 * time.Millisecond
+
+	t.Run("no connection", func(t *testing.T) {
+		for name, proc := range map[string]VMProcess{
+			"no QMP method": newFakeProcess(),
+			"no client":     &jailedProcess{},
+		} {
+			if err := requestPowerDown(t.Context(), proc); !errors.Is(err, errNoPowerDown) {
+				t.Errorf("%s: requestPowerDown = %v, want errNoPowerDown", name, err)
+			}
+		}
+		if took := stop(t, newFakeProcess(), 10*time.Second); took > 5*time.Second {
+			t.Errorf("the stop took %v, want no wait", took)
+		}
+	})
+	t.Run("request failed", func(t *testing.T) {
+		server, proc := connected(t)
+		if took := stop(t, proc, grace); took < grace {
+			t.Errorf("the stop took %v, want the whole grace of %v", took, grace)
+		}
+		if n := server.powerdownCount(); n != 1 {
+			t.Errorf("system_powerdown sent %d times, want 1", n)
+		}
+	})
+	t.Run("connection closed", func(t *testing.T) {
+		server, proc := connected(t)
+		proc.client.Close()
+		if took := stop(t, proc, grace); took < grace {
+			t.Errorf("the stop took %v, want the whole grace of %v", took, grace)
+		}
+		if n := server.powerdownCount(); n != 0 {
+			t.Errorf("system_powerdown sent %d times on a closed connection", n)
+		}
+	})
 }
 
 func TestStopVMGraceBoundsTheACPIToo(t *testing.T) {
@@ -807,8 +875,8 @@ func TestStartVMOfFailedVMRequiresStopFirst(t *testing.T) {
 		})
 		created <- err
 	}()
-	if err := <-created; status.Code(err) != codes.Internal {
-		t.Fatalf("CreateVM = %v, want Internal", err)
+	if err := <-created; status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("CreateVM = %v, want DeadlineExceeded", err)
 	}
 	state, _ := stopStartVMState(t, h.mg, id)
 	if state != nodev1.VMState_VM_STATE_FAILED {
@@ -836,7 +904,9 @@ func TestStartVMOfFailedVMRequiresStopFirst(t *testing.T) {
 
 // wrap adapts flakyPing to harnessOptions.wrapGuest.
 func (f *flakyPing) wrap(s guestv1.GuestServer) guestv1.GuestServer {
-	f.GuestServer = s
+	f.mu.Lock()
+	f.GuestServer, f.inner = s, s
+	f.mu.Unlock()
 	return f
 }
 
@@ -1128,9 +1198,10 @@ func TestRestartStillRemovesNeverLaunchedOrphans(t *testing.T) {
 	if _, err := h.mg.StopVM(t.Context(), &nodev1.StopVMRequest{SandboxId: id, GraceSeconds: 1}); err != nil {
 		t.Fatalf("StopVM: %v", err)
 	}
-	// Erase the stop marker: the record becomes a never-launched orphan.
+	// Erase the stop and READY marks: the record becomes a never-launched
+	// orphan.
 	stopStartEditManifest(t, h, id, func(m *storage.VMMeta) {
-		m.StoppedAtUnixMs = 0
+		m.StoppedAtUnixMs, m.StartedAtUnixMs = 0, 0
 	})
 	h2 := stopStartReopen(t, h, "", nil, nil)
 	if _, err := h2.mg.GetVM(t.Context(), &nodev1.GetVMRequest{SandboxId: id}); status.Code(err) != codes.NotFound {
@@ -1186,8 +1257,8 @@ func TestSaveSnapshotOfStoppedAndFailedVMs(t *testing.T) {
 		})
 		booted <- err
 	}()
-	if err := <-booted; status.Code(err) != codes.Internal {
-		t.Fatalf("CreateVM = %v, want Internal", err)
+	if err := <-booted; status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("CreateVM = %v, want DeadlineExceeded", err)
 	}
 	_, err = hf.mg.SaveSnapshot(t.Context(), &nodev1.SaveSnapshotRequest{SandboxId: failed, SnapshotId: "snap-failed"})
 	if status.Code(err) != codes.FailedPrecondition {
@@ -1306,8 +1377,8 @@ func TestStartVMBootTimeoutWithLiveCallerFails(t *testing.T) {
 	// The caller's context stays alive: a boot deadline is a boot failure,
 	// never a silent return-to-stopped.
 	_, err := h.mg.StartVM(t.Context(), &nodev1.StartVMRequest{SandboxId: id})
-	if status.Code(err) != codes.Internal {
-		t.Fatalf("StartVM on boot timeout = %v, want Internal", err)
+	if status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("StartVM on boot timeout = %v, want DeadlineExceeded", err)
 	}
 	state, vm := stopStartVMState(t, h.mg, id)
 	if state != nodev1.VMState_VM_STATE_FAILED {
@@ -2696,8 +2767,8 @@ func TestStartVMValidationOnlyAppliesToTheOwnerPath(t *testing.T) {
 		})
 		failedBoot <- err
 	}()
-	if err := <-failedBoot; status.Code(err) != codes.Internal {
-		t.Fatalf("CreateVM = %v, want Internal", err)
+	if err := <-failedBoot; status.Code(err) != codes.DeadlineExceeded {
+		t.Fatalf("CreateVM = %v, want DeadlineExceeded", err)
 	}
 	if _, err := hf.mg.StartVM(t.Context(), &nodev1.StartVMRequest{SandboxId: failed, Resources: badResources, Hostname: "not a host"}); status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("StartVM of FAILED with bad fields = %v, want FailedPrecondition", err)

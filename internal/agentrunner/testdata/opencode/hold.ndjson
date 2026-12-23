@@ -1,0 +1,4 @@
+# hand-written: a turn that never ends.
+{"type":"step-start","sessionID":"ses_h8","part":{"id":"prt_s","sessionID":"ses_h8","messageID":"msg_h8","type":"step-start"}}
+{"type":"text","sessionID":"ses_h8","part":{"id":"prt_8","sessionID":"ses_h8","messageID":"msg_h8","type":"text","text":"Stuck"}}
+#hold

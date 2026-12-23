@@ -76,15 +76,19 @@ func (m *Manager) recoverJailed(ctx context.Context, meta storage.VMMeta, bootID
 	switch {
 	case meta.QEMU == nil && meta.Stopped():
 		m.recoverStopped(meta)
-	case meta.QEMU == nil:
-		// Never launched, and no jail record can name it.
+	case meta.QEMU == nil && meta.StartedAtUnixMs == 0:
+		// Never launched, and no jail record can name it. A VM that was READY
+		// once recovers as FAILED below: its disk may hold the only copy of
+		// the user's data.
 		if err := m.store.RemoveVM(id); err != nil {
 			m.log.Warn("node: remove never-launched vm", "sandbox", id, "error", err)
 		}
 	case !m.hasImage(meta.Image):
 		m.recoverFailed(meta, fmt.Sprintf("image %q is not installed", meta.Image))
-	case meta.StoppedAtUnixMs > 0:
-		m.recoverStoppedAfterInterrupt(meta, "node restarted during a start")
+	case meta.StoppedAtUnixMs > 0 || meta.Saving != nil:
+		// A save in flight stops plainly, refused "save_failed"
+		// (settleStoppedMemory).
+		m.recoverStoppedAfterInterrupt(meta, "node restarted during a start or a save")
 	default:
 		m.recoverFailed(meta, "node restarted: the VM process is gone")
 	}
@@ -153,7 +157,11 @@ func (m *Manager) verifyJailed(ctx context.Context, pinned *pinnedProc, meta sto
 		return nil, errors.New("argv differs from the launched argv")
 	}
 	argv := strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")
-	if err := jailedArgvIdentity(argv, meta, m.cfg.JailBinary); err != nil {
+	_, lazyRestore, err := m.store.ReadLazyState(meta.SandboxID)
+	if err != nil {
+		return nil, fmt.Errorf("lazy restore state: %w", err)
+	}
+	if err := jailedArgvIdentity(argv, meta, m.cfg.JailBinary, lazyRestore); err != nil {
 		return nil, err
 	}
 	// The QMP proof below is bound to the control directory these pins
@@ -171,12 +179,54 @@ func (m *Manager) verifyJailed(ctx context.Context, pinned *pinnedProc, meta sto
 // grammar (jailer.ValidateArgv: every option form, the fixed descriptor
 // graph, the read-only base linked as the overlay's backing, the disabled NIC
 // option ROM, no duplicate, unknown or positional argument), in addition to
-// the exact digest, and requires the trusted binary as argv0.
-func jailedArgvIdentity(argv []string, meta storage.VMMeta, binary string) error {
+// the exact digest, and requires the trusted binary as argv0. A lazy restore
+// (lazyRestore: the VM has lazy.json) may also carry the lazy layer
+// (jailer.ValidateLazyArgv): the argv was fixed at its launch, which may
+// predate the hydration.
+func jailedArgvIdentity(argv []string, meta storage.VMMeta, binary string, lazyRestore bool) error {
 	if len(argv) == 0 || argv[0] != binary {
 		return fmt.Errorf("argv0 is not the trusted QEMU %s", binary)
 	}
-	return jailer.ValidateArgv(meta.SandboxID, argv[1:], jailDisks())
+	// The argv must carry the machine type recorded with the launch intent
+	// (meta.Machine); a record without one is a VM launched with the q35 alias.
+	// The bare alias recorded by a node without a resolved type is the same.
+	machine := meta.Machine
+	if machine == qemu.DefaultMachine {
+		machine = ""
+	}
+	if meta.Machine == "" && meta.RestoredFrom == "" {
+		// No machine and no boot history: a VM launched before the machine
+		// was recorded (the alias, below), or a manifest an older node
+		// rewrote, dropping the fields it does not know. The argv then
+		// carries the versioned machine of its launch; the digest checked
+		// before this proves it is exactly the argv this node launched, so
+		// that machine is the one to check the rest of it against.
+		// recoveredMachine records it again on adoption.
+		machine = recoveredMachine(argv)
+	}
+	if meta.RestoredFrom == storage.RestoredMemory {
+		// A memory resume's launch carries "-incoming defer" (the same
+		// manifest write records RestoredMemory and its launch intent).
+		return jailer.ValidateResumeArgvMachine(meta.SandboxID, argv[1:], jailDisks(), machine)
+	}
+	err := jailer.ValidateArgvMachine(meta.SandboxID, argv[1:], jailDisks(), machine)
+	if err != nil && lazyRestore {
+		if lerr := jailer.ValidateLazyArgvMachine(meta.SandboxID, argv[1:], jailDisks(), machine); lerr == nil {
+			return nil
+		}
+	}
+	return err
+}
+
+// recoveredMachine is the versioned machine type an argv was launched with
+// ("-machine <type>,accel=kvm"), or "" for the q35 alias, any other value, or
+// none. It only reads the argv: jailer.ValidateArgvMachine is what proves it.
+func recoveredMachine(argv []string) string {
+	machine, ok := strings.CutSuffix(argAfter(argv, "-machine"), ",accel=kvm")
+	if !ok || !jailer.ValidMachine(machine) {
+		return ""
+	}
+	return machine
 }
 
 // jailDisks are the disk descriptor names of buildJailSpec, oldest first.
@@ -247,6 +297,21 @@ func (m *Manager) adoptJailed(ctx context.Context, meta storage.VMMeta, pinned *
 			client.Close()
 			m.recoverUnresolvedJail(meta, "cannot record recovered process identity: "+err.Error(), rec.Ref(), pinned)
 			return nil
+		}
+	}
+	if meta.Machine == "" {
+		// A manifest an older node rewrote lost the machine of the live
+		// boot: verifyJailed proved it from the launched argv. Record it
+		// again, which also makes the manifest unreadable to an older node
+		// once more (storage: manifestSchemaLive).
+		if machine := recoveredMachine(pinned.info.argv); machine != "" {
+			if err := m.store.CommitRecoveredMachine(id, machine); err != nil {
+				client.Close()
+				m.recoverUnresolvedJail(meta, "cannot record the recovered machine type: "+err.Error(), rec.Ref(), pinned)
+				return nil
+			}
+			meta.Machine = machine
+			m.log.Warn("node: recovered the machine type an older node dropped from the vm record", "sandbox", id, "machine", machine)
 		}
 	}
 	m.adoptRef(ctx, meta, pinned, client, rec.Ref())

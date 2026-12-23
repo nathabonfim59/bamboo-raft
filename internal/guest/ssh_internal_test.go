@@ -453,6 +453,18 @@ func (f *sshFakeOps) moveFile(context.Context, string, string, bool) (*nodev1.Mo
 	panic("unexpected moveFile")
 }
 
+func (f *sshFakeOps) searchFiles(context.Context, string, string) (*nodev1.SearchFilesResponse, error) {
+	panic("unexpected searchFiles")
+}
+
+func (f *sshFakeOps) findInFiles(context.Context, string, string, bool) (*nodev1.FindInFilesResponse, error) {
+	panic("unexpected findInFiles")
+}
+
+func (f *sshFakeOps) replaceInFiles(context.Context, []string, string, string) (*nodev1.ReplaceInFilesResponse, error) {
+	panic("unexpected replaceInFiles")
+}
+
 // sshFakeUpload records the write/commit/abort calls a test triggers.
 type sshFakeUpload struct {
 	writeErr  error
@@ -726,6 +738,18 @@ func (o *sshGateOps) listFiles(context.Context, string, uint32) (*nodev1.ListFil
 
 func (o *sshGateOps) deleteFile(context.Context, string, bool) (*nodev1.DeleteFileResponse, error) {
 	panic("unexpected deleteFile")
+}
+
+func (o *sshGateOps) searchFiles(context.Context, string, string) (*nodev1.SearchFilesResponse, error) {
+	panic("unexpected searchFiles")
+}
+
+func (o *sshGateOps) findInFiles(context.Context, string, string, bool) (*nodev1.FindInFilesResponse, error) {
+	panic("unexpected findInFiles")
+}
+
+func (o *sshGateOps) replaceInFiles(context.Context, []string, string, string) (*nodev1.ReplaceInFilesResponse, error) {
+	panic("unexpected replaceInFiles")
 }
 
 func (o *sshGateOps) moveFile(context.Context, string, string, bool) (*nodev1.MoveFileResponse, error) {

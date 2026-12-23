@@ -495,6 +495,7 @@ func m2exitErrorCode(t *testing.T, response runResponse) string {
 // node-a returns its copy is deleted and the API never shows a second
 // sandbox.
 func TestRunPhase2NodeLoss(t *testing.T) {
+	t.Parallel() // mostly waits for the node-loss grace
 	m2exitEach(t, func(t *testing.T, store objstore.Store) {
 		e := m2exitStart(t, store, m2exitNodeLostSeconds)
 		a := e.nodes[m2exitNodeA]
@@ -689,7 +690,7 @@ func TestRunPhase2ShareCode(t *testing.T) {
 }
 
 // TestRunPhase2Recover: a ready sandbox whose guest does not answer is
-// power-cycled once by recover (200 recovering), records sandbox.recovered and
+// power-cycled once by recover (200 recovering), records recover.reset and
 // is ready again with its disk intact.
 func TestRunPhase2Recover(t *testing.T) {
 	m2exitEach(t, func(t *testing.T, store objstore.Store) {
@@ -711,16 +712,16 @@ func TestRunPhase2Recover(t *testing.T) {
 			t.Fatalf("recover response = %+v (err %v), want sandbox.recovering/recovering", body, err)
 		}
 
-		e.waitFor(m2exitWait, "sandbox.recovered", func() bool {
+		e.waitFor(m2exitWait, "recover.reset", func() bool {
 			events, err := e.store.SandboxEvents(t.Context(), e.account.ID, id, 100)
 			if err != nil {
 				return false
 			}
 			for _, ev := range events {
 				switch ev.Type {
-				case "sandbox.recover_failed":
+				case "recover.reset_failed":
 					t.Fatalf("recover failed: %s", ev.Data)
-				case "sandbox.recovered":
+				case "recover.reset":
 					return true
 				}
 			}

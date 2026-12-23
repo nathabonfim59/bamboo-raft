@@ -40,7 +40,7 @@ func TestStoreJailedIntentCanceledDuringPublish(t *testing.T) {
 		return nil
 	})
 	attempt := uuid.NewV7().String()
-	err := s.WriteJailedLaunchIntent(ctx, storageJailID, attempt, strings.Repeat("ab", 32))
+	err := s.WriteJailedLaunchIntent(ctx, storageJailID, attempt, strings.Repeat("ab", 32), "")
 	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrIntentPublished) {
 		t.Fatalf("intent canceled during publish = %v; want Canceled and ErrIntentPublished", err)
 	}

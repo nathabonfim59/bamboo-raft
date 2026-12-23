@@ -68,7 +68,10 @@ func (s *Service) Exec(req *guestv1.ExecRequest, stream grpc.ServerStreamingServ
 		defer cancel()
 	}
 
-	envList := s.commandEnvList(req.GetEnv())
+	envList, err := s.commandEnvList(req.GetEnv())
+	if err != nil {
+		return err
+	}
 	cred, err := s.credential()
 	if err != nil {
 		return status.Errorf(codes.Internal, "credential: %v", err)
@@ -84,10 +87,10 @@ func (s *Service) Exec(req *guestv1.ExecRequest, stream grpc.ServerStreamingServ
 	// symlink afterwards.
 	cmd.Dir = "/proc/self/fd/" + strconv.Itoa(int(dirFile.Fd()))
 	cmd.Env = envList
-	cmd.SysProcAttr = &syscall.SysProcAttr{
+	cmd.SysProcAttr = s.commandAttr(&syscall.SysProcAttr{
 		Setpgid:    true,
 		Credential: cred,
-	}
+	})
 	// The whole process group dies on timeout or cancellation, and Wait
 	// still returns (closing the pipes) if an escaped descendant holds
 	// them past WaitDelay.
@@ -108,7 +111,7 @@ func (s *Service) Exec(req *guestv1.ExecRequest, stream grpc.ServerStreamingServ
 	}}
 
 	if err := cmd.Start(); err != nil {
-		return status.Errorf(codes.Internal, "start: %v", err)
+		return startError(err)
 	}
 	pgid := cmd.Process.Pid
 	killGroup := func() { syscall.Kill(-pgid, syscall.SIGKILL) }
@@ -215,18 +218,36 @@ func (s *Service) openWorkdir(wd string) (dirFile *os.File, canonical string, er
 	return dirFile, canonical, nil
 }
 
-// commandEnvList merges a request's environment over the base exec
-// environment, keys sorted. HOME is protected: requests cannot move the
+// commandEnvList merges the sandbox environment in force (ApplyEnvironment)
+// and then a request's environment over the base exec environment, keys
+// sorted. HOME is protected: requests cannot move the
 // confined home, and no value changes the effective uid.
-func (s *Service) commandEnvList(env map[string]string) []string {
+func (s *Service) commandEnvList(env map[string]string) ([]string, error) {
 	merged := s.baseExecEnv()
+	applied, err := s.environ.variables()
+	if err != nil {
+		return nil, err
+	}
+	for _, kv := range applied {
+		name, value, _ := strings.Cut(kv, "=")
+		merged[name] = value
+	}
 	maps.Copy(merged, env)
 	merged["HOME"] = s.homeDir
 	list := make([]string, 0, len(merged))
 	for _, k := range slices.Sorted(maps.Keys(merged)) {
 		list = append(list, k+"="+merged[k])
 	}
-	return list
+	return list, nil
+}
+
+// startError is the status of a command that did not start. It quotes neither
+// the command nor its environment.
+func startError(err error) error {
+	if errors.Is(err, syscall.E2BIG) {
+		return status.Error(codes.InvalidArgument, "start: the command and its environment are too large together")
+	}
+	return status.Errorf(codes.Internal, "start: %v", err)
 }
 
 // streamWriter turns exec's output copies into channel sends, cloning

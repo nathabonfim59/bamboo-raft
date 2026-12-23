@@ -1,0 +1,57 @@
+#!/bin/sh
+# bbraft-desktop: the on-demand guest desktop behind the platform's desktop
+# route (D14). Ports 6080 (noVNC, the port EnsureDesktop reports) and 5901
+# (VNC) are guest loopback only; the platform's edge gate is the
+# authentication, so x11vnc runs -nopw and everything binds to 127.0.0.1.
+set -eu
+
+pids=
+cleanup() {
+	# shellcheck disable=SC2086 # $pids is a list: word splitting is intended.
+	[ -z "$pids" ] || kill $pids 2>/dev/null || :
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# A crashed run leaves /tmp/.X0-lock and /tmp/.X11-unix/X0 behind and the
+# next Xvfb refuses :0 as "server already active". Remove both only when
+# the lock is stale: unreadable, non-numeric, or naming a dead pid.
+if [ -e /tmp/.X0-lock ] || [ -e /tmp/.X11-unix/X0 ]; then
+	lockpid=$(tr -d '[:space:]' </tmp/.X0-lock 2>/dev/null || true)
+	case "$lockpid" in
+	'' | *[!0-9]*) stale=1 ;;
+	*) if kill -0 "$lockpid" 2>/dev/null; then stale=0; else stale=1; fi ;;
+	esac
+	if [ "$stale" = 1 ]; then
+		rm -f /tmp/.X0-lock /tmp/.X11-unix/X0
+	else
+		echo "bbraft-desktop: display :0 is locked by live pid $lockpid" >&2
+		exit 1
+	fi
+fi
+
+Xvfb :0 -screen 0 1920x1080x24 -nolisten tcp &
+pids="$pids $!"
+
+# The window manager, terminal and VNC server all need the X socket: wait
+# for it, bounded at 10 s so a dead Xvfb fails the unit instead of hanging.
+tries=0
+while [ ! -S /tmp/.X11-unix/X0 ]; do
+	tries=$((tries + 1))
+	if [ "$tries" -gt 100 ]; then
+		echo "bbraft-desktop: Xvfb did not create /tmp/.X11-unix/X0 in 10s" >&2
+		exit 1
+	fi
+	sleep 0.1
+done
+
+DISPLAY=:0 openbox &
+pids="$pids $!"
+DISPLAY=:0 xterm &
+pids="$pids $!"
+x11vnc -display :0 -localhost -rfbport 5901 -forever -shared -nopw -quiet &
+pids="$pids $!"
+
+# exec keeps websockify in this process group as the unit's main process;
+# exits before this point still run the trap above and kill the children.
+exec websockify --web /usr/share/novnc 127.0.0.1:6080 127.0.0.1:5901

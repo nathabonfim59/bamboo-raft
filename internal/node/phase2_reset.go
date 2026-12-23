@@ -63,6 +63,10 @@ func (m *Manager) ResetVM(ctx context.Context, req *nodev1.ResetVMRequest) (*nod
 	// rechecks the record under the gate; a delete that won that race leaves
 	// no record to reset.
 	m.mu.Lock()
+	if m.work.fenced(v.id) {
+		m.mu.Unlock()
+		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", v.id)
+	}
 	m.creating[v.id]++
 	m.mu.Unlock()
 	defer m.createDone(v.id)
@@ -110,7 +114,7 @@ func (m *Manager) claimReset(v *vm) (gen uint64, err error) {
 	prev := v.state
 	bootCtx, cancel := context.WithCancel(m.ctx)
 	done := make(chan struct{})
-	v.state = nodev1.VMState_VM_STATE_BOOTING
+	v.setStateLocked(nodev1.VMState_VM_STATE_BOOTING, errSessionReset)
 	v.bootDone = done
 	v.bootErr = nil
 	v.bootCancel = cancel
@@ -134,9 +138,14 @@ func (m *Manager) resetWorker(ctx context.Context, v *vm, gen uint64, prev nodev
 			// No failure to publish: READY was published by runReset, or the
 			// record went back to the state it had.
 			v.bootErr = nil
+		case v.meta.FencedAtUnixMs != 0:
+			// The node's self-fence is stopping this VM (fence.go): it
+			// settles the record STOPPED with its fence mark. Publishing
+			// FAILED here would race that settlement into the wrong state.
+			v.bootErr = nil
 		case v.state == nodev1.VMState_VM_STATE_BOOTING:
 			v.bootErr = err
-			v.state = nodev1.VMState_VM_STATE_FAILED
+			v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 			v.errMsg = "reset did not complete: " + errorText(err)
 		}
 	}
@@ -194,7 +203,7 @@ func (m *Manager) runReset(ctx context.Context, v *vm, gen uint64, prev nodev1.V
 	if proc != nil && !procDone(proc) {
 		// The reset kills the guest agent with the machine: this connection
 		// cannot serve anything from here on.
-		v.conn, v.client = nil, nil
+		v.detachGuestLocked(errSessionReset)
 	}
 	v.mu.Unlock()
 	if conn != nil {
@@ -210,7 +219,14 @@ func (m *Manager) runReset(ctx context.Context, v *vm, gen uint64, prev nodev1.V
 	// on, success or failure, as long as QEMU is alive.
 	defer m.restoreRebootShutdown(proc, qmpClient, v.id)
 
-	if err := qemu.Reset(ctx, qmpClient, v.id); err != nil {
+	// An ApplyEnvironment of the session that just ended must be over before
+	// the machine loses its RAM: it cannot then open the ingress of the boot
+	// that follows.
+	m.envBarrier(ctx, v)
+	err := qemu.Reset(ctx, qmpClient, v.id)
+	// Also after an error: the machine may have been reset all the same.
+	m.endCommands(m.commandsOf(v), nodev1.CommandStatus_COMMAND_STATUS_LOST)
+	if err != nil {
 		return fmt.Errorf("reset: %w", err)
 	}
 	// The machine is reset: let a delete through, and let the rest of this
@@ -232,10 +248,13 @@ func (m *Manager) runReset(ctx context.Context, v *vm, gen uint64, prev nodev1.V
 	v.conn, v.client = guestConn, guest
 	v.mu.Unlock()
 
-	if err := m.pingGuest(ctx, guest); err != nil {
+	// The revision is 0 by contract after a reset, whatever the Ping says:
+	// system_reset is asynchronous in QEMU, so the agent from before the reset
+	// can still answer this Ping, with the revision it had.
+	if _, err := m.pingGuest(ctx, guest); err != nil {
 		v.mu.Lock()
 		if v.conn == guestConn {
-			v.conn, v.client = nil, nil
+			v.detachGuestLocked(errSessionFailed)
 		}
 		v.mu.Unlock()
 		guestConn.Close()
@@ -250,12 +269,14 @@ func (m *Manager) runReset(ctx context.Context, v *vm, gen uint64, prev nodev1.V
 	}
 	// The durable ready metadata is written before READY is published: a
 	// record that reads READY must survive a node restart.
-	if err := m.store.CommitReady(v.id, now); err != nil {
+	hydratedAt, err := m.store.CommitReady(v.id, now)
+	if err != nil {
 		v.mu.Unlock()
 		return fmt.Errorf("record ready metadata: %w", err)
 	}
 	v.state = nodev1.VMState_VM_STATE_READY
-	v.readyCommitted(now)
+	m.startSessionWorkLocked(v.enterReadyLocked(m.ctx, 0))
+	v.readyCommitted(now, hydratedAt)
 	v.errMsg = ""
 	v.mu.Unlock()
 	m.log.Info("node: vm reset", "sandbox", v.id, "started_at_unix_ms", now)
@@ -269,7 +290,14 @@ func (m *Manager) runReset(ctx context.Context, v *vm, gen uint64, prev nodev1.V
 func (m *Manager) abortReset(v *vm, gen uint64, prev nodev1.VMState, cause error) error {
 	v.mu.Lock()
 	if v.bootGen == gen && !v.deleting {
-		v.state = prev
+		// The guest was never touched: a READY record keeps its connection
+		// and gets a new session for it.
+		if prev == nodev1.VMState_VM_STATE_READY {
+			v.state = nodev1.VMState_VM_STATE_READY
+			m.startSessionWorkLocked(v.rearmReadyLocked(m.ctx))
+		} else {
+			v.setStateLocked(prev, errSessionReset)
+		}
 	}
 	v.mu.Unlock()
 	return fmt.Errorf("%w: %v", errResetAborted, cause)

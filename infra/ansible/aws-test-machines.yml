@@ -1,0 +1,77 @@
+# SSM access for throwaway EC2 test machines, in the AWS account the aws CLI is
+# signed in to (`aws login`). `make configure` installs the CLI and the plugin
+# that opens the sessions. Everything the playbook creates is free and lives in
+# one CloudFormation stack.
+#
+#   ansible-playbook aws-test-machines.yml                          # set up, or update
+#   ansible-playbook aws-test-machines.yml -e aws_test_state=absent # remove
+#
+# It also creates a monthly budget of aws_test_budget_usd for the whole account.
+# The budget never stops a machine. With -e aws_test_budget_email=ADDRESS AWS
+# sends a mail at 50% and at 100%; later runs without it keep the address.
+#
+# It starts no machine. One that uses the profile and the group is reached with
+#   aws ssm start-session --target <instance id>
+---
+- name: SSM access for throwaway test machines
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    aws_test_state: present
+    aws_test_region: us-east-1
+    aws_test_stack: bbraft-test-machines
+    aws_test_profile: bbraft-test-ssm
+    aws_test_group: tm-aws
+    aws_test_budget_usd: 70
+    aws_test_budget_email: ""
+  environment:
+    AWS_PAGER: ""
+    AWS_REGION: "{{ aws_test_region }}"
+  tasks:
+    - name: Check the requested state
+      ansible.builtin.assert:
+        that: aws_test_state in ['present', 'absent']
+        fail_msg: aws_test_state is present or absent
+
+    - name: Check that the aws CLI is signed in
+      ansible.builtin.command: aws sts get-caller-identity --query UserId --output text
+      changed_when: false
+      no_log: true
+
+    - name: Apply the stack
+      when: aws_test_state == 'present'
+      ansible.builtin.command:
+        argv: >-
+          {{ aws_test_deploy_args + (["BudgetEmail=" ~ aws_test_budget_email] if aws_test_budget_email else []) }}
+      vars:
+        aws_test_deploy_args:
+          - aws
+          - cloudformation
+          - deploy
+          - "--stack-name={{ aws_test_stack }}"
+          - "--template-file={{ playbook_dir }}/files/aws-test-machines.yml"
+          - --capabilities=CAPABILITY_NAMED_IAM
+          - --no-fail-on-empty-changeset
+          - --parameter-overrides
+          - "ProfileName={{ aws_test_profile }}"
+          - "GroupName={{ aws_test_group }}"
+          - "BudgetUSD={{ aws_test_budget_usd }}"
+      register: aws_test_deploy
+      changed_when: "'No changes to deploy' not in aws_test_deploy.stdout + aws_test_deploy.stderr"
+
+    - name: Find the stack to remove
+      when: aws_test_state == 'absent'
+      ansible.builtin.command: aws cloudformation describe-stacks --stack-name {{ aws_test_stack }} --query Stacks[0].StackStatus --output text
+      register: aws_test_found
+      changed_when: false
+      failed_when: aws_test_found.rc != 0 and 'does not exist' not in aws_test_found.stderr
+
+    - name: Remove the stack
+      when: aws_test_state == 'absent' and aws_test_found.rc == 0
+      ansible.builtin.shell: |
+        aws cloudformation delete-stack --stack-name "$STACK" &&
+        aws cloudformation wait stack-delete-complete --stack-name "$STACK"
+      environment:
+        STACK: "{{ aws_test_stack }}"
+      changed_when: true

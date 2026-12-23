@@ -1,0 +1,5 @@
+# hand-written: the process exits at once; a descendant writes three more events to the pipe, a second apart.
+{"type":"step_start","sessionID":"ses_late","part":{"id":"prt_s","messageID":"msg_first","type":"step-start"}}
+{"type":"text","sessionID":"ses_late","part":{"id":"prt_first","messageID":"msg_first","type":"text","text":"First"}}
+{"type":"step_finish","sessionID":"ses_late","part":{"id":"prt_f","messageID":"msg_first","type":"step-finish","reason":"stop"}}
+#late-child

@@ -297,7 +297,7 @@ func TestRunToolAndVMShareOneIndex(t *testing.T) {
 		overlay := vm.descriptor(vm.Disks[len(vm.Disks)-1])
 		tool := jailerToolSpec("/usr/bin/sleep", overlay)
 		jailerToolAccess(&tool, AccessOwnerRW)
-		tool.Timeout = 200 * time.Millisecond
+		tool.Timeout = 3 * time.Second // it counts from before the launch
 		if _, err := m.RunTool(t.Context(), tool); !errors.Is(err, ErrToolRetained) {
 			t.Fatalf("RunTool = %v, want ErrToolRetained", err)
 		}

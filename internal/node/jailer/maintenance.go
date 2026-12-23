@@ -21,7 +21,8 @@ import (
 //	-m <n>M   -smp <n>
 //	-kernel /proc/self/fd/<kernel>        -initrd /proc/self/fd/<initrd>
 //	-append <guest kernel command line>   optional (never booted)
-//	-blockdev (one per Disks entry, exactly as for a VM)
+//	-blockdev (one per Disks entry, exactly as for a VM; with
+//	          LaunchSpec.Lazy the one extra lazy node, exactly as for a VM)
 //	-chardev file,id=serial0,path=/serial.log,append=on
 //	-serial chardev:serial0
 //	-qmp unix:/control/qmp.sock,server=on,wait=off
@@ -92,6 +93,17 @@ func (s LaunchSpec) validateMaintenanceFiles() error {
 // quits it. It never accepts a VM argv, and ValidateArgv never accepts a
 // maintenance argv.
 func ValidateMaintenanceArgv(sandboxID string, args []string, disks []string) error {
+	return validateRecoveredMaintenanceArgv(sandboxID, args, disks, false)
+}
+
+// ValidateLazyMaintenanceArgv is ValidateMaintenanceArgv for a maintenance
+// launch with LaunchSpec.Lazy: the argv must carry the one lazy -blockdev
+// before the overlay, and ValidateMaintenanceArgv refuses it.
+func ValidateLazyMaintenanceArgv(sandboxID string, args []string, disks []string) error {
+	return validateRecoveredMaintenanceArgv(sandboxID, args, disks, true)
+}
+
+func validateRecoveredMaintenanceArgv(sandboxID string, args []string, disks []string, lazy bool) error {
 	if len(disks) == 0 {
 		return errors.New("jailer: disk chain is empty")
 	}
@@ -99,7 +111,7 @@ func ValidateMaintenanceArgv(sandboxID string, args []string, disks []string) er
 	for _, name := range disks {
 		files = append(files, Descriptor{Name: name})
 	}
-	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks, Maintenance: true}
+	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks, Maintenance: true, Lazy: lazy}
 	qcow := make([]bool, len(disks))
 	for i := range qcow {
 		qcow[i] = true

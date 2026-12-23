@@ -37,10 +37,26 @@ func (h *commandsHandler) serveDetached(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	// A sandbox without history keeps a row for status by process id, but
+	// not the command text, and nothing is captured. The row has the cwd: the
+	// status answers it when the node reports none that can be shown.
+	capture, apiErr := h.captureDecision(r.Context(), owner, target.NodeID, sandboxID)
+	if apiErr != nil {
+		if r.Context().Err() == nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
+	}
+	recordedCommand := ""
+	if capture.monitoring {
+		recordedCommand = request.Command
+	}
 	record, err := h.store.AllocateCommand(r.Context(), owner, db.AllocateCommandParams{
 		SandboxID: sandboxID,
-		Command:   request.Command,
+		Command:   recordedCommand,
 		Cwd:       request.Cwd,
+		Captured:  capture.captured,
+		NodeID:    target.NodeID,
 	})
 	if err != nil {
 		if r.Context().Err() != nil {
@@ -74,6 +90,13 @@ func (h *commandsHandler) serveDetached(w http.ResponseWriter, r *http.Request, 
 		ProcessId: record.ProcessID,
 		Command:   request.Command,
 		Cwd:       cwdOf(request),
+		Env:       target.Env,
+	}
+	if capture.captured {
+		// Both ids stay the same on the one retry: the node answers the
+		// same process for the same (process id, command id).
+		startRequest.CommandId = record.CommandID
+		startRequest.Capture = &nodev1.Capture{Enabled: true}
 	}
 	process, ambiguous, err := h.startProcess(r.Context(), client, startRequest)
 	if err != nil {
@@ -133,10 +156,10 @@ func (h *commandsHandler) serveDetached(w http.ResponseWriter, r *http.Request, 
 		ProcessID:   record.ProcessID,
 		PID:         process.Pid,
 		Command:     request.Command,
-		Cwd:         process.Cwd,
+		Cwd:         nodePath(process.GetCwd()),
 		StartedAt:   time.UnixMilli(process.StartedAtUnixMs).UTC(),
-		LogPath:     process.LogPath,
-		ErrLogPath:  process.ErrLogPath,
+		LogPath:     nodePath(process.LogPath),
+		ErrLogPath:  nodePath(process.ErrLogPath),
 	})
 }
 
@@ -178,6 +201,8 @@ func (h *commandsHandler) writeCommandAllocationError(w http.ResponseWriter, r *
 		apierr.WriteError(w, r, commandNotFound())
 	case errors.Is(err, db.ErrInvalidState):
 		apierr.WriteError(w, r, commandNotReady(state))
+	case errors.Is(err, db.ErrSandboxMoved):
+		apierr.WriteError(w, r, commandStarting("")) // nothing was started: a repeat finds it
 	case errors.Is(err, db.ErrCommandIDExhausted):
 		apierr.WriteError(w, r, commandProcessIDsExhausted())
 	case errors.Is(err, db.ErrInvalidCommand):

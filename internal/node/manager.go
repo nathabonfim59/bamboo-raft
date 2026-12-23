@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -25,6 +26,7 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/ids"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/chunkcache"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/jailer"
+	"github.com/nathabonfim59/bamboo-raft/internal/node/memhelper"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/qemu"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/qmp"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/storage"
@@ -44,6 +46,27 @@ const (
 	DefaultSnapshotCleanupTimeout = 30 * time.Second
 	// DefaultSnapshotFreeFloor is Config.SnapshotFreeFloor's default.
 	DefaultSnapshotFreeFloor = 2 << 30
+)
+
+// Phase 3 defaults (Config.PortStreamsPerVM, PortStreams, PortMark,
+// HealthInterval) and their bounds.
+const (
+	// DefaultPortStreamsPerVM is the open OpenPort streams allowed per VM.
+	DefaultPortStreamsPerVM uint32 = 256
+	// MaxPortStreamsPerVM bounds Config.PortStreamsPerVM.
+	MaxPortStreamsPerVM uint32 = 65535
+	// DefaultPortStreams is the open OpenPort streams allowed per node.
+	DefaultPortStreams uint32 = 4096
+	// MaxPortStreams bounds Config.PortStreams.
+	MaxPortStreams uint32 = math.MaxInt32
+	// DefaultPortMark is the SO_MARK (and conntrack mark) of the node's own
+	// connections to guest addresses.
+	DefaultPortMark uint32 = 0x6262
+	// DefaultHealthInterval is the period of the per-VM health probe.
+	DefaultHealthInterval = 15 * time.Second
+	// MinHealthInterval and MaxHealthInterval bound Config.HealthInterval.
+	MinHealthInterval = time.Second
+	MaxHealthInterval = 5 * time.Minute
 )
 
 // DefaultMinCID and DefaultMaxCID bound vsock CIDs. 0..2 are reserved by the
@@ -70,6 +93,11 @@ type Config struct {
 	// QemuVersion is reported in Info. Empty means detect it from the
 	// binary (best effort).
 	QemuVersion string
+	// Machine is the versioned QEMU machine type ("pc-q35-10.0") every guest
+	// boot uses and records: what the q35 alias meant on this node's QEMU when
+	// it started (qemu.QueryQ35Machine). Empty boots the q35 alias, for tests
+	// and the dev fallback only; the node command always sets it.
+	Machine string
 	// CPUModel is the fixed named CPU model passed to QEMU. Empty uses
 	// qemu.DefaultCPUModel.
 	CPUModel string
@@ -111,12 +139,32 @@ type Config struct {
 	// first VM's QEMU and caches the result. Anything missing turns Phase 2
 	// off with FAILED_PRECONDITION and VMs run without dirty bitmaps.
 	Phase2 *qemu.Phase2Support
+	// LazyFetchParallel is how many background chunk fetches one lazy
+	// restore runs at once (-node.lazy-fetch-parallel). Zero uses
+	// DefaultLazyFetchParallel.
+	LazyFetchParallel int
+	// LazyFetchTimeout bounds a lazy restore's retries of one chunk the guest
+	// waits for, from its first failure; past it the VM fails (D11). Zero
+	// uses DefaultLazyFetchTimeout.
+	LazyFetchTimeout time.Duration
+	// ReadOrderWindow is how long a lazy restore records the guest's first
+	// reads after its first cont before the stream starts (D6). Zero
+	// records nothing and streams at once; the command's default is
+	// DefaultReadOrderWindow.
+	ReadOrderWindow time.Duration
+	// LazyReconnectSeconds is QEMU's reconnect-delay on the lazy layer's NBD
+	// connection (D17). Zero uses DefaultLazyReconnectSeconds.
+	LazyReconnectSeconds uint32
 	// ChunkCacheBytes caps the local chunk cache under DataDir, in bytes.
 	// Zero disables the cache (restores read every chunk from the store).
 	// The cache lives under <DataDir>/chunks when a Store is configured.
 	ChunkCacheBytes int64
-	// BootTimeout bounds one boot from CreateVM until the guest answers
-	// Ping. Zero uses DefaultBootTimeout.
+	// BootTimeout bounds one boot from CreateVM or StartVM until the guest
+	// answers Ping. The steps as long as the disk is large (a local
+	// snapshot copy, an eager restore, a start waiting for a stopped-disk
+	// snapshot to finish) are not counted: it starts again after them. An
+	// expired boot fails with DEADLINE_EXCEEDED. Zero uses
+	// DefaultBootTimeout.
 	BootTimeout time.Duration
 	// SnapshotLease is the explicit guest freeze lease. Zero uses two minutes.
 	SnapshotLease time.Duration
@@ -128,6 +176,13 @@ type Config struct {
 	// the snapshot aborts, so the growing fleece image never fills the
 	// node. Zero uses DefaultSnapshotFreeFloor.
 	SnapshotFreeFloor uint64
+	// SelfFenceSeconds is the self-fence bound (D12): 0 turns the fence off,
+	// otherwise the node stops every running VM after this many seconds
+	// without a healthy server link. Valid values are 0 or
+	// MinSelfFenceSeconds..MaxSelfFenceSeconds; New rejects the rest. The
+	// command's default is 0; the bbraft_node role sets 60 with an object
+	// store.
+	SelfFenceSeconds uint32
 	// Network manages per-VM networking (TAP allocation, isolation rules,
 	// SSH ingress). It is borrowed, never closed by the manager: the command
 	// that constructs it owns its lifetime. nil selects the explicit dev/test
@@ -139,6 +194,34 @@ type Config struct {
 	// accepted only while our own jobs run). It cannot be combined with
 	// Network, and production roles never set it.
 	AllowUserNetworking bool
+	// PortStreamsPerVM caps the open OpenPort streams of one VM
+	// (RESOURCE_EXHAUSTED above it). Zero uses DefaultPortStreamsPerVM;
+	// at most MaxPortStreamsPerVM.
+	PortStreamsPerVM uint32
+	// PortStreams caps the open OpenPort streams of the whole node. Zero
+	// uses DefaultPortStreams; it must be at least PortStreamsPerVM and at
+	// most MaxPortStreams.
+	PortStreams uint32
+	// PortMark is the SO_MARK the node sets on its own connections to guest
+	// addresses, so the nft rules admit exactly their replies. Zero uses
+	// DefaultPortMark.
+	PortMark uint32
+	// HealthInterval is the period of the per-VM health probe. Zero uses
+	// DefaultHealthInterval; otherwise MinHealthInterval..MaxHealthInterval.
+	HealthInterval time.Duration
+	// OutputJournalMax bounds the disk space of the command output the node
+	// keeps until the server collected it, in bytes; the journals' fixed cost
+	// comes on top, bounded at a quarter of it. Zero uses
+	// DefaultOutputJournalMax.
+	OutputJournalMax uint64
+	// OutputJournalMaxPerSandbox bounds one sandbox's share of it. Zero means
+	// a quarter; never above OutputJournalMax.
+	OutputJournalMaxPerSandbox uint64
+	// MemorySnapshotsMax bounds the disk space of the memory snapshots this
+	// node keeps, in bytes (Phase 5). Zero turns memory snapshots off
+	// (InfoResponse.memory_snapshots false).
+	MemorySnapshotsMax uint64
+
 	// Log receives structured diagnostics. Never guest data.
 	Log *slog.Logger
 	// Launcher starts QEMU. nil uses the real launcher.
@@ -187,9 +270,59 @@ type Config struct {
 	// snapshotOptions and snapshotNow are deterministic snapshot fault seams.
 	snapshotOptions storage.SnapshotOptions
 	snapshotNow     func() time.Time
+	// chunkOps makes the file operations of DropChunks fail; tests only.
+	chunkOps chunkcache.FileOps
+	// unconfirmedEvery and unconfirmedBound replace the period of the loop that
+	// ends detached journals whose start is never confirmed, and their age
+	// limit (output_restart.go); tests only. Zero uses the production values.
+	unconfirmedEvery time.Duration
+	unconfirmedBound time.Duration
+	// unansweredPutWait replaces unansweredPutWait (work.go); tests only. Zero
+	// uses the production value.
+	unansweredPutWait time.Duration
+	// eraseFault runs before each step of an erase's removal (erase.go);
+	// an error ends the erase there, as a crash would. Tests only; nil in
+	// production.
+	eraseFault func(step string) error
 	// afterSnapshotFreeze stages guest-agent restart after Freeze but before
 	// Pause in real KVM recovery tests.
 	afterSnapshotFreeze func(context.Context) error
+	// lazyQMP replaces the QMP connection a lazy restore's hydration drives;
+	// tests only.
+	lazyQMP func(VMProcess) lazyQMP
+	// lazyChown replaces the chown of an adopted jailed VM's lazy socket to
+	// its attempt uid (nil: sock.Chown(uid, uid), which needs root); tests
+	// only.
+	lazyChown func(sock *jailer.LazySocket, uid uint32) error
+	// lazyReopenWait replaces lazyReopenWait, how long an adoption waits for
+	// an io-error paused QEMU to open its export again; tests only.
+	lazyReopenWait time.Duration
+	// memoryRun replaces memhelper.Run, the memory helper (memory.go); tests
+	// only, nil in production.
+	memoryRun memoryRun
+	// memoryCaps replaces the read of /proc/self/status that initMemory's
+	// CAP_IPC_LOCK check takes; tests only. With memoryRun set and this nil
+	// there is no check: an in-process fake helper locks nothing.
+	memoryCaps func() (string, error)
+	// memoryFaults fails memory snapshot steps on demand (MemoryFaults); tests
+	// only, nil in production.
+	memoryFaults MemoryFaults
+	// memoryQMP replaces the QMP connection a save drives, memoryRSS the
+	// reader of QEMU's resident memory and memorySettle the RSS wait's
+	// bounds (memory_suspend.go); tests only.
+	memoryQMP    func(VMProcess) memoryQMP
+	memoryRSS    rssReader
+	memorySettle rssSettle
+	// memoryMutations remove a rule of D1 for the KVM kill tests' mutation
+	// runs (memory_resume.go); tests only, zero in production.
+	memoryMutations memoryMutations
+	// memoryProbe is told every gap between two steps of a suspend or a
+	// memory resume (memory_probe.go), for the KVM crash sweep; tests only,
+	// nil in production.
+	memoryProbe memoryProbe
+	// resumeGuestBound replaces the constant resumeGuestBound when positive;
+	// unit tests shorten it. Unexported: production keeps the constant.
+	resumeGuestBound time.Duration
 }
 
 // Manager implements nodev1.NodeServer. Its lifetime is independent of any
@@ -216,6 +349,9 @@ type Manager struct {
 	scanOwned bool
 	diskFree  func() (uint64, error)
 	now       func() time.Time
+	// portStreams counts the open OpenPort streams of every VM, bounded by
+	// Config.PortStreams.
+	portStreams atomic.Int64
 
 	// beforePersist is a test hook used to stage the watcher/Delete race. It
 	// runs while v.mu is held, immediately before a durable failure write.
@@ -242,6 +378,13 @@ type Manager struct {
 	// ownership recheck; tests only.
 	beforeWatchGate func(v *vm, proc VMProcess)
 	watchRetired    func(v *vm, proc VMProcess)
+	// afterGuestApply stages the window in an ApplyEnvironment between the
+	// guest call's return and the recording of its outcome; tests only.
+	afterGuestApply func(v *vm)
+	// beforeEnvOpen stages the window in an ApplyEnvironment between the
+	// guest's success and the check that its session is still live, with the
+	// VM's environment lock held; tests only.
+	beforeEnvOpen func(v *vm)
 	// afterReady fires after the terminal READY transition returns from
 	// runBoot, where a late ready-write used to race a concurrent stop;
 	// tests only.
@@ -275,12 +418,53 @@ type Manager struct {
 
 	// phase2 caches the Phase 2 QMP capability check (phase2_launch.go).
 	phase2 phase2Gate
+	// recent is the node-wide MRU of the manifest keys this node restored or
+	// wrote, reported in Info (D14, recent.go).
+	recent *recentManifests
 	// openCutDisk opens a snapshot cut's NBD export (openNBDDisk); tests
 	// inject an in-memory disk.
 	openCutDisk func(ctx context.Context, opts cutDiskOptions) (cutDisk, error)
 	// chunks is the local chunk cache restores read through; nil when no
 	// object store is configured.
 	chunks *chunkcache.Cache
+	// drops serves DropChunks, also without a store. nil only in tests that
+	// build a bare Manager.
+	drops *chunkDrops
+	// lazyQMP is Config.lazyQMP (phase2_lazy_vm.go).
+	lazyQMP func(VMProcess) lazyQMP
+	// lazyChown is Config.lazyChown (phase2_lazy_adopt.go).
+	lazyChown func(sock *jailer.LazySocket, uid uint32) error
+	// lazyReopenWait is Config.lazyReopenWait or lazyReopenWait.
+	lazyReopenWait time.Duration
+	// memRun is the memory helper: Config.memoryRun or memhelper.Run. It is
+	// set in one place, New.
+	memRun memoryRun
+	// memCaps reads the status initMemory checks for CAP_IPC_LOCK; nil: no
+	// check (a fake helper).
+	memCaps func() (string, error)
+	// memFaults is Config.memoryFaults: nil in production.
+	memFaults MemoryFaults
+	// memQMP, memRSS and memSettle are the save's seams (Config.memoryQMP,
+	// memoryRSS, memorySettle) or their production values.
+	memQMP    func(VMProcess) memoryQMP
+	memRSS    rssReader
+	memSettle rssSettle
+	// memMut is Config.memoryMutations: zero in production.
+	memMut memoryMutations
+	// memProbe is Config.memoryProbe: nil in production.
+	memProbe memoryProbe
+	// resumeBound bounds the dial and Resumed after a resume's cont
+	// (resumeGuestBound unless a test shortened it).
+	resumeBound time.Duration
+	// memKey is the node's memory key pair, nil when the node keeps no memory
+	// snapshots (memory.go). Set once in New.
+	memKey *memoryKey
+	// memMu guards memReserved: the bytes the saves in flight reserved
+	// (memory_budget.go). The check against the held snapshot bytes happens
+	// under it. Lock order: memMu, then mu, then a vm's mu; nothing takes memMu
+	// while holding mu or a vm's mu, and nothing does I/O under it.
+	memMu       sync.Mutex
+	memReserved uint64
 	// openRestoreDisk opens a restore's writable NBD export
 	// (openNBDRestoreDisk); tests inject a recording disk.
 	openRestoreDisk func(ctx context.Context, opts restoreDiskOptions) (restoreDisk, error)
@@ -288,12 +472,44 @@ type Manager struct {
 	// (fleeceAllocated); tests inject a size over the reservation.
 	fleeceUsage func(*os.File) (uint64, error)
 
+	// life is the context New got: the node process's. See stopping.
+	life   context.Context
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 	// drains tracks QMP event consumers. It is separate from wg because
 	// stopping a process (which closes its QMP client) is what ends them.
 	drains sync.WaitGroup
+	// workMu guards workClosed, which shutdown sets before wg.Wait so no
+	// per-session goroutine is added to wg after that (goSessionWork).
+	// workMu is a leaf lock, taken under vm.mu.
+	workMu     sync.Mutex
+	workClosed bool
+	// output is the capture of command output (output.go).
+	output outputs
+	// work is what can still write for each sandbox (work.go).
+	work sandboxWork
+	// eraseNames logs the names erases leave alone once.
+	eraseNames eraseNamesLog
+	// calls is the guest-call fan-in (guestcalls.go).
+	calls guestCalls
+	// callTimeout, callBackoff, callBackoffMax and callNow replace the
+	// guest-call timeout, the keeper's re-open backoff and the rate
+	// limit's clock (guestcalls.go); tests only, set before the first VM
+	// boots. Zero/nil use the production values.
+	callTimeout    time.Duration
+	callBackoff    time.Duration
+	callBackoffMax time.Duration
+	callNow        func() time.Time
+	// unconfirmedEvery and unconfirmedBound are Config's seams of the same
+	// names, resolved to their values.
+	unconfirmedEvery time.Duration
+	unconfirmedBound time.Duration
+	// healthTimeout and healthNow replace the bound of a health probe's steps
+	// and the clock probes are stamped with (health.go); tests only, set
+	// before the first VM boots. Zero/nil use the production values.
+	healthTimeout time.Duration
+	healthNow     func() time.Time
 
 	// recovery seams. They are explicit so restart reconciliation and the
 	// crash-window fault injection are testable without a real QEMU.
@@ -305,6 +521,9 @@ type Manager struct {
 	snapshots   map[string]storage.Snapshot
 	snapshotOps map[string]*snapshotOperation
 	quarantined map[string]struct{}
+	// stageClaims are the snapshot stages erases are removing, by key
+	// (eraseStages).
+	stageClaims map[string]int
 	// fence marks an in-progress DeleteVM for an id; creates that were
 	// already active are counted in creating and must drain before the fence
 	// is lifted, so only creates begun after DeleteVM returns can relaunch.
@@ -393,10 +612,20 @@ type vm struct {
 	// an aborted boot returns the disk to STOPPED instead of removing it.
 	// Guarded by vm.mu; set once when the start owns the record.
 	startKeep bool
+	// diskReady marks a create whose disk phase completed (the overlay and
+	// either the restore, the lazy setup or nothing else): only then is the
+	// disk safe to keep if the boot is aborted or fenced. Guarded by vm.mu;
+	// set once by the boot worker.
+	diskReady bool
 	// startOriginal is the pre-claim manifest of a StartVM boot: the restore
 	// point for a durable disk phase that fails before anything persisted.
 	// Guarded by vm.mu; written at the claim, read by the boot worker.
 	startOriginal storage.VMMeta
+	// startMemory is the memory of the StartVM that claimed the current
+	// boot (nil: without memory, or a node without memory snapshots). The
+	// boot worker takes it once (takeMemory). It is sealed: never logged.
+	// Guarded by vm.mu.
+	startMemory *nodev1.MemoryKey
 	// bootGen counts boot generations on this record. A StartVM claim
 	// increments it together with the bootDone/bootCancel reset, so boot
 	// waiters can tell whether their ticket still belongs to the current
@@ -432,6 +661,11 @@ type vm struct {
 	// boot writes it into the new disk before the first launch. Set at
 	// joinCreate and never changed.
 	restore *restoreSource
+	// lazy is a lazy restore's export, fetcher and hydration
+	// (phase2_lazy.go), set once by the create's boot before its first
+	// launch; nil for any other VM. Guarded by vm.mu; the vmLazy has its
+	// own lock, taken after vm.mu.
+	lazy *vmLazy
 
 	// jail names the attempt that owns this VM's jail reservation, or is
 	// zero when it holds none. It is assigned before the jailer runs, so a
@@ -458,6 +692,32 @@ type vm struct {
 	// Manager.reserved. A STOPPED VM holds only its disk (capacityHeld)
 	// until StartVM re-acquires compute or DeleteVM removes everything.
 	computeHeld bool
+
+	// session is the current READY period (session.go): non-nil exactly
+	// while the record reads READY, is not deleting and has a guest client.
+	// sessionGen numbers the sessions of this record. Guarded by vm.mu.
+	session    *readySession
+	sessionGen uint64
+	// envKept is the environment revision of the last ended session, for a
+	// session that is armed again over the same untouched guest
+	// (rearmReadyLocked). Guarded by vm.mu.
+	envKept uint64
+	// envLock serializes ApplyEnvironment calls of this VM and is the barrier
+	// the paths that end the session and then change its network or RAM wait
+	// at (environment.go). A one-slot channel so waiting honors a context;
+	// created on first use under vm.mu.
+	envLock chan struct{}
+	// holdIngress is the hold_ingress of the boot being claimed or running
+	// (CreateVM, StartVM), read by the boot when it sets up the network.
+	// Guarded by vm.mu.
+	holdIngress bool
+
+	// captures are the captured commands that are not left to a follower
+	// (output.go). Guarded by vm.mu.
+	captures map[*capture]struct{}
+
+	// ports mirrors the raw port publications of the VM (rawports.go).
+	ports vmPorts
 }
 
 // New opens the node's durable state, verifies every image, recovers the VMs
@@ -551,17 +811,34 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		snapshots[snap.Meta.SnapshotID] = snap
 	}
 
+	cacheOptions := chunkcache.Options{
+		Dir:      filepath.Join(store.DataDir(), chunkCacheDir),
+		MaxBytes: cfg.ChunkCacheBytes,
+		Log:      cfg.Log,
+		Ops:      cfg.chunkOps,
+	}
+	if cfg.Store == nil {
+		// Nothing is cached, but DropChunks still empties what an earlier
+		// configuration left.
+		cacheOptions.MaxBytes = 0
+	}
+	dropCache, err := chunkcache.Open(ctx, cacheOptions)
+	if err != nil {
+		store.Close()
+		return nil, fmt.Errorf("node: open chunk cache: %w", err)
+	}
 	var chunks *chunkcache.Cache
 	if cfg.Store != nil {
-		chunks, err = chunkcache.Open(ctx, chunkcache.Options{
-			Dir:      filepath.Join(store.DataDir(), chunkCacheDir),
-			MaxBytes: cfg.ChunkCacheBytes,
-			Log:      cfg.Log,
-		})
-		if err != nil {
-			store.Close()
-			return nil, fmt.Errorf("node: open chunk cache: %w", err)
-		}
+		chunks = dropCache
+	}
+	drops, err := openChunkDrops(ctx, dropCache, store, cfg.Log)
+	if err != nil {
+		return nil, errors.Join(err, dropCache.Close(), store.Close())
+	}
+
+	journals, err := openOutputs(store.DataDir(), &cfg)
+	if err != nil {
+		return nil, errors.Join(err, dropCache.Close(), store.Close())
 	}
 
 	mctx, cancel := context.WithCancel(ctx)
@@ -577,15 +854,20 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		hostVCPUs:      cfg.HostVCPUs,
 		diskOvercommit: cfg.DiskOvercommit,
 		excludedCID:    excludedCID,
+		life:           ctx,
 		ctx:            mctx,
+		output:         outputs{store: journals},
 		cancel:         cancel,
 		vms:            map[string]*vm{},
 		snapshots:      snapshots,
 		snapshotOps:    map[string]*snapshotOperation{},
 		quarantined:    map[string]struct{}{},
+		stageClaims:    map[string]int{},
 		fence:          map[string]*fenceToken{},
 		creating:       map[string]int{},
 		chunks:         chunks,
+		drops:          drops,
+		recent:         newRecentManifests(store, cfg.Log),
 	}
 	if m.launcher == nil {
 		m.launcher = qemuLauncher{}
@@ -598,6 +880,8 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	if m.diskFree == nil {
 		m.diskFree = store.DiskFreeBytes
 	}
+	m.unconfirmedEvery = cmp.Or(cfg.unconfirmedEvery, unconfirmedEvery)
+	m.unconfirmedBound = cmp.Or(cfg.unconfirmedBound, unconfirmedBound)
 	m.now = cfg.snapshotNow
 	if m.now == nil {
 		m.now = time.Now
@@ -612,6 +896,33 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	m.jailVsock = cfg.jailVsock
 	m.jailCleanup = cfg.jailCleanup
 	m.jailStopGrace = cfg.jailStopGrace
+	m.lazyQMP = cfg.lazyQMP
+	m.lazyChown = cfg.lazyChown
+	m.lazyReopenWait = cmp.Or(cfg.lazyReopenWait, lazyReopenWait)
+	m.memRun = cfg.memoryRun
+	m.memCaps = cfg.memoryCaps
+	if m.memRun == nil {
+		m.memRun = memhelper.Run
+		if m.memCaps == nil {
+			m.memCaps = selfProcStatus
+		}
+	}
+	m.memFaults = cfg.memoryFaults
+	m.memQMP = cfg.memoryQMP
+	m.memRSS = cfg.memoryRSS
+	if m.memRSS == nil {
+		m.memRSS = procRSS{}
+	}
+	m.memMut = cfg.memoryMutations
+	m.memProbe = cfg.memoryProbe
+	m.resumeBound = resumeGuestBound
+	if cfg.resumeGuestBound > 0 {
+		m.resumeBound = cfg.resumeGuestBound
+	}
+	m.memSettle = cfg.memorySettle
+	if m.memSettle == (rssSettle{}) {
+		m.memSettle = rssSettleDefault
+	}
 	m.findProcess = cfg.findProcess
 	if m.findProcess == nil {
 		m.scanOwned = true
@@ -644,6 +955,10 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 			return nil, errors.Join(err, m.shutdown())
 		}
 	}
+	m.work.putWait = cfg.unansweredPutWait
+	m.initMemory(mctx)
+	// Before reconcile, which settles interrupted cuts and clears their marks.
+	m.noteInterruptedUploads()
 	if err := m.reconcile(mctx); err != nil {
 		// Partial recovery must release everything it owns: adopted QMP and
 		// guest connections, watchers, drains and the data lock. Ready VMs
@@ -657,6 +972,13 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		if err := m.pruneNetwork(mctx); err != nil {
 			return nil, errors.Join(err, m.shutdown())
 		}
+	}
+	// Every VM record is settled and nothing can start a command yet: decide
+	// what the previous process left unfinished in the output journals.
+	m.checkMemoryVersions()
+	m.settleJournals()
+	if !m.goSessionWork(m.endUnconfirmed) {
+		return nil, errors.Join(errors.New("node: shutting down"), m.shutdown())
 	}
 	// Every m.vms access runs under m.mu, including this constructor-time
 	// log line's count: take the snapshot under the lock, log after.
@@ -705,6 +1027,18 @@ func normalizeConfig(cfg *Config) error {
 	}
 	if cfg.SnapshotFreeFloor == 0 {
 		cfg.SnapshotFreeFloor = DefaultSnapshotFreeFloor
+	}
+	if s := cfg.SelfFenceSeconds; s != 0 && (s < MinSelfFenceSeconds || s > MaxSelfFenceSeconds) {
+		return fmt.Errorf("node: SelfFenceSeconds %d is outside 0 or %d..%d", s, MinSelfFenceSeconds, MaxSelfFenceSeconds)
+	}
+	if err := normalizeLazyConfig(cfg); err != nil {
+		return err
+	}
+	if err := normalizePhase3(cfg); err != nil {
+		return err
+	}
+	if err := normalizeOutput(cfg); err != nil {
+		return err
 	}
 	if cfg.Jailer != nil || cfg.jail != nil {
 		// A jailed manager never detects or execs QEMU itself: the version
@@ -769,6 +1103,30 @@ func normalizeConfig(cfg *Config) error {
 	return nil
 }
 
+// normalizePhase3 applies the Phase 3 defaults and validates their bounds.
+func normalizePhase3(cfg *Config) error {
+	if cfg.PortStreamsPerVM == 0 {
+		cfg.PortStreamsPerVM = DefaultPortStreamsPerVM
+	}
+	if cfg.PortStreamsPerVM > MaxPortStreamsPerVM {
+		return fmt.Errorf("node: PortStreamsPerVM %d is outside 1..%d", cfg.PortStreamsPerVM, MaxPortStreamsPerVM)
+	}
+	if cfg.PortStreams == 0 {
+		cfg.PortStreams = max(DefaultPortStreams, cfg.PortStreamsPerVM)
+	}
+	if cfg.PortStreams < cfg.PortStreamsPerVM || cfg.PortStreams > MaxPortStreams {
+		return fmt.Errorf("node: PortStreams %d is outside PortStreamsPerVM (%d)..%d", cfg.PortStreams, cfg.PortStreamsPerVM, MaxPortStreams)
+	}
+	cfg.PortMark = cmp.Or(cfg.PortMark, DefaultPortMark)
+	if cfg.HealthInterval == 0 {
+		cfg.HealthInterval = DefaultHealthInterval
+	}
+	if cfg.HealthInterval < MinHealthInterval || cfg.HealthInterval > MaxHealthInterval {
+		return fmt.Errorf("node: HealthInterval %s is outside %s..%s", cfg.HealthInterval, MinHealthInterval, MaxHealthInterval)
+	}
+	return nil
+}
+
 // Register adds the manager to a gRPC server.
 func (m *Manager) Register(s *grpc.Server) { nodev1.RegisterNodeServer(s, m) }
 
@@ -811,7 +1169,24 @@ func (m *Manager) Shutdown(ctx context.Context) error {
 // node process to adopt; a boot that never reached READY is cleaned up by its
 // worker before wg.Wait returns.
 func (m *Manager) shutdown() error {
+	// End every ready session with its own cause before the manager
+	// context goes: Phase 3 per-VM work then reports a shutdown, not a
+	// bare cancellation.
+	var commands []*capture
+	m.mu.Lock()
+	for _, v := range m.vms {
+		v.mu.Lock()
+		v.leaveReadyLocked(errSessionShutdown)
+		commands = append(commands, v.capturedLocked()...)
+		v.mu.Unlock()
+	}
+	m.mu.Unlock()
+	// Without a session no command is captured any more. The handler of an
+	// Exec can outlive this, blocked by a slow caller: it sends nothing
+	// more, and a closed journal takes nothing.
+	endCaptures(commands)
 	m.cancel()
+	m.closeSessionWork()
 	m.wg.Wait()
 
 	m.mu.Lock()
@@ -821,10 +1196,10 @@ func (m *Manager) shutdown() error {
 	for _, v := range vms {
 		v.mu.Lock()
 		proc := v.process
-		conn := v.conn
 		snapshotClient := v.snapshotClient
 		unresolved := v.unresolved
-		v.process, v.conn, v.client = nil, nil, nil
+		conn := v.detachGuestLocked(errSessionShutdown)
+		v.process = nil
 		v.snapshotClient = nil
 		v.unresolved = nil
 		v.mu.Unlock()
@@ -847,10 +1222,15 @@ func (m *Manager) shutdown() error {
 		if unresolved != nil {
 			errs = append(errs, unresolved.close())
 		}
+		// The export dies with this process; the next one serves it again.
+		m.closeLazy(v, true)
 	}
 	m.drains.Wait()
-	if m.chunks != nil {
-		errs = append(errs, m.chunks.Close())
+	if m.drops != nil {
+		errs = append(errs, m.drops.cache.Close()) // m.chunks, if there is one
+	}
+	if m.output.store != nil {
+		errs = append(errs, m.output.store.Close())
 	}
 	errs = append(errs, m.store.Close())
 	return errors.Join(errs...)
@@ -908,6 +1288,13 @@ func (m *Manager) Info(context.Context, *nodev1.InfoRequest) (*nodev1.InfoRespon
 		return nil, status.Errorf(codes.Internal, "disk promise: %v", err)
 	}
 	reservedBytes, ok := reserved.diskBytes()
+	// A snapshot's file already shows in the statfs numbers; what a save in
+	// flight has yet to write does not, so it is charged here too.
+	if inFlight := m.memoryReservedBytes(); ok && inFlight > math.MaxUint64-reservedBytes {
+		ok = false
+	} else {
+		reservedBytes += inFlight
+	}
 	if !ok || reservedBytes >= promise {
 		free = 0
 	} else {
@@ -928,8 +1315,10 @@ func (m *Manager) Info(context.Context, *nodev1.InfoRequest) (*nodev1.InfoRespon
 		freeMib = capacityLeft << 10
 	}
 	images := make([]*nodev1.Image, 0, len(m.images))
+	desktop := false
 	for _, id := range slices.Sorted(maps.Keys(m.images)) {
 		img := m.images[id]
+		desktop = desktop || img.Desktop
 		images = append(images, &nodev1.Image{Id: img.ID, Sha256: img.RootSHA256})
 	}
 	snapshotMessages := make([]*nodev1.Snapshot, 0, len(committed))
@@ -939,17 +1328,50 @@ func (m *Manager) Info(context.Context, *nodev1.InfoRequest) (*nodev1.InfoRespon
 	slices.SortFunc(snapshotMessages, func(a, b *nodev1.Snapshot) int {
 		return cmp.Compare(a.GetSnapshotId(), b.GetSnapshotId())
 	})
-	return &nodev1.InfoResponse{
-		NodeId:       m.cfg.NodeID,
-		Vcpus:        capacity.vcpus,
-		MemoryMib:    capacity.memoryMib,
-		DiskFreeMib:  freeMib,
-		CpuModel:     cmp.Or(m.cfg.CPUModel, qemu.DefaultCPUModel),
-		QemuVersion:  m.cfg.QemuVersion,
-		Images:       images,
-		Snapshots:    snapshotMessages,
-		DefaultImage: m.cfg.DefaultImage,
-	}, nil
+	_, rawPorts := m.rawIngress()
+	var maxPortStreams uint32
+	if m.portStreamsSupported() {
+		maxPortStreams = m.cfg.PortStreamsPerVM
+	}
+	info := &nodev1.InfoResponse{
+		NodeId:              m.cfg.NodeID,
+		Vcpus:               capacity.vcpus,
+		MemoryMib:           capacity.memoryMib,
+		DiskFreeMib:         freeMib,
+		CpuModel:            cmp.Or(m.cfg.CPUModel, qemu.DefaultCPUModel),
+		QemuVersion:         m.cfg.QemuVersion,
+		Images:              images,
+		Snapshots:           snapshotMessages,
+		DefaultImage:        m.cfg.DefaultImage,
+		PortStreams:         m.portStreamsSupported(),
+		MaxPortStreamsPerVm: maxPortStreams,
+		Desktop:             desktop,
+		DesktopViews:        true,
+		GuestCalls:          true,
+		RawPorts:            rawPorts,
+		// Both network modes probe; the user mode asks the guest agent only.
+		Health:           true,
+		SelfFenceSeconds: m.cfg.SelfFenceSeconds,
+		RecentManifests:  m.recent.list(),
+		LazyRestore:      m.lazyAvailable(),
+		CommandOutput:    true,
+		Processes:        true,
+		JournalBytes:     m.output.bytes(),
+		Environment:      true,
+		Erase:            true,
+		CacheEpoch:       m.drops.recorded(),
+		Assign:           true,
+		FileSearch:       true,
+	}
+	// Disk use is never hidden: snapshots kept while the capability is off
+	// (memory_start.go) still count.
+	info.MemorySnapshotBytes = m.memorySnapshotBytes()
+	if m.memoryEnabled() {
+		info.MemorySnapshots = true
+		info.MemoryKeyPublic = slices.Clone(m.memKey.public)
+		info.MemoryKeyId = m.memKey.id
+	}
+	return info, nil
 }
 
 // imageFor returns the verified image a create request names.
@@ -1004,6 +1426,26 @@ func (m *Manager) releaseReservationLocked(v *vm) {
 	m.reserved.diskGiB = subClamp(m.reserved.diskGiB, v.meta.Resources.DiskGiB)
 }
 
+// keepsDiskLocked reports whether a FAILED v still holds a disk worth starting:
+// it was READY once, or it failed in a start of a kept disk. StopVM and StartVM
+// bring such a VM back, so its disk stays reserved. A create that never became
+// READY has nothing to bring back. v.mu must be held.
+func (v *vm) keepsDiskLocked() bool {
+	return v.startKeep || v.meta.StartedAtUnixMs != 0 || v.meta.StoppedAtUnixMs != 0
+}
+
+// releaseFailedLocked settles the reservation of a FAILED VM whose QEMU, jail
+// and network are proven gone: all of it, or only the compute when its disk is
+// kept. It only ever releases, so it is harmless after a DeleteVM that already
+// gave everything back. m.mu and v.mu must be held.
+func (m *Manager) releaseFailedLocked(v *vm) {
+	if v.keepsDiskLocked() {
+		m.releaseComputeLocked(v)
+		return
+	}
+	m.releaseReservationLocked(v)
+}
+
 // releaseComputeLocked returns only v's vCPU and memory, keeping the disk
 // accounted: a STOPPED VM frees compute while its kept disk stays in the
 // stopped inventory. m.mu must be held.
@@ -1018,9 +1460,9 @@ func (m *Manager) releaseComputeLocked(v *vm) {
 	m.reserved.memoryMib = subClamp(m.reserved.memoryMib, v.meta.Resources.MemoryMiB)
 }
 
-// reserveStoppedDiskLocked accounts a kept disk of a stopped VM that is not
-// counted yet (for example a FAILED VM whose watcher released everything
-// before a stop completed). m.mu must be held.
+// reserveStoppedDiskLocked accounts the kept disk of a stopped or recovered
+// FAILED VM that is not counted yet (for example a create that failed, released
+// everything and is now stopped). m.mu must be held.
 func (m *Manager) reserveStoppedDiskLocked(v *vm) {
 	if v.capacityHeld {
 		return
@@ -1082,33 +1524,72 @@ func (v *vm) cloneVM() *nodev1.VM {
 		StartedAtUnixMs: v.meta.StartedAtUnixMs,
 		FromManifest:    v.meta.FromManifest,
 		Hydration:       hydrationOf(v.meta),
+		Health:          v.healthLocked(),
+		FencedAtUnixMs:  v.meta.FencedAtUnixMs,
+		Pool:            v.meta.Pool,
+	}
+	if v.state == nodev1.VMState_VM_STATE_READY {
+		vm.PublishedPorts = v.ports.listLocked()
+		if v.session != nil {
+			vm.EnvironmentRevision = v.session.envRev
+		}
+	}
+	if v.lazy != nil {
+		vm.Hydration = v.lazy.hydration()
 	}
 	return vm
 }
 
+// cloneVM is v.cloneVM with the hold of the sandbox's ingress, which lives in
+// the network allocation (or, without a network, in the record). v.mu must be
+// held; the network's own lock is taken after it and never calls back.
+func (m *Manager) cloneVM(v *vm) *nodev1.VM {
+	out := v.cloneVM()
+	out.IngressHeld = m.ingressHeldLocked(v)
+	m.memoryViewLocked(v, out)
+	return out
+}
+
+// ingressHeldLocked is the one answer to "is v's SSH ingress held". A STOPPED
+// VM holds nothing: its allocation is gone and the next start decides anew.
+// v.mu must be held.
+func (m *Manager) ingressHeldLocked(v *vm) bool {
+	if v.state == nodev1.VMState_VM_STATE_STOPPED {
+		return false
+	}
+	if m.net != nil {
+		return m.net.IngressHeld(v.id)
+	}
+	return v.meta.IngressHeld
+}
+
 // readyCommitted mirrors storage.Store.CommitReady in the in-memory record
-// once that write succeeded. Callers hold v.mu.
-func (v *vm) readyCommitted(startedAtUnixMs int64) {
+// once that write succeeded; hydratedAtUnixMs is what it returned. Callers
+// hold v.mu.
+func (v *vm) readyCommitted(startedAtUnixMs, hydratedAtUnixMs int64) {
 	v.meta.StartedAtUnixMs = startedAtUnixMs
 	v.meta.StoppedAtUnixMs = 0
-	v.meta.HydratedAtUnixMs = cmp.Or(v.meta.HydratedAtUnixMs, startedAtUnixMs)
+	v.meta.HydratedAtUnixMs = hydratedAtUnixMs
 }
 
 // hydrationOf is a VM's Hydration (always set, as the proto says). A VM not
 // restored from a manifest is hydrated from the start; records written
-// before Phase 2 have no hydration time and report their creation. Phase 2a
-// restores are eager, so a restored VM is hydrated, with every chunk done,
-// from its first READY on.
+// before Phase 2 have no hydration time and report their creation. An eager
+// restore is hydrated, with every data chunk done, from its first READY on.
+// A hydrated VM's read order is final (empty unless a lazy restore recorded
+// one: lazyHydration).
 func hydrationOf(meta storage.VMMeta) *nodev1.Hydration {
 	if meta.FromManifest == "" {
 		return &nodev1.Hydration{
 			Hydrated:         true,
 			HydratedAtUnixMs: cmp.Or(meta.HydratedAtUnixMs, meta.CreatedAtUnixMs),
+			ReadOrderFinal:   true,
 		}
 	}
 	h := &nodev1.Hydration{ChunksTotal: meta.RestoreChunks}
 	if meta.HydratedAtUnixMs != 0 {
 		h.Hydrated = true
+		h.ReadOrderFinal = true
 		h.HydratedAtUnixMs = meta.HydratedAtUnixMs
 		h.ChunksDone = meta.RestoreChunks
 	}

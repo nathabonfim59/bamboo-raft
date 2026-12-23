@@ -38,12 +38,15 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -636,12 +639,12 @@ func TestNetnsIsolation(t *testing.T) {
 			t.Fatalf("CheckHost: %v", err)
 		}
 	}
-	vm1, err := m.Setup(t.Context(), "bx_abcdefgh")
+	vm1, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup vm1: %v", err)
 	}
 	defer vm1.Close()
-	vm2, err := m.Setup(t.Context(), "bx_98765432")
+	vm2, err := m.Setup(t.Context(), "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup vm2: %v", err)
 	}
@@ -938,6 +941,146 @@ func TestNetnsIsolation(t *testing.T) {
 	netnsWantOK(t, "vm2 after vm1 release", netnsDial(t, inNS, "tcp4", netnsHostPort(vm2.SSHEndpoint), ""))
 }
 
+// TestNetnsGuestDial proves the port-mark rules end to end, with the real
+// Manager.DialGuest run inside the node namespace: a marked node-originated
+// connection completes and data flows back, an unmarked connection from the
+// same namespace gets no reply, and a guest still cannot reach a listener on
+// the node's bridge address.
+func TestNetnsGuestDial(t *testing.T) {
+	requirePrivilegedNetTest(t)
+	base := fmt.Sprintf("bbraft-dial-%d", os.Getpid())
+	nodeNS, vmNS := base+"-node", base+"-vm"
+	namespaces := []string{nodeNS, vmNS}
+	t.Cleanup(func() { netnsCleanup(t, namespaces) })
+	for _, ns := range namespaces {
+		netnsAdd(t, ns)
+	}
+	netProbeRunOf(t, nodeNS, netProbeSpec{Action: "write-file", Path: "/proc/sys/net/ipv4/ip_forward", Value: "1"})
+
+	cfg := Config{
+		Bridge:    "bbraft0",
+		Prefix:    netip.MustParsePrefix("10.42.0.0/16"),
+		Gateway:   netip.MustParseAddr("10.42.0.1"),
+		Resolvers: []netip.Addr{netip.MustParseAddr(testUplink)},
+		PortMark:  netTestPortMark,
+		StateDir:  t.TempDir(),
+	}
+	tapper := &netnsTapper{
+		t:      t,
+		nodeNS: nodeNS,
+		peers:  make(map[string]string),
+		targets: map[string]string{
+			tapFor("bx_abcdefgh"): vmNS,
+		},
+	}
+	m, err := New(cfg, Deps{Runner: netnsRunner{ns: nodeNS}, Taps: tapper})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer m.Close()
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
+	if err != nil {
+		t.Fatalf("Setup: %v", err)
+	}
+	defer lease.Close()
+	netnsConfigureGuest(t, vmNS, tapper.peer(lease.TAPName), lease)
+
+	guestListener := netProbeStart(t, vmNS, netProbeSpec{Action: "listen-tcp", Address: ":8080", Reply: "y"})
+	hostListener := netProbeStart(t, nodeNS, netProbeSpec{Action: "listen-tcp", Address: "10.42.0.1:9090", Reply: "y"})
+
+	// (1) The real DialGuest: the marked connection completes and data flows
+	// back through the input chain's marked-reply accept.
+	conn, err := netnsDialGuest(t, nodeNS, m, "bx_abcdefgh", 8080, 5*time.Second)
+	if err != nil {
+		t.Fatalf("DialGuest inside the node namespace: %v", err)
+	}
+	if got := netTestDialGuestRoundTrip(t, conn); got != "y" {
+		t.Errorf("DialGuest reply = %q, want %q", got, "y")
+	}
+	conn.Close()
+	if records := netnsWaitRecords(t, guestListener, 1); len(records) != 1 ||
+		!strings.HasPrefix(records[0].Peer, "10.42.0.1:") {
+		t.Errorf("guest listener records = %v, want one connection from 10.42.0.1", records)
+	}
+
+	// (2) An unmarked connection from the same namespace reaches the guest
+	// (the SYN is allowed out) but its reply is dropped, so it times out.
+	netnsWantClass(t, "unmarked node to guest",
+		netnsDial(t, nodeNS, "tcp4", testVM1IP+":8080", ""), "timeout")
+
+	// (3) A guest firewall REJECT answers with an ICMP error, a RELATED
+	// packet that carries the marked connection's ct mark: the refusal must
+	// reach the dialer fast as ECONNREFUSED/EHOSTUNREACH, not as a timeout.
+	netnsNft(t, vmNS, "table inet bbraft_guest_reject {\n"+
+		"\tchain input {\n"+
+		"\t\ttype filter hook input priority filter; policy accept;\n"+
+		"\t\ttcp dport 8090 reject with icmpx type port-unreachable\n"+
+		"\t}\n"+
+		"}\n")
+	start := time.Now()
+	rejectConn, rejectErr := netnsDialGuest(t, nodeNS, m, "bx_abcdefgh", 8090, 10*time.Second)
+	rejectElapsed := time.Since(start)
+	if rejectErr == nil {
+		rejectConn.Close()
+		t.Fatal("DialGuest to a rejected port succeeded")
+	}
+	if rejectElapsed > 2*time.Second {
+		t.Errorf("rejected DialGuest took %v, want under 2s (the RELATED accept failed)", rejectElapsed)
+	}
+	if class := netProbeClass(rejectErr); class != "refused" && class != "unreachable" {
+		t.Errorf("rejected DialGuest error class = %q (err %v), want refused or unreachable", class, rejectErr)
+	}
+
+	// (4) The guest still cannot open anything toward a node listener.
+	netnsWantClass(t, "guest to host bridge address",
+		netnsDial(t, vmNS, "tcp4", "10.42.0.1:9090", ""), "timeout")
+	if got := hostListener.records(t); len(got) != 0 {
+		t.Errorf("the guest reached the node listener: %v", got)
+	}
+}
+
+// netnsDialGuest runs m.DialGuest on an OS thread temporarily joined to the
+// named namespace, following the locked-thread setns pattern of
+// jailKVMListenInNetns: only a proven restore unlocks the thread, and a failed
+// restore leaves it locked so the runtime discards it. The socket keeps its
+// namespace after creation, so the returned connection works normally.
+func netnsDialGuest(t *testing.T, ns string, m *Manager, sandboxID string, port uint32, timeout time.Duration) (net.Conn, error) {
+	t.Helper()
+	runtime.LockOSThread()
+	cur, err := unix.Open("/proc/thread-self/ns/net", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		runtime.UnlockOSThread()
+		t.Fatalf("open the thread namespace: %v", err)
+	}
+	defer unix.Close(cur)
+	target, err := unix.Open(filepath.Join("/var/run/netns", ns), unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		runtime.UnlockOSThread()
+		t.Fatalf("open namespace %s: %v", ns, err)
+	}
+	defer unix.Close(target)
+	if err := unix.Setns(target, unix.CLONE_NEWNET); err != nil {
+		if rerr := unix.Setns(cur, unix.CLONE_NEWNET); rerr != nil {
+			// Thread state unknown: leave it locked, Goexit discards it.
+			t.Fatalf("enter namespace %s: %v; restore also failed: %v", ns, err, rerr)
+		}
+		runtime.UnlockOSThread()
+		t.Fatalf("enter namespace %s: %v", ns, err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	conn, derr := m.DialGuest(ctx, sandboxID, port)
+	cancel()
+	if err := unix.Setns(cur, unix.CLONE_NEWNET); err != nil {
+		if conn != nil {
+			conn.Close()
+		}
+		// The thread is still in the target namespace: leave it locked.
+		t.Fatalf("restore the test namespace: %v", err)
+	}
+	runtime.UnlockOSThread()
+	return conn, derr
+}
+
 // TestRealTapDevice proves the TAP ioctl path (including IFF_VNET_HDR, which
 // vhost-net needs and QEMU only probes for a supplied fd) and the manager's link
 // setup with a real /dev/net/tun device.
@@ -968,7 +1111,7 @@ func TestRealTapDevice(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer m.Close()
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup with a real TAP: %v", err)
 	}

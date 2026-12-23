@@ -17,6 +17,14 @@ bbraft_node_ssh_ingress_addr: 203.0.113.10
 bbraft_node_ssh_ingress_iface: example0
 bbraft_node_ssh_port_range: 22000-22999
 
+# Phase 3 flags: a raw PublishPort pool disjoint from the SSH pool, and
+# non-default OpenPort stream, mark and health-probe values.
+bbraft_node_raw_port_range: 23000-23099
+bbraft_node_port_streams_per_vm: 512
+bbraft_node_port_streams: 8192
+bbraft_node_port_mark: "0x6263"
+bbraft_node_health_interval: 30s
+
 # Jailed QEMU placeholders (cmd/bbraft-node jail flags). 900000-900999 must
 # not overlap host accounts on a real node; 8:0 is a placeholder whole disk.
 bbraft_node_jail_uid_range: 900000-900999

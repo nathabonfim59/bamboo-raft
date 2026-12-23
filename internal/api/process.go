@@ -383,6 +383,43 @@ func validateProcessExit(exit *nodev1.ExecEvent_Exit) error {
 	return nil
 }
 
+// nodePath is a path a node reports for a process (its cwd or a log path), or
+// "" when it can't be kept: the node is not trusted, so one over
+// db.MaxCommandPathBytes, not UTF-8 or with a NUL is dropped (never cut: a cut
+// path names another file), from the answer as from the record.
+func nodePath(path string) string {
+	if !db.CommandPathStorable(path) {
+		return ""
+	}
+	return path
+}
+
+// nodeSignal is the signal name a node reports for an exit, or "" when it can't
+// be answered: the guest writes it, so one that is not storable text of at most
+// 32 bytes is left out. Only the name is: success, the status and whether a
+// signal ended the command come from the raw exit, so a dropped name never
+// makes a killed command look successful.
+func nodeSignal(signal string) string {
+	if !db.CommandSignalStorable(signal) {
+		return ""
+	}
+	return signal
+}
+
+// nodeCommand is the command text the status answer gives for a process: the
+// node's, only when it is at most MaxJSONBodyBytes long and what a record keeps
+// of it equals the record's command (so a command over 64 KiB comes back whole),
+// otherwise the record's.
+func nodeCommand(node, record string) string {
+	if node == "" || len(node) > MaxJSONBodyBytes {
+		return record
+	}
+	if recorded, ok := db.CommandRecordedText(node); !ok || recorded != record {
+		return record
+	}
+	return node
+}
+
 // commandObservationFromProcess converts a validated node process into the
 // durable observation. A signal exit is recorded as killed, matching the
 // pinned CommandRecord status, while the status endpoint keeps the wire status
@@ -390,8 +427,8 @@ func validateProcessExit(exit *nodev1.ExecEvent_Exit) error {
 func commandObservationFromProcess(p *nodev1.Process) db.CommandObservation {
 	obs := db.CommandObservation{
 		PID:         p.Pid,
-		LogPath:     p.LogPath,
-		ErrLogPath:  p.ErrLogPath,
+		LogPath:     nodePath(p.LogPath),
+		ErrLogPath:  nodePath(p.ErrLogPath),
 		StdoutBytes: p.StdoutSize,
 		StderrBytes: p.StderrSize,
 	}
@@ -403,8 +440,7 @@ func commandObservationFromProcess(p *nodev1.Process) db.CommandObservation {
 		finished := time.UnixMilli(p.FinishedAtUnixMs).UTC()
 		obs.FinishedAt = &finished
 	}
-	if p.Cwd != "" {
-		cwd := p.Cwd
+	if cwd := nodePath(p.GetCwd()); cwd != "" {
 		obs.Cwd = &cwd
 	}
 	switch p.State {

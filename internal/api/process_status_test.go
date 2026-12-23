@@ -67,6 +67,7 @@ func processTestOutputClient(process *nodev1.Process, output *nodev1.ProcessOutp
 func TestCommandStatusTailDefaultRunning(t *testing.T) {
 	store := newProcessTestStore()
 	record := processTestRecord(7, db.CommandRunning)
+	record.Command = "full-node-command" // the node's text counts only when it agrees with the record
 	store.seed(record)
 	process := processTestRunningProcess(7, "full-node-command")
 	process.StdoutSize = 5

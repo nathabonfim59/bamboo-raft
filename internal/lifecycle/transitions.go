@@ -28,7 +28,9 @@ func CanTransition(from, to db.SandboxState) bool {
 	case db.StateArchived:
 		return to == db.StateReady || to == db.StateError || to == db.StateCancelled
 	case db.StateError:
-		return to == db.StateCancelled
+		// An error row that was ready once is archived with its disk when
+		// its VM still exists (an internal stop).
+		return to == db.StateArchiving || to == db.StateCancelled
 	case db.StateCancelled:
 		return false
 	default:

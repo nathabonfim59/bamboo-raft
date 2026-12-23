@@ -5,6 +5,12 @@
 # nothing real is touched and no root is needed. Run from infra/ansible:
 #
 #   mise exec -- sh roles/bbraft_node/tests/ip-forward.sh
+#
+# The last part loads the real hardening template with the real nft and needs
+# nft plus unprivileged user and network namespaces (`unshare -rn`); on Ubuntu
+# 24.04 and later that means kernel.apparmor_restrict_unprivileged_userns=0.
+# Without them it skips, or fails under BBRAFT_TEST_REQUIRE_ALL=1, naming the
+# cause. The test itself never changes a sysctl.
 set -eu
 
 export PYTHONDONTWRITEBYTECODE=1
@@ -266,21 +272,44 @@ echo "ok: runtime verified after apply"
 echo "== real nft in a private namespace, real hardening template =="
 # The REAL nft loads the REAL rendered hardening template inside `unshare -rn`
 # (user + network namespace, no root, no host firewall). Only sysctl is a fake.
-if ! command -v nft >/dev/null 2>&1 || ! unshare -rn nft -j list ruleset >/dev/null 2>&1; then
-    if [ "${BBRAFT_TEST_REQUIRE_ALL:-}" = 1 ]; then
-        fail "real nft in an unprivileged namespace is unavailable (BBRAFT_TEST_REQUIRE_ALL=1)"
+# real_nft_unavailable prints why that is impossible here, or nothing.
+real_nft_unavailable() {
+    userns_hint=
+    if [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ]; then
+        userns_hint="; kernel.apparmor_restrict_unprivileged_userns is 1 (AppArmor restricts unprivileged user namespaces): set it to 0 on a throwaway test machine (sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0)"
     fi
-    echo "skip: real nft in an unprivileged user+network namespace is unavailable"
+    if ! command -v nft >/dev/null 2>&1; then
+        echo "nft is not installed"
+    elif ! probe_err=$(unshare -rn true 2>&1); then
+        echo "unprivileged user namespaces are refused (unshare -rn: $(printf '%s\n' "$probe_err" | head -n 1))$userns_hint"
+    elif ! probe_err=$(unshare -rn nft -j list ruleset 2>&1 >/dev/null); then
+        echo "nft fails inside unshare -rn ($(printf '%s\n' "$probe_err" | head -n 1))$userns_hint"
+    fi
+}
+why=$(real_nft_unavailable)
+if [ -n "$why" ]; then
+    if [ "${BBRAFT_TEST_REQUIRE_ALL:-}" = 1 ]; then
+        fail "real nft in an unprivileged user+network namespace is unavailable: $why (BBRAFT_TEST_REQUIRE_ALL=1)"
+    fi
+    echo "skip: real nft in an unprivileged user+network namespace is unavailable: $why"
 else
     mkdir "$tmp/sysbin"
     cp "$tmp/bin/sysctl" "$tmp/sysbin/sysctl"
     render() {
-        ansible-playbook -i "$here/inventory.yml" "$here/ip-forward-render.yml" \
-            -e "out=$tmp/$1.nft" -e "{\"bridges\": $2}" >/dev/null
+        # NAME BRIDGES-JSON [FORWARD-PORTS-JSON]; the playbook's output is
+        # shown when it fails, never swallowed.
+        if ! render_out=$(ansible-playbook -i "$here/inventory.yml" "$here/ip-forward-render.yml" \
+            -e "out=$tmp/$1.nft" -e "{\"bridges\": $2, \"forward_ports\": ${3:-[]}}" 2>&1); then
+            printf '%s\n' "$render_out" >&2
+            fail "rendering the hardening template for $1 failed"
+        fi
     }
     render real-one '["bbraft0"]'
     render real-two '["bbraft0","br1"]'
     render real-none '[]'
+    render real-fwd '["bbraft0"]' '[{"interface": "bbraft0", "address": "10.42.0.1", "port": 8480}]'
+    grep -q 'iifname "bbraft0" ip daddr 10.42.0.1 tcp dport 8480 accept' "$tmp/real-fwd.nft" ||
+        fail "the forward port accept was not rendered"
     : >"$tmp/real-empty.nft"
     cat >"$tmp/real-accept.nft" <<'EOF'
 table inet bbraft_filter {
@@ -310,6 +339,7 @@ EOF
         echo "ok: real $name ($4)"
     }
     real_case real-good real-one '["bbraft0"]' ok
+    real_case real-forward-port real-fwd '["bbraft0"]' ok
     real_case real-two-bridges real-two '["bbraft0","br1"]' ok
     real_case real-extra-live real-two '["bbraft0"]' refused "br1"
     real_case real-missing-live real-one '["bbraft0","br1"]' refused "exactly 2"

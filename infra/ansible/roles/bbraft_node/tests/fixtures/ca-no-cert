@@ -1,0 +1,5 @@
+# Not a CA bundle: a PEM-shaped file without a CERTIFICATE block, like a
+# private key mistakenly pointed at by bbraft_node_server_tls_ca_file.
+-----BEGIN PRIVATE KEY-----
+placeholder-not-a-real-key
+-----END PRIVATE KEY-----

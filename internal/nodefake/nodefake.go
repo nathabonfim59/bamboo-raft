@@ -43,7 +43,12 @@ const Image = "fake-v0"
 // Node implements nodev1.NodeServer.
 type Node struct {
 	nodev1.UnimplementedNodeServer
-	phase2 // Store and SnapshotVM serialization (phase2.go)
+	phase2  // Store and SnapshotVM serialization (phase2.go)
+	phase2b // lazy restore, recent manifests, self-fence (phase2b.go)
+	phase3  // ports, guest calls, raw ports, desktop, health (phase3.go)
+	phase4  // command output, environments, processes, erase (phase4.go)
+	phase5  // memory snapshots, warm pool (phase5.go)
+	phase7  // inspector, file search, logins (phase7.go)
 
 	id   string
 	root string
@@ -70,6 +75,11 @@ type Node struct {
 func New(nodeID, root string) *Node {
 	return &Node{
 		phase2:    phase2{Store: memstore.New()},
+		phase2b:   phase2b{lazy: map[string]*lazyState{}},
+		phase3:    newPhase3(),
+		phase4:    newPhase4(),
+		phase5:    newPhase5(),
+		phase7:    newPhase7(),
 		id:        nodeID,
 		root:      root,
 		VCPUs:     64,
@@ -96,7 +106,7 @@ func (n *Node) Info(context.Context, *nodev1.InfoRequest) (*nodev1.InfoResponse,
 	for _, id := range slices.Sorted(maps.Keys(n.snaps)) {
 		snaps = append(snaps, n.snaps[id])
 	}
-	return &nodev1.InfoResponse{
+	out := &nodev1.InfoResponse{
 		NodeId:       n.id,
 		Vcpus:        n.VCPUs,
 		MemoryMib:    n.MemoryMiB,
@@ -106,7 +116,39 @@ func (n *Node) Info(context.Context, *nodev1.InfoRequest) (*nodev1.InfoResponse,
 		Images:       []*nodev1.Image{{Id: Image}},
 		Snapshots:    snaps,
 		DefaultImage: Image,
-	}, nil
+
+		SelfFenceSeconds: n.SelfFenceSeconds,
+		RecentManifests:  slices.Clone(n.recent),
+		LazyRestore:      n.LazyRestore,
+
+		PortStreams:         true,
+		GuestCalls:          true,
+		RawPorts:            true,
+		Desktop:             true,
+		Health:              true,
+		MaxPortStreamsPerVm: n.MaxPortStreams,
+
+		CommandOutput: !n.DisablePhase4,
+		Environment:   !n.DisablePhase4,
+		Processes:     !n.DisablePhase4,
+		Erase:         !n.DisablePhase4,
+		CacheEpoch:    n.cacheEpoch,
+		JournalBytes:  uint64(n.journalHeld),
+
+		MemorySnapshots:     !n.DisablePhase5,
+		MemorySnapshotBytes: n.memoryBytesLocked(),
+		Assign:              !n.DisablePhase5,
+
+		DesktopViews: !n.OldDesktopViews,
+	}
+	if !n.DisablePhase7 {
+		out.Inspector, out.FileSearch, out.Logins = true, true, true
+		out.InspectorsMax = n.InspectorsMax
+	}
+	if !n.DisablePhase5 {
+		out.MemoryKeyPublic, out.MemoryKeyId = slices.Clone(n.keyPublic), n.keyID
+	}
+	return out, nil
 }
 
 func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*nodev1.VM, error) {
@@ -116,7 +158,7 @@ func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*node
 	n.mu.Lock()
 	if vm, ok := n.vms[req.SandboxId]; ok {
 		if vm.State == nodev1.VMState_VM_STATE_STOPPING || vm.State == nodev1.VMState_VM_STATE_STOPPED {
-			out := cloneVM(vm) // CreateVM never boots an existing VM; StartVM does
+			out := n.viewLocked(vm) // CreateVM never boots an existing VM; StartVM does
 			n.mu.Unlock()
 			return out, nil
 		}
@@ -124,7 +166,12 @@ func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*node
 		return n.waitReady(ctx, vm)
 	}
 	var manifest *snapformat.Manifest
-	if req.GetFromManifest() != "" {
+	if req.GetFromManifest() == "" {
+		if err := checkPhase2b(req, nil); err != nil {
+			n.mu.Unlock()
+			return nil, err
+		}
+	} else {
 		// Checked outside the lock (it reads the store), then the existence
 		// check is redone: a concurrent CreateVM may have won meanwhile. Its
 		// errors come before the image and capacity checks below.
@@ -133,12 +180,23 @@ func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*node
 		if err != nil {
 			return nil, err
 		}
+		if err := checkPhase2b(req, m); err != nil {
+			return nil, err
+		}
 		manifest = m
 		n.mu.Lock()
 		if _, ok := n.vms[req.SandboxId]; ok {
 			n.mu.Unlock()
 			return n.CreateVM(ctx, req)
 		}
+	}
+	if req.GetPool() && !n.DisablePhase5 && req.GetHostname() != "" {
+		n.mu.Unlock()
+		return nil, status.Error(codes.InvalidArgument, "a pool VM has no hostname")
+	}
+	if mid := req.GetMachineId(); mid != "" && !n.DisablePhase5 && !validMachineID(mid) {
+		n.mu.Unlock()
+		return nil, status.Error(codes.InvalidArgument, "machine_id is not 32 lowercase hex digits, or all zeros")
 	}
 	if img := req.GetImage(); img != "" && img != Image {
 		n.mu.Unlock()
@@ -163,11 +221,13 @@ func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*node
 		Resources:       req.GetResources(),
 		CreatedAtUnixMs: now,
 		FromManifest:    req.GetFromManifest(),
-		Hydration:       &nodev1.Hydration{Hydrated: true, HydratedAtUnixMs: now},
+		Hydration:       &nodev1.Hydration{Hydrated: true, HydratedAtUnixMs: now, ReadOrderFinal: true},
 	}
 	if manifest != nil {
-		total := uint64(len(manifest.Chunks))
-		vm.Hydration = &nodev1.Hydration{ChunksTotal: total}
+		vm.Hydration = &nodev1.Hydration{ChunksTotal: dataEntries(manifest)}
+		if n.LazyRestore && !req.GetEager() {
+			n.lazy[req.SandboxId] = &lazyState{order: lazyOrder(manifest, req.GetPrefetchChunks())}
+		}
 	}
 	// The boot belongs to the node, not to this call: it goes on if the
 	// caller gives up, and only DeleteVM stops it (proto: DeleteVM fences).
@@ -175,6 +235,13 @@ func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*node
 	bt := &booting{cancel: cancel, done: make(chan struct{})}
 	n.vms[req.SandboxId] = vm
 	n.env[req.SandboxId] = maps.Clone(req.GetEnv())
+	if req.GetHoldIngress() && !n.DisablePhase4 {
+		n.held[req.SandboxId] = true
+	}
+	if req.GetPool() && !n.DisablePhase5 {
+		n.held[req.SandboxId] = true
+		n.pool[req.SandboxId] = true
+	}
 	n.boots[req.SandboxId] = bt
 	n.mu.Unlock()
 
@@ -194,17 +261,26 @@ func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*node
 			return
 		}
 		vm.State = nodev1.VMState_VM_STATE_READY
-		vm.StartedAtUnixMs = time.Now().UnixMilli()
-		if h := vm.Hydration; !h.Hydrated { // eager restore: all local at READY
-			h.Hydrated, h.HydratedAtUnixMs, h.ChunksDone = true, vm.StartedAtUnixMs, h.ChunksTotal
+		if !n.DisablePhase5 {
+			n.restored[req.SandboxId] = nodev1.RestoredFrom_RESTORED_FROM_DISK
+		}
+		now := time.Now()
+		vm.StartedAtUnixMs = now.UnixMilli()
+		if manifest != nil {
+			n.noteManifestLocked(req.GetFromManifest())
+		}
+		if n.lazy[req.SandboxId] != nil {
+			n.startLazyLocked(req.SandboxId, now)
+		} else if h := vm.Hydration; !h.Hydrated { // eager restore: all local at READY
+			h.Hydrated, h.HydratedAtUnixMs, h.ChunksDone, h.ReadOrderFinal = true, vm.StartedAtUnixMs, h.ChunksTotal, true
 		}
 	}()
 	return n.waitReady(ctx, vm)
 }
 
 // diskFreeMibLocked is the disk offer minus the disk of every VM the node
-// still holds, stopped ones included (a stopped VM keeps its disk), floored at
-// zero. Callers hold n.mu.
+// still holds, stopped ones included (a stopped VM keeps its disk), and minus
+// the memory snapshots, floored at zero. Callers hold n.mu.
 func (n *Node) diskFreeMibLocked() uint64 {
 	var used uint64 // GiB; saturating, a VM record can carry any uint64
 	for _, vm := range n.vms {
@@ -222,14 +298,17 @@ func (n *Node) diskFreeMibLocked() uint64 {
 	if left > math.MaxUint64>>10 {
 		return math.MaxUint64 // the MiB conversion would overflow
 	}
-	return left << 10
+	mem := (n.memoryBytesLocked() + 1<<20 - 1) >> 20 // memory snapshots, in MiB rounded up
+	return (left << 10) - min(mem, left<<10)
 }
 
 // roomLocked reports whether res fits next to every VM that holds capacity
-// (all but STOPPED ones), leaving out except. Callers hold n.mu.
+// (all but STOPPED ones), leaving out except, and every inspector. Callers
+// hold n.mu.
 func (n *Node) roomLocked(except string, res *nodev1.Resources) bool {
-	var used uint32
-	var usedMem uint64
+	k := uint64(n.inspectorsUsingLocked())
+	used := uint32(k) * inspectorResources.GetVcpus()
+	usedMem := k * inspectorResources.GetMemoryMib()
 	for id, vm := range n.vms {
 		if id == except || vm.State == nodev1.VMState_VM_STATE_STOPPED {
 			continue
@@ -262,6 +341,9 @@ func (n *Node) boot(ctx context.Context, req *nodev1.CreateVMRequest, manifest *
 				return err
 			}
 		}
+		if err := writeFakeImage(dir); err != nil {
+			return err
+		}
 	}
 	if n.BootDelay > 0 {
 		select {
@@ -279,7 +361,7 @@ func (n *Node) waitReady(ctx context.Context, vm *nodev1.VM) (*nodev1.VM, error)
 	for {
 		n.mu.Lock()
 		current := n.vms[vm.SandboxId] == vm
-		out := cloneVM(vm)
+		out := n.viewLocked(vm)
 		n.mu.Unlock()
 		switch {
 		case !current:
@@ -304,7 +386,7 @@ func (n *Node) GetVM(_ context.Context, req *nodev1.GetVMRequest) (*nodev1.VM, e
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", req.GetSandboxId())
 	}
-	return cloneVM(vm), nil
+	return n.viewLocked(vm), nil
 }
 
 func (n *Node) ListVMs(context.Context, *nodev1.ListVMsRequest) (*nodev1.ListVMsResponse, error) {
@@ -312,14 +394,24 @@ func (n *Node) ListVMs(context.Context, *nodev1.ListVMsRequest) (*nodev1.ListVMs
 	defer n.mu.Unlock()
 	out := &nodev1.ListVMsResponse{}
 	for _, id := range slices.Sorted(maps.Keys(n.vms)) {
-		out.Vms = append(out.Vms, cloneVM(n.vms[id]))
+		out.Vms = append(out.Vms, n.viewLocked(n.vms[id]))
 	}
 	return out, nil
 }
 
 func (n *Node) DeleteVM(_ context.Context, req *nodev1.DeleteVMRequest) (*nodev1.DeleteVMResponse, error) {
 	n.mu.Lock()
+	n.closing[req.GetSandboxId()]++ // no Exec or StartProcess from here on
+	defer func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.closing[req.GetSandboxId()]--; n.closing[req.GetSandboxId()] == 0 {
+			delete(n.closing, req.GetSandboxId())
+		}
+	}()
 	bt := n.boots[req.GetSandboxId()]
+	n.eraseMemoryLocked(req.GetSandboxId()) // suspended commands end LOST first
+	n.endCommandsLocked(req.GetSandboxId(), nodev1.CommandStatus_COMMAND_STATUS_STOPPED, false)
 	n.mu.Unlock()
 	if bt != nil { // fence: stop the boot and wait for it before removing files
 		bt.cancel()
@@ -330,7 +422,14 @@ func (n *Node) DeleteVM(_ context.Context, req *nodev1.DeleteVMRequest) (*nodev1
 	delete(n.vms, req.GetSandboxId())
 	delete(n.env, req.GetSandboxId())
 	delete(n.procs, req.GetSandboxId())
+	delete(n.lazy, req.GetSandboxId())
+	delete(n.vmCalls, req.GetSandboxId())
+	delete(n.environs, req.GetSandboxId())
+	delete(n.held, req.GetSandboxId())
+	delete(n.readOnly, req.GetSandboxId())
+	n.forgetPhase5Locked(req.GetSandboxId())
 	n.mu.Unlock()
+	n.endPhase3(req.GetSandboxId(), true)
 	if req.GetSandboxId() != "" {
 		if err := os.RemoveAll(n.vmDir(req.GetSandboxId())); err != nil {
 			return nil, status.Errorf(codes.Internal, "remove disk: %v", err)
@@ -401,9 +500,28 @@ func (n *Node) Exec(req *nodev1.ExecRequest, stream grpc.ServerStreamingServer[n
 		return err
 	}
 
-	n.mu.Lock()
-	vmEnv := n.env[req.SandboxId]
-	n.mu.Unlock()
+	capture, err := n.wantsCapture(req.GetCommandId(), req.GetCapture())
+	if err != nil {
+		return err
+	}
+	ex := &execRun{sandbox: req.GetSandboxId(), command: req.GetCommand()}
+	if capture {
+		n.mu.Lock()
+		ex.j, err = n.newJournalLocked(ex.sandbox, req.GetCommandId(), 0, req.GetCommand(), req.GetCapture().GetMaxStreamBytes())
+		n.mu.Unlock()
+		if err != nil {
+			return err
+		}
+	}
+	// A command that never starts leaves no journal.
+	defer func() {
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		delete(n.execs, ex)
+		if ex.j != nil && ex.j.started == 0 {
+			n.dropJournalLocked(ex.j)
+		}
+	}()
 
 	ctx := stream.Context()
 	var cancel context.CancelFunc = func() {}
@@ -414,20 +532,7 @@ func (n *Node) Exec(req *nodev1.ExecRequest, stream grpc.ServerStreamingServer[n
 
 	cmd := exec.CommandContext(ctx, "bash", "-c", req.GetCommand())
 	cmd.Dir = filepath.Join(dir, rel)
-	cmd.Env = []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + filepath.Join(dir, "home/user"),
-		"USER=user",
-		"LANG=C.UTF-8",
-	}
-	env := maps.Clone(vmEnv)
-	if env == nil {
-		env = map[string]string{}
-	}
-	maps.Copy(env, req.GetEnv())
-	for _, k := range slices.Sorted(maps.Keys(env)) {
-		cmd.Env = append(cmd.Env, k+"="+env[k])
-	}
+	cmd.Env = n.commandEnv(dir, req.GetSandboxId(), req.GetEnv())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = 5 * time.Second
@@ -443,6 +548,15 @@ func (n *Node) Exec(req *nodev1.ExecRequest, stream grpc.ServerStreamingServer[n
 	if err := cmd.Start(); err != nil {
 		return status.Errorf(codes.Internal, "start: %v", err)
 	}
+	ex.pid, ex.started = int32(cmd.Process.Pid), start.UnixMilli()
+	n.mu.Lock()
+	err = n.startExecLocked(ex)
+	n.mu.Unlock()
+	if err != nil {
+		cmd.Cancel()
+		cmd.Wait()
+		return err
+	}
 
 	var sendMu sync.Mutex
 	send := func(ev *nodev1.ExecEvent) error {
@@ -453,14 +567,15 @@ func (n *Node) Exec(req *nodev1.ExecRequest, stream grpc.ServerStreamingServer[n
 	if err := send(&nodev1.ExecEvent{Event: &nodev1.ExecEvent_Started_{Started: &nodev1.ExecEvent_Started{Pid: int32(cmd.Process.Pid)}}}); err != nil {
 		cmd.Cancel()
 		cmd.Wait()
+		n.endExec(ex, nodev1.CommandStatus_COMMAND_STATUS_KILLED, nil)
 		return err
 	}
 	var wg sync.WaitGroup
-	pump := func(r io.Reader, wrap func([]byte) *nodev1.ExecEvent) {
+	pump := func(r io.Reader, out int, wrap func([]byte) *nodev1.ExecEvent) {
 		buf := make([]byte, 32<<10)
 		for {
 			k, err := r.Read(buf)
-			if k > 0 {
+			if k > 0 && n.execOutput(ex, out, buf[:k]) {
 				send(wrap(slices.Clone(buf[:k])))
 			}
 			if err != nil {
@@ -469,15 +584,18 @@ func (n *Node) Exec(req *nodev1.ExecRequest, stream grpc.ServerStreamingServer[n
 		}
 	}
 	wg.Go(func() {
-		pump(stdout, func(b []byte) *nodev1.ExecEvent { return &nodev1.ExecEvent{Event: &nodev1.ExecEvent_Stdout{Stdout: b}} })
+		pump(stdout, 0, func(b []byte) *nodev1.ExecEvent { return &nodev1.ExecEvent{Event: &nodev1.ExecEvent_Stdout{Stdout: b}} })
 	})
 	wg.Go(func() {
-		pump(stderr, func(b []byte) *nodev1.ExecEvent { return &nodev1.ExecEvent{Event: &nodev1.ExecEvent_Stderr{Stderr: b}} })
+		pump(stderr, 1, func(b []byte) *nodev1.ExecEvent { return &nodev1.ExecEvent{Event: &nodev1.ExecEvent_Stderr{Stderr: b}} })
 	})
 	wg.Wait()
 	waitErr := cmd.Wait()
 
 	if stream.Context().Err() != nil {
+		if err := n.endExec(ex, nodev1.CommandStatus_COMMAND_STATUS_KILLED, nil); err != nil {
+			return err
+		}
 		return status.FromContextError(stream.Context().Err()).Err()
 	}
 	exit := &nodev1.ExecEvent_Exit{DurationMs: time.Since(start).Milliseconds()}
@@ -493,7 +611,11 @@ func (n *Node) Exec(req *nodev1.ExecRequest, stream grpc.ServerStreamingServer[n
 			exit.Signal = signalName(ws.Signal())
 		}
 	} else if waitErr != nil {
+		n.endExec(ex, nodev1.CommandStatus_COMMAND_STATUS_LOST, nil)
 		return status.Errorf(codes.Internal, "wait: %v", waitErr)
+	}
+	if err := n.endExec(ex, nodev1.CommandStatus_COMMAND_STATUS_EXITED, exit); err != nil {
+		return err
 	}
 	return send(&nodev1.ExecEvent{Event: &nodev1.ExecEvent_Exit_{Exit: exit}})
 }
@@ -604,6 +726,10 @@ func (n *Node) SaveSnapshot(_ context.Context, req *nodev1.SaveSnapshotRequest) 
 		os.RemoveAll(n.snapDir(req.SnapshotId))
 		return nil, status.Errorf(codes.Internal, "copy: %v", err)
 	}
+	if err := os.RemoveAll(filepath.Join(n.snapDir(req.SnapshotId), runDir)); err != nil { // guest RAM is not on the disk
+		os.RemoveAll(n.snapDir(req.SnapshotId))
+		return nil, status.Errorf(codes.Internal, "copy: %v", err)
+	}
 	s := &nodev1.Snapshot{
 		SnapshotId:      req.SnapshotId,
 		SourceSandboxId: req.SandboxId,
@@ -629,3 +755,17 @@ func (n *Node) DeleteSnapshot(_ context.Context, req *nodev1.DeleteSnapshotReque
 }
 
 func cloneVM(vm *nodev1.VM) *nodev1.VM { return proto.Clone(vm).(*nodev1.VM) }
+
+// validMachineID reports whether id is a machine id CreateVMRequest accepts:
+// 32 lowercase hex digits, not all zeros.
+func validMachineID(id string) bool {
+	if len(id) != 32 || strings.Trim(id, "0") == "" {
+		return false
+	}
+	for i := range len(id) {
+		if c := id[i]; !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}

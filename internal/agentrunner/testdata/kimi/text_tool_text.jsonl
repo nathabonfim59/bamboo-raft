@@ -1,0 +1,9 @@
+# hand-written: text, then a tool (call with rawInput at once, result by rawOutput), then text again.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session_k1","configOptions":[{"type":"select","id":"model","category":"model","currentValue":"mock","options":[{"value":"mock","name":"mock-model"},{"value":"other","name":"other-model"}]},{"type":"select","id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Let me "}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"look."}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"tool_call","toolCallId":"t9","title":"Read","kind":"read","status":"in_progress","rawInput":{"path":"/w/a"},"content":[]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t9","status":"completed","rawOutput":{"lines":3}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Found it."}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

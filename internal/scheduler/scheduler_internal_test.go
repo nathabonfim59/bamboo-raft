@@ -23,6 +23,7 @@ import (
 // replayStore lets the failFast final-replay test simulate a duplicate that
 // commits while the admission budget expires.
 type replayStore struct {
+	startNeeds
 	replays int
 	hit     db.CreateSandboxResult
 }
@@ -61,6 +62,7 @@ func (blockingInfoClient) Info(ctx context.Context, _ *nodev1.InfoRequest, _ ...
 }
 
 type cancelReplayStore struct {
+	startNeeds
 	replays int
 	hit     db.CreateSandboxResult
 }
@@ -207,6 +209,7 @@ func TestProbeLogsFixedReasonNotNodeText(t *testing.T) {
 // roomStore is a deterministic Store for the real Admit placement and restore
 // branches. It never needs PostgreSQL.
 type roomStore struct {
+	startNeeds
 	nodes   []db.Node
 	created []db.CreateSandboxParams
 }

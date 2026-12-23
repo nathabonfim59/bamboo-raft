@@ -103,7 +103,7 @@ func TestCommitStoppedClearsProcessAndError(t *testing.T) {
 	s, _ := stopTestStore(t)
 	id := "bx_22222222"
 	stopTestVM(t, s, id)
-	if err := s.WriteLaunchIntent(id); err != nil {
+	if err := s.WriteLaunchIntent(id, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetVMError(id, "boot failed hard"); err != nil {
@@ -137,7 +137,7 @@ func TestCommitReadyRecordsStartAndClearsStop(t *testing.T) {
 	if err := s.CommitStopped(id, 1000); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.CommitReady(id, 2000); err != nil {
+	if _, err := s.CommitReady(id, 2000); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.ReadVM(id)
@@ -150,7 +150,7 @@ func TestCommitReadyRecordsStartAndClearsStop(t *testing.T) {
 	if got.Stopped() {
 		t.Fatalf("a ready VM still reports stopped: %+v", got)
 	}
-	if err := s.CommitReady(id, 0); err == nil {
+	if _, err := s.CommitReady(id, 0); err == nil {
 		t.Fatal("CommitReady accepted a zero timestamp")
 	}
 }
@@ -163,7 +163,7 @@ func TestPrepareStartReplacesFieldsButKeepsStopMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 5},
-		map[string]string{"NEW": "2"}, "second")
+		map[string]string{"NEW": "2"}, "second", false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,13 +185,13 @@ func TestPrepareStartReplacesFieldsButKeepsStopMarker(t *testing.T) {
 	}
 
 	// A shrink is refused; a non-stopped VM is refused.
-	if err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB}, nil, ""); err == nil {
+	if err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB}, nil, "", false); err == nil {
 		t.Fatal("PrepareStart accepted a shrinking disk")
 	}
-	if err := s.WriteLaunchIntent(id); err != nil {
+	if err := s.WriteLaunchIntent(id, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 9}, nil, ""); err == nil {
+	if err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 9}, nil, "", false); err == nil {
 		t.Fatal("PrepareStart accepted a VM with a process record")
 	}
 }
@@ -204,11 +204,11 @@ func TestRevertStartRestoresTheOriginalFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 5},
-		map[string]string{"NEW": "2"}, "second"); err != nil {
+		map[string]string{"NEW": "2"}, "second", false); err != nil {
 		t.Fatal(err)
 	}
 	// A revert may restore a size smaller than the (grown) disk file.
-	if err := s.RevertStart(id, original.Resources, original.Env, original.Hostname); err != nil {
+	if err := s.RevertStart(id, original.Resources, original.Env, original.Hostname, false); err != nil {
 		t.Fatal(err)
 	}
 	got, err := s.ReadVM(id)
@@ -225,10 +225,10 @@ func TestRevertStartRestoresTheOriginalFields(t *testing.T) {
 		t.Fatalf("revert lost the stop marker: %+v", got)
 	}
 	// A revert of a VM with a live process record is refused.
-	if err := s.WriteLaunchIntent(id); err != nil {
+	if err := s.WriteLaunchIntent(id, ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RevertStart(id, original.Resources, nil, ""); err == nil {
+	if err := s.RevertStart(id, original.Resources, nil, "", false); err == nil {
 		t.Fatal("RevertStart accepted a VM with a process record")
 	}
 }
@@ -335,7 +335,7 @@ func TestPrepareStartRenameFaultLeavesOldManifest(t *testing.T) {
 	s.cfg.Snapshots.Rename = func(root *os.Root, old, new string) error {
 		return errors.New("rename fault")
 	}
-	err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 5}, map[string]string{"N": "1"}, "next")
+	err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 5}, map[string]string{"N": "1"}, "next", false)
 	if err == nil {
 		t.Fatal("PrepareStart survived a rename fault")
 	}
@@ -364,7 +364,7 @@ func TestPrepareStartDirSyncFaultIsUncertainCommit(t *testing.T) {
 	s.cfg.Snapshots.SyncDir = func(root *os.Root, name string) error {
 		return errors.New("directory sync fault")
 	}
-	err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 5}, map[string]string{"N": "1"}, "next")
+	err := s.PrepareStart(id, Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: testGiB + 5}, map[string]string{"N": "1"}, "next", false)
 	if err == nil {
 		t.Fatal("PrepareStart survived a directory-sync fault")
 	}
@@ -382,5 +382,73 @@ func TestPrepareStartDirSyncFaultIsUncertainCommit(t *testing.T) {
 	}
 	if !got.Stopped() {
 		t.Fatalf("manifest lost its stop marker: %+v", got)
+	}
+}
+
+func TestCommitFencedIsDurableAndClearedByStart(t *testing.T) {
+	imager := &stopImager{}
+	dataDir, imageDir := t.TempDir(), t.TempDir()
+	s, err := Open(Config{DataDir: dataDir, ImageDir: imageDir, Imager: imager})
+	if err != nil {
+		t.Fatal(err)
+	}
+	storageWriteBase(t, s, "img-v0")
+	id := "bx_22222222"
+	original := stopTestVM(t, s, id)
+	if err := s.WriteLaunchIntent(id, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetVMError(id, "boot failed hard"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitFenced(id, 4242); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.ReadVM(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Stopped() || got.StoppedAtUnixMs != 4242 || got.FencedAtUnixMs != 4242 {
+		t.Fatalf("CommitFenced left = %+v; want a stopped record fenced at 4242", got)
+	}
+	if got.QEMU != nil || got.LastError != "" {
+		t.Fatalf("process record or error survived the fence: %+v", got)
+	}
+	if err := s.CommitFenced(id, 0); err == nil {
+		t.Fatal("CommitFenced accepted a zero timestamp")
+	}
+	if err := s.CommitFenced("bx_99999999", 1); err == nil {
+		t.Fatal("CommitFenced an unknown vm")
+	}
+
+	// The mark is durable: a fresh node process reads it back.
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s2, err := Open(Config{DataDir: dataDir, ImageDir: imageDir, Imager: imager})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s2.Close() })
+	got, err = s2.ReadVM(id)
+	if err != nil || got.FencedAtUnixMs != 4242 {
+		t.Fatalf("after restart = %+v, %v; want fenced at 4242", got, err)
+	}
+
+	// StartVM clears it: PrepareStart durably, CommitReady again at READY.
+	if err := s2.PrepareStart(id, original.Resources, original.Env, original.Hostname, false); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = s2.ReadVM(id); err != nil || got.FencedAtUnixMs != 0 {
+		t.Fatalf("after PrepareStart = %+v, %v; want the fence mark cleared", got, err)
+	}
+	if err := s2.CommitFenced(id, 5150); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.CommitReady(id, 6000); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = s2.ReadVM(id); err != nil || got.FencedAtUnixMs != 0 || got.Stopped() {
+		t.Fatalf("after CommitReady = %+v, %v; want READY with no fence mark", got, err)
 	}
 }

@@ -5,12 +5,15 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/netip"
 	"os"
 	"slices"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/ids"
@@ -19,8 +22,9 @@ import (
 var (
 	// ErrPoolExhausted reports that Config.Prefix has no free guest address.
 	ErrPoolExhausted = errors.New("nodenet: guest address pool exhausted")
-	// ErrPortExhausted reports that Config.SSHPorts has no free port.
-	ErrPortExhausted = errors.New("nodenet: SSH ingress port pool exhausted")
+	// ErrPortExhausted reports that an ingress port pool, Config.SSHPorts or
+	// Config.RawPorts, has no free port. The wrapping error names the pool.
+	ErrPortExhausted = errors.New("nodenet: ingress port pool exhausted")
 	// ErrClosed reports use of a Manager after Close.
 	ErrClosed = errors.New("nodenet: manager is closed")
 )
@@ -85,12 +89,35 @@ type Manager struct {
 	// manager's own namespace (the node's) and uses the host clock.
 	readSysctl func(context.Context, string) ([]byte, error)
 	now        func() time.Time
+	// dialControl, when set, replaces the SO_MARK control DialGuest installs
+	// on its net.Dialer; tests substitute it to dial without CAP_NET_ADMIN or
+	// to observe the call.
+	dialControl func(network, address string, c syscall.RawConn) error
 	// state is the durable allocation store; tests replace it to inject commit
 	// faults.
 	state stateStore
 
 	mu     sync.Mutex
 	allocs map[string]Allocation
+	// held is the set of sandboxes whose SSH ingress is held, an immutable
+	// snapshot replaced (publishHeldLocked) where the outcome of New, Setup,
+	// OpenIngress, Release and Reconcile is decided. IngressHeld reads it
+	// without m.mu, so it never waits for a ruleset.
+	held atomic.Pointer[map[string]struct{}]
+}
+
+// publishHeldLocked replaces the held snapshot with what m.allocs says now.
+// Callers hold m.mu and run it when the operation is over, so the snapshot
+// never says open before an open has succeeded, record included, and says
+// held again once a failed open was rolled back.
+func (m *Manager) publishHeldLocked() {
+	set := make(map[string]struct{})
+	for id, a := range m.allocs {
+		if a.IngressHeld {
+			set[id] = struct{}{}
+		}
+	}
+	m.held.Store(&set)
 }
 
 // New validates cfg, opens the state directory and loads the persisted
@@ -124,6 +151,7 @@ func New(cfg Config, deps Deps) (*Manager, error) {
 		state:      fileStates{},
 		allocs:     allocs,
 	}
+	m.publishHeldLocked()
 	m.log.Debug("nodenet: manager ready", "bridge", cfg.Bridge, "prefix", cfg.Prefix, "allocations", len(allocs))
 	return m, nil
 }
@@ -146,17 +174,23 @@ func (m *Manager) Close() error {
 // was closed (a retry or a node restart), it returns the same address, MAC, TAP
 // and SSH port and re-applies the rules.
 //
+// holdIngress is the value of this start: true leaves the sandbox's SSH
+// ingress closed (no DNAT, forward or reply rule) until OpenIngress. An
+// adopted allocation takes it, in the ruleset and on disk, before Setup
+// returns; raw ports are never held.
+//
 // Setup returns before QEMU starts. The descriptors in the lease are already
 // usable; the TAP is brought up only after the rules that constrain it exist,
 // so no frame can escape unvalidated. The caller owns the descriptors and must
 // Close the lease once QEMU has them: a second TUNSETIFF on a TAP that another
 // descriptor still holds fails with EBUSY by design.
-func (m *Manager) Setup(ctx context.Context, sandboxID string) (*Lease, error) {
+func (m *Manager) Setup(ctx context.Context, sandboxID string, holdIngress bool) (*Lease, error) {
 	if !ids.ValidSandbox(sandboxID) {
 		return nil, fmt.Errorf("nodenet: invalid sandbox id %q", sandboxID)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.publishHeldLocked()
 	if m.root == nil {
 		return nil, ErrClosed
 	}
@@ -164,8 +198,21 @@ func (m *Manager) Setup(ctx context.Context, sandboxID string) (*Lease, error) {
 		return nil, err
 	}
 	if existing, ok := m.allocs[sandboxID]; ok {
-		lease, err := m.activate(ctx, existing, true)
+		adopted := existing.clone()
+		adopted.IngressHeld = holdIngress
+		m.allocs[sandboxID] = adopted
+		lease, err := m.activate(ctx, adopted, true)
 		if err != nil {
+			if existing.IngressHeld != holdIngress {
+				// Back to what the record on disk says, in memory and in
+				// the rules, so the three never disagree for long.
+				m.allocs[sandboxID] = existing
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+				defer cancel()
+				if rerr := m.applyRules(cleanupCtx); rerr != nil {
+					err = errors.Join(err, fmt.Errorf("restore rules: %w", rerr))
+				}
+			}
 			return nil, fmt.Errorf("nodenet: adopt %s: %w", sandboxID, err)
 		}
 		return lease, nil
@@ -180,6 +227,7 @@ func (m *Manager) Setup(ctx context.Context, sandboxID string) (*Lease, error) {
 	if err != nil {
 		return nil, err
 	}
+	alloc.IngressHeld = holdIngress
 	lease, err := m.activate(ctx, alloc, false)
 	if err != nil {
 		return nil, fmt.Errorf("nodenet: setup %s: %w", sandboxID, err)
@@ -353,7 +401,7 @@ func (m *Manager) openVhost(ctx context.Context) (*os.File, error) {
 
 func (m *Manager) lease(a Allocation, tap, vhost *os.File) *Lease {
 	lease := &Lease{
-		Allocation: a,
+		Allocation: a.clone(),
 		Resolvers:  slices.Clone(m.cfg.Resolvers),
 		Tap:        tap,
 		Vhost:      vhost,
@@ -378,6 +426,7 @@ func (m *Manager) lease(a Allocation, tap, vhost *os.File) *Lease {
 func (m *Manager) Release(ctx context.Context, sandboxID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.publishHeldLocked()
 	if m.root == nil {
 		return ErrClosed
 	}
@@ -447,6 +496,38 @@ func (m *Manager) release(ctx context.Context, sandboxID string) error {
 	return nil
 }
 
+// Leftovers counts what the host still holds for sandboxID, read again from
+// the host and not from the manager's maps: the TAP of its name, whatever
+// owns it, its state file and a temporary file of it. Release removes all
+// three for a sandbox whose TAP is its own.
+func (m *Manager) Leftovers(ctx context.Context, sandboxID string) (int, error) {
+	if !ids.ValidSandbox(sandboxID) {
+		return 0, fmt.Errorf("nodenet: invalid sandbox id %q", sandboxID)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.root == nil {
+		return 0, ErrClosed
+	}
+	left := 0
+	link, err := m.linkInfo(ctx, tapFor(sandboxID))
+	if err != nil {
+		return 0, fmt.Errorf("nodenet: leftovers of %s: %w", sandboxID, err)
+	}
+	if link.Kind != "" {
+		left++
+	}
+	for _, name := range []string{stateName(sandboxID), tmpPrefix + stateName(sandboxID)} {
+		switch _, err := m.root.Lstat(name); {
+		case err == nil:
+			left++
+		case !errors.Is(err, fs.ErrNotExist):
+			return 0, fmt.Errorf("nodenet: leftovers of %s: %w", sandboxID, err)
+		}
+	}
+	return left, nil
+}
+
 // ReconcileReport lists what Reconcile released or swept.
 type ReconcileReport struct {
 	// Released holds sandbox ids with a durable allocation that were released,
@@ -465,6 +546,7 @@ type ReconcileReport struct {
 func (m *Manager) Reconcile(ctx context.Context, live []string) (ReconcileReport, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	defer m.publishHeldLocked()
 	if m.root == nil {
 		return ReconcileReport{}, ErrClosed
 	}
@@ -502,13 +584,74 @@ func (m *Manager) Reconcile(ctx context.Context, live []string) (ReconcileReport
 	return report, nil
 }
 
+// IngressHeld reports whether the sandbox's SSH ingress is held. A sandbox
+// without an allocation is not held.
+//
+// It never waits: it reads a snapshot published when each operation ended, not
+// m.mu, which Setup, Release, OpenIngress and Reconcile hold while nft and ip
+// run. It is safe to call under any other lock.
+func (m *Manager) IngressHeld(sandboxID string) bool {
+	set := m.held.Load()
+	if set == nil {
+		return false
+	}
+	_, ok := (*set)[sandboxID]
+	return ok
+}
+
+// OpenIngress ends the hold of the sandbox's SSH ingress. The ruleset changes
+// first and the durable record second: if the ruleset fails nothing changed;
+// if the record cannot be written the ruleset is closed again and the error
+// returned, so a crash in between comes back closed and the caller repeats.
+// A sandbox that is not held, or unknown, is success and changes nothing: no
+// ruleset is rendered.
+func (m *Manager) OpenIngress(ctx context.Context, sandboxID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	defer m.publishHeldLocked()
+	if m.root == nil {
+		return ErrClosed
+	}
+	held, ok := m.allocs[sandboxID]
+	if !ok || !held.IngressHeld {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	open := held.clone()
+	open.IngressHeld = false
+	m.allocs[sandboxID] = open
+	if err := m.applyRules(ctx); err != nil {
+		m.allocs[sandboxID] = held
+		return fmt.Errorf("nodenet: open ingress of %s: %w", sandboxID, err)
+	}
+	if err := m.state.Write(m.root, open); err != nil {
+		m.allocs[sandboxID] = held
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		errs := []error{fmt.Errorf("nodenet: record the open ingress of %s: %w", sandboxID, err)}
+		if rerr := m.applyRules(cleanupCtx); rerr != nil {
+			errs = append(errs, fmt.Errorf("close the ruleset again: %w", rerr))
+		}
+		// The rename may have committed before the error: write the held
+		// record again so the disk and the ruleset agree on closed.
+		if werr := m.state.Write(m.root, held); werr != nil {
+			errs = append(errs, fmt.Errorf("restore the held record: %w", werr))
+		}
+		return errors.Join(errs...)
+	}
+	m.log.Info("nodenet: ingress opened", "sandbox", sandboxID)
+	return nil
+}
+
 // Allocation returns a copy of the sandbox's durable allocation and whether it
 // exists.
 func (m *Manager) Allocation(sandboxID string) (Allocation, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	a, ok := m.allocs[sandboxID]
-	return a, ok
+	return a.clone(), ok
 }
 
 // Allocations returns every allocation ordered by guest address. It is the

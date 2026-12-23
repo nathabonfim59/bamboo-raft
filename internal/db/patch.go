@@ -55,7 +55,7 @@ func ValidateName(name string) error {
 
 // ValidateSubdomain checks the pinned subdomain shape: 3..40 lowercase ASCII
 // letters, digits and single hyphens; no leading, trailing or double
-// hyphens; and no `-desktop` or `-<number>` suffix (reserved for desktop and
+// hyphens; and no `-desktop`, `-browser` or `-<number>` suffix (reserved for the desktop, browser and
 // hosted-port routes). Violations answer [ErrInvalidSubdomain].
 func ValidateSubdomain(subdomain string) error {
 	if len(subdomain) < MinSubdomainLength || len(subdomain) > MaxSubdomainLength {
@@ -76,7 +76,7 @@ func ValidateSubdomain(subdomain string) error {
 			return ErrInvalidSubdomain
 		}
 	}
-	if strings.HasSuffix(subdomain, "-desktop") {
+	if strings.HasSuffix(subdomain, "-desktop") || strings.HasSuffix(subdomain, "-browser") {
 		return ErrInvalidSubdomain
 	}
 	if _, suffix, ok := strings.CutLast(subdomain, "-"); ok && suffix != "" && isDigits(suffix) {
@@ -114,7 +114,9 @@ type PatchSandboxParams struct {
 // ([ErrInvalidTTL]); it stores the configured duration and resets the
 // deadline from the database clock, while null clears both. A subdomain is
 // validated ([ErrInvalidSubdomain]) and globally unique among live sandboxes
-// ([ErrSubdomainTaken]). An empty patch returns the current row unchanged.
+// ([ErrSubdomainTaken]). A TTL the owner's quota profile does not allow,
+// null included, answers a quota refusal. An empty patch returns the
+// current row unchanged.
 func (s *Store) PatchSandbox(ctx context.Context, p PatchSandboxParams) (Sandbox, error) {
 	if p.Owner == uuid.Nil() {
 		return Sandbox{}, ErrNoOwner
@@ -132,10 +134,14 @@ func (s *Store) PatchSandbox(ctx context.Context, p PatchSandboxParams) (Sandbox
 		sets = append(sets, fmt.Sprintf("name = $%d", len(args)))
 	}
 	if p.TTL.Set {
+		if err := ValidateTTLSeconds(p.TTL.Seconds); err != nil {
+			return Sandbox{}, err
+		}
+		// A PATCH must not lift the auto-stop past what a create may ask for.
+		if err := s.checkTTLQuota(ctx, p.Owner, p.TTL.Seconds); err != nil {
+			return Sandbox{}, err
+		}
 		if p.TTL.Seconds != nil {
-			if err := ValidateTTLSeconds(p.TTL.Seconds); err != nil {
-				return Sandbox{}, err
-			}
 			args = append(args, *p.TTL.Seconds)
 			n := len(args)
 			sets = append(sets,

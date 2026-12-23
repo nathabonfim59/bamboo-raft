@@ -318,8 +318,9 @@ func TestMoveLostSandboxRefusals(t *testing.T) {
 	}
 }
 
-// TestFailLostSandbox fails a ready sandbox without a generation and
-// refuses one that has a generation (it is moved instead).
+// TestFailLostSandbox archives a ready sandbox without a generation and keeps
+// its disk, the only copy, on the lost node. It refuses one that has a
+// generation (it is moved instead) and a node that is back.
 func TestFailLostSandbox(t *testing.T) {
 	t.Run("no generation", func(t *testing.T) {
 		f := nlSetup(t)
@@ -328,22 +329,46 @@ func TestFailLostSandbox(t *testing.T) {
 			t.Fatal(err)
 		}
 		switch {
-		case got.State != db.StateError || got.ErrorReason != db.NodeLostReason:
-			t.Fatalf("state=%s reason=%q", got.State, got.ErrorReason)
-		case got.NodeID != nil || got.DiskNodeID != nil || got.Reserved != (db.Resources{}):
-			t.Fatalf("node=%v disk=%v reserved=%+v", got.NodeID, got.DiskNodeID, got.Reserved)
+		case got.State != db.StateArchived || got.ErrorReason != db.NodeLostReason || got.StoppedAt == nil:
+			t.Fatalf("state=%s reason=%q stopped=%v, want archived node_lost", got.State, got.ErrorReason, got.StoppedAt)
+		case derefStr(got.NodeID) != "node-a" || derefStr(got.DiskNodeID) != "node-a" || !got.KeptDiskUnsaved:
+			t.Fatalf("node=%v disk=%v unsaved=%v, want the only copy on node-a", got.NodeID, got.DiskNodeID, got.KeptDiskUnsaved)
+		case got.Reserved != db.Resources{DiskGiB: f.sbx.Reserved.DiskGiB}:
+			t.Fatalf("reserved=%+v, want only the disk of %+v", got.Reserved, f.sbx.Reserved)
 		}
-		if r := nodeReserved(t, f.s, "node-a"); r != (db.Resources{}) {
-			t.Fatalf("node-a reserved = %+v", r)
+		webhookWantMove(t, f.s, f.sbx.ID, "state.archived", "ready")
+		for _, typ := range []string{"state.archived", "stop.completed"} {
+			if n := count(t, f.s, `SELECT count(*) FROM sandbox_events
+				WHERE sandbox_id = $1 AND type = $2 AND data->>'reason' = $3`, f.sbx.ID, typ, db.NodeLostReason); n != 1 {
+				t.Errorf("%s events with the reason = %d, want 1", typ, n)
+			}
 		}
-		if ev := f.openEvictions(t); len(ev) != 1 {
-			t.Fatalf("open evictions = %v", ev)
+		if r := nodeReserved(t, f.s, "node-a"); r != got.Reserved {
+			t.Fatalf("node-a reserved = %+v, want %+v", r, got.Reserved)
 		}
-		// The eviction is not the sandbox's current VM: reconciliation
-		// deletes it.
-		evs, err := f.s.OpenEvictions(t.Context(), "node-a")
-		if err != nil || len(evs) != 1 || evs[0].Current {
-			t.Fatalf("evictions = %+v, %v", evs, err)
+		if ev := f.openEvictions(t); len(ev) != 0 {
+			t.Fatalf("open evictions = %v, want none: the copy is the only one", ev)
+		}
+		// Stopping an archived sandbox answers its last stop, so there is one.
+		op, _, _, created, err := f.s.AcceptSandboxStop(t.Context(), f.own, f.sbx.ID, false)
+		if err != nil || created || op.ID != derefStr(got.StopOperationID) || op.Status != db.StopCompleted {
+			t.Fatalf("stop of the archived sandbox = %+v created=%v, %v; want its completed operation", op, created, err)
+		}
+		if _, err := f.s.FailLostSandbox(t.Context(), f.params(t)); !errors.Is(err, db.ErrConflict) {
+			t.Fatalf("second call = %v, want ErrConflict", err)
+		}
+		if _, err := f.s.EvictLostDisk(t.Context(), f.params(t)); !errors.Is(err, db.ErrNoRestorableData) {
+			t.Fatalf("evict = %v, want ErrNoRestorableData", err)
+		}
+	})
+	t.Run("node back", func(t *testing.T) {
+		f := nlSetup(t)
+		rsmExec(t, f.s, `UPDATE nodes SET last_up_at = now() WHERE id = 'node-a'`)
+		if _, err := f.s.FailLostSandbox(t.Context(), f.params(t)); !errors.Is(err, db.ErrNodeNotLost) {
+			t.Fatalf("fail = %v, want ErrNodeNotLost", err)
+		}
+		if got := f.sandbox(t); got.State != db.StateReady || got.Reserved != f.sbx.Reserved {
+			t.Fatalf("row changed: %s reserved %+v", got.State, got.Reserved)
 		}
 	})
 	t.Run("with a generation", func(t *testing.T) {
@@ -416,6 +441,7 @@ func TestFinishLostStop(t *testing.T) {
 		case final.ID != op.ID || final.Status != db.StopCompleted:
 			t.Fatalf("operation = %+v", final)
 		}
+		webhookWantMove(t, f.s, f.sbx.ID, "state.archived", "archiving")
 		if r := nodeReserved(t, f.s, "node-a"); r != (db.Resources{}) {
 			t.Fatalf("node-a reserved = %+v", r)
 		}

@@ -270,6 +270,9 @@ func TestSnapshotGenerationSave(t *testing.T) {
 func TestSnapshotSaveSourceRules(t *testing.T) {
 	s, own := genStore(t)
 	sbx := snapshotReadySource(t, s, own, snapshotNode(t, s))
+	// A stopped source needs a completed generation to pin
+	// (TestSnapshotGenerationSaveStoppedAdmission covers the refusals).
+	genComplete(t, s, own, sbx.ID, time.Now().Add(-time.Minute))
 
 	// snapshots:false refuses a save before any artifact row exists.
 	genExec(t, s, `UPDATE sandboxes SET snapshots_enabled = false WHERE id = $1`, sbx.ID)

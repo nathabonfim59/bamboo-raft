@@ -1,0 +1,4 @@
+# hand-written: only the connectors noise on stderr, then a failure.
+#stderr Reading API keys from the system keyring (set them as environment variables to skip this)
+#stderr Couldn't load your connectors: Failed to load connectors (HTTP 401). Their tools are unavailable in this session.
+#exit 1

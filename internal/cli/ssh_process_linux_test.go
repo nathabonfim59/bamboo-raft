@@ -3,6 +3,7 @@
 package cli
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json/v2"
@@ -20,6 +21,11 @@ import (
 
 	"golang.org/x/sys/unix"
 )
+
+// sshPTYGuard is the one generous limit the PTY tests use to report a hang.
+// It is never a synchronization delay: every wait below is an event (output,
+// pipe, process exit) and the guard only turns a lost event into a failure.
+const sshPTYGuard = 20 * time.Second
 
 // sshPTYResult is what the re-exec helper reports to the outer test.
 type sshPTYResult struct {
@@ -49,17 +55,26 @@ func TestRunProcessForegroundPTY(t *testing.T) {
 				"BBRAFT_SSH_PTY_RESULT="+resultPath,
 			)
 			if mode == "restorehang" {
+				// The script reports its pid through a FIFO: the write blocks
+				// until the helper reads it, so the helper learns the pid at
+				// the moment the script is running, not by polling a file.
 				scriptPath := filepath.Join(helperDir, "restore-helper.sh")
+				fifoPath := filepath.Join(helperDir, "helper.pid")
+				if err := unix.Mkfifo(fifoPath, 0o600); err != nil {
+					t.Fatalf("make pid fifo: %v", err)
+				}
 				script := "#!/bin/sh\necho $$ > \"$BBRAFT_SSH_PTY_HELPER_PID\"\nexec sleep 30\n"
 				if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
 					t.Fatalf("write hanging helper: %v", err)
 				}
 				environment = append(environment,
 					"BBRAFT_SSH_PTY_HELPER_SCRIPT="+scriptPath,
-					"BBRAFT_SSH_PTY_HELPER_PID="+filepath.Join(helperDir, "helper.pid"),
+					"BBRAFT_SSH_PTY_HELPER_PID="+fifoPath,
 				)
 			}
-			helperCtx, cancelHelper := context.WithTimeout(t.Context(), 20*time.Second)
+			// The helper's own guards (sshPTYGuard) report a hang with a
+			// message; this outer limit only catches a wedged helper process.
+			helperCtx, cancelHelper := context.WithTimeout(t.Context(), 2*sshPTYGuard)
 			defer cancelHelper()
 			command := exec.CommandContext(helperCtx, os.Args[0], "-test.run=^TestSSHRunProcessPTYHelper$")
 			command.Env = environment
@@ -143,9 +158,16 @@ func sshPTYHelper(mode string, result *sshPTYResult) error {
 	if err != nil {
 		return err
 	}
-	// The descriptors stay open until the helper process exits. Closing the
-	// controlling terminal while it is still our session's tty would deliver
-	// SIGHUP to this process before it can report its result.
+	// The helper owns both ends for the whole mode and closes them only when
+	// the mode is over. os.NewFile attaches a finalizer, so an end the mode
+	// stopped referencing would be closed by any GC; closing the master hangs up
+	// the slave (TIOCGPGRP then fails with EIO, fork with ENOTTY). The deferred
+	// close references both, and the helper ignores the SIGHUP it causes
+	// (TestSSHRunProcessPTYHelper), so the result is still reported.
+	defer func() {
+		_ = slave.Close()
+		_ = master.Close()
+	}()
 
 	if _, err := unix.Setsid(); err != nil {
 		return fmt.Errorf("setsid: %w", err)
@@ -202,7 +224,7 @@ func sshOpenPTY() (*os.File, *os.File, error) {
 // sshPTYRead proves the child in its own foreground group can read the
 // terminal (no SIGTTIN) and that the original group is restored afterwards.
 func sshPTYRead(master, slave *os.File, ownPgrp int, result *sshPTYResult) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*sshPTYGuard)
 	command := ProcessCommand{
 		Path: "sh", Args: []string{"-c", "read line; echo got:$line"},
 		Stdin: slave, Stdout: slave, Stderr: slave, Foreground: true,
@@ -216,7 +238,7 @@ func sshPTYRead(master, slave *os.File, ownPgrp int, result *sshPTYResult) error
 		if !finished {
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(sshPTYGuard):
 			}
 		}
 	}()
@@ -248,7 +270,7 @@ func sshPTYRead(master, slave *os.File, ownPgrp int, result *sshPTYResult) error
 	select {
 	case output := <-outputCh:
 		result.Output = output
-	case <-time.After(5 * time.Second):
+	case <-time.After(sshPTYGuard):
 		return errors.New("terminal read never completed; child may be stopped by SIGTTIN")
 	}
 	select {
@@ -257,7 +279,7 @@ func sshPTYRead(master, slave *os.File, ownPgrp int, result *sshPTYResult) error
 		if err != nil {
 			return err
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(sshPTYGuard):
 		return errors.New("child did not exit")
 	}
 	if err := sshPTYCheckRestored(slave, ownPgrp, result); err != nil {
@@ -283,7 +305,7 @@ func sshPTYCancel(master, slave *os.File, ownPgrp int, result *sshPTYResult) err
 		if !finished {
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
+			case <-time.After(sshPTYGuard):
 			}
 		}
 	}()
@@ -318,9 +340,16 @@ func sshPTYCancel(master, slave *os.File, ownPgrp int, result *sshPTYResult) err
 	var descendant int
 	select {
 	case descendant = <-pidCh:
-	case <-time.After(5 * time.Second):
+	case <-time.After(sshPTYGuard):
 		return errors.New("did not receive the grandchild pid")
 	}
+	// The pidfd is taken while the descendant is certainly alive (it just
+	// reported its pid and sleeps 30 s), so it names that process for good.
+	exited, err := sshPTYOpenPidfd(descendant)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(exited)
 	cancel()
 	select {
 	case err := <-done:
@@ -328,21 +357,13 @@ func sshPTYCancel(master, slave *os.File, ownPgrp int, result *sshPTYResult) err
 		if !errors.Is(err, context.Canceled) {
 			return fmt.Errorf("run error = %v, want context.Canceled", err)
 		}
-	case <-time.After(5 * time.Second):
+	case <-time.After(sshPTYGuard):
 		return errors.New("cancelled child did not stop")
 	}
-	gone := false
-	for range 40 {
-		if err := syscall.Kill(descendant, 0); errors.Is(err, syscall.ESRCH) {
-			gone = true
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
+	if err := sshPTYWaitExit(exited); err != nil {
+		return fmt.Errorf("cancellation left the descendant running: %w", err)
 	}
-	result.DescendantGone = gone
-	if !gone {
-		return errors.New("cancellation left the descendant running")
-	}
+	result.DescendantGone = true
 	if err := sshPTYCheckRestored(slave, ownPgrp, result); err != nil {
 		return err
 	}
@@ -354,8 +375,14 @@ func sshPTYRestoreHelper() (string, error) {
 	return sshRestorePreflight(nil)
 }
 
-// sshPTYStartForegroundChild starts a long-lived sh in its own group and waits
-// until the kernel reports it as the terminal foreground group.
+// sshPTYStartForegroundChild starts a long-lived sh in its own group and checks
+// that the kernel reports it as the terminal foreground group.
+//
+// No polling is needed: os/exec forks, the child runs setpgid and TIOCSPGRP
+// (Foreground) before exec, and Start returns only once the exec has happened
+// (or failed with the child's errno). So the foreground group is already the
+// child's pid when Start returns, and any TIOCGPGRP error is a real failure of
+// the terminal, reported as such.
 func sshPTYStartForegroundChild(slave *os.File) (*exec.Cmd, error) {
 	command := exec.Command("sh", "-c", "sleep 30")
 	command.Stdin, command.Stdout, command.Stderr = slave, slave, slave
@@ -368,15 +395,16 @@ func sshPTYStartForegroundChild(slave *os.File) (*exec.Cmd, error) {
 		return nil, fmt.Errorf("start foreground child: %w", err)
 	}
 	pid := command.Process.Pid
-	for range 40 {
-		pgrp, err := unix.IoctlGetInt(int(slave.Fd()), unix.TIOCGPGRP)
-		if err == nil && pgrp == pid {
-			return command, nil
-		}
-		time.Sleep(25 * time.Millisecond)
+	pgrp, err := unix.IoctlGetInt(int(slave.Fd()), unix.TIOCGPGRP)
+	if err != nil {
+		sshPTYStopForegroundChild(command)
+		return nil, fmt.Errorf("TIOCGPGRP after starting the foreground child: %w", err)
 	}
-	sshPTYStopForegroundChild(command)
-	return nil, errors.New("child never became the foreground group")
+	if pgrp != pid {
+		sshPTYStopForegroundChild(command)
+		return nil, fmt.Errorf("foreground group = %d, want the child's group %d", pgrp, pid)
+	}
+	return command, nil
 }
 
 // sshPTYStopForegroundChild kills the child's group and joins it.
@@ -444,7 +472,8 @@ func sshPTYRestoreError(slave *os.File, ownPgrp int, result *sshPTYResult) error
 		return err
 	}
 	defer sshPTYStopForegroundChild(command)
-	err = restoreForegroundNoopTimeout(falsePath, slave, ownPgrp, time.Second)
+	// `false` exits non-zero on its own; the guard only reports a hang.
+	err = restoreForegroundNoopUntil(falsePath, slave, ownPgrp, time.After(sshPTYGuard))
 	if err == nil {
 		return errors.New("failing restore helper reported success")
 	}
@@ -462,8 +491,8 @@ func sshPTYRestoreError(slave *os.File, ownPgrp int, result *sshPTYResult) error
 // pid, never by the original group (which contains this helper process).
 func sshPTYRestoreHang(slave *os.File, ownPgrp int, result *sshPTYResult) error {
 	script := os.Getenv("BBRAFT_SSH_PTY_HELPER_SCRIPT")
-	pidFile := os.Getenv("BBRAFT_SSH_PTY_HELPER_PID")
-	if script == "" || pidFile == "" {
+	pidFifo := os.Getenv("BBRAFT_SSH_PTY_HELPER_PID")
+	if script == "" || pidFifo == "" {
 		return errors.New("hanging helper paths are missing")
 	}
 	command, err := sshPTYStartForegroundChild(slave)
@@ -471,7 +500,34 @@ func sshPTYRestoreHang(slave *os.File, ownPgrp int, result *sshPTYResult) error 
 		return err
 	}
 	defer sshPTYStopForegroundChild(command)
-	err = restoreForegroundNoopTimeout(script, slave, ownPgrp, 200*time.Millisecond)
+
+	// The script writes its pid to the FIFO as its first action. Only after
+	// that pid is read does expire fire, so the restore helper is abandoned
+	// while it provably runs, never before it started (which would leave no pid
+	// and no proof). A second sender, the guard, reports a script that never
+	// ran instead of hanging.
+	expire := make(chan time.Time, 1)
+	pidCh := make(chan int, 1)
+	go func() {
+		raw, readErr := os.ReadFile(pidFifo) // blocks until the script opens the FIFO
+		pid, _ := strconv.Atoi(strings.TrimSpace(string(raw)))
+		if readErr == nil && pid > 0 {
+			pidCh <- pid
+		}
+		select {
+		case expire <- time.Now():
+		default:
+		}
+	}()
+	guard := time.AfterFunc(sshPTYGuard, func() {
+		select {
+		case expire <- time.Now():
+		default:
+		}
+	})
+	defer guard.Stop()
+
+	err = restoreForegroundNoopUntil(script, slave, ownPgrp, expire)
 	if err == nil {
 		return errors.New("hanging restore helper reported success")
 	}
@@ -480,27 +536,18 @@ func sshPTYRestoreHang(slave *os.File, ownPgrp int, result *sshPTYResult) error 
 		return fmt.Errorf("error = %v, want terminal_restore_failed", err)
 	}
 	var helper int
-	for range 40 {
-		raw, readErr := os.ReadFile(pidFile)
-		if readErr == nil {
-			helper, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
-			if helper > 0 {
-				break
-			}
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
-	if helper <= 0 {
+	select {
+	case helper = <-pidCh:
+	default:
 		return errors.New("hanging helper never recorded its pid")
 	}
-	for range 40 {
-		if err := syscall.Kill(helper, 0); errors.Is(err, syscall.ESRCH) {
-			result.HelperGone = true
-			return nil
-		}
-		time.Sleep(25 * time.Millisecond)
+	// restoreForegroundNoopUntil joined the helper before returning, so it is
+	// reaped now: signal 0 must say there is no such process.
+	if err := syscall.Kill(helper, 0); !errors.Is(err, syscall.ESRCH) {
+		return fmt.Errorf("hanging helper %d was not killed by direct pid (kill 0: %v)", helper, err)
 	}
-	return errors.New("hanging helper was not killed by direct pid")
+	result.HelperGone = true
+	return nil
 }
 
 // sshPTYRestoreAfterCancel proves restoration does not depend on the caller's
@@ -566,50 +613,85 @@ func TestRunProcessExitAndGroupKill(t *testing.T) {
 		}
 	})
 	t.Run("group cancellation", func(t *testing.T) {
-		pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+		// The script reports the grandchild's pid on a pipe we own, so the pid
+		// arrives as an event (a blocking read), not by polling a file.
+		reader, writer, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("pipe: %v", err)
+		}
+		defer reader.Close()
+		defer writer.Close()
 		ctx, cancel := context.WithCancel(t.Context())
-		script := "sleep 30 & echo $! > " + pidFile + "; wait"
+		defer cancel()
 		done := make(chan error, 1)
 		go func() {
 			_, err := runProcess(ctx, ProcessCommand{
-				Path: "sh", Args: []string{"-c", script}, Stdin: strings.NewReader(""),
+				Path: "sh", Args: []string{"-c", "sleep 30 & echo $!; wait"},
+				Stdin: strings.NewReader(""), Stdout: writer,
 			})
 			done <- err
 		}()
-		var descendant int
-		for range 100 {
-			raw, err := os.ReadFile(pidFile)
-			if err == nil && len(raw) > 0 {
-				descendant, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
-				if descendant > 0 {
-					break
-				}
-			}
-			time.Sleep(20 * time.Millisecond)
+		if err := reader.SetReadDeadline(time.Now().Add(sshPTYGuard)); err != nil {
+			t.Fatalf("set read deadline: %v", err)
 		}
-		if descendant <= 0 {
-			cancel()
-			t.Fatal("grandchild pid was never written")
+		line, err := bufio.NewReader(reader).ReadString('\n')
+		if err != nil {
+			t.Fatalf("grandchild pid was never written: %v", err)
 		}
+		descendant, err := strconv.Atoi(strings.TrimSpace(line))
+		if err != nil || descendant <= 0 {
+			t.Fatalf("grandchild pid = %q", line)
+		}
+		// The grandchild is alive here (it sleeps 30 s), so the pidfd names it.
+		exited, err := sshPTYOpenPidfd(descendant)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unix.Close(exited)
 		cancel()
 		select {
 		case err := <-done:
 			if !errors.Is(err, context.Canceled) {
 				t.Fatalf("run error = %v, want context.Canceled", err)
 			}
-		case <-time.After(5 * time.Second):
+		case <-time.After(sshPTYGuard):
 			t.Fatal("cancelled child did not stop")
 		}
-		gone := false
-		for range 40 {
-			if err := syscall.Kill(descendant, 0); errors.Is(err, syscall.ESRCH) {
-				gone = true
-				break
-			}
-			time.Sleep(50 * time.Millisecond)
-		}
-		if !gone {
-			t.Fatal("group cancellation left the grandchild running")
+		if err := sshPTYWaitExit(exited); err != nil {
+			t.Fatalf("group cancellation left the grandchild running: %v", err)
 		}
 	})
+}
+
+// sshPTYOpenPidfd returns a pidfd for pid, which must be alive when it is
+// called; the descriptor then names that process even if the pid is reused.
+func sshPTYOpenPidfd(pid int) (int, error) {
+	fd, err := unix.PidfdOpen(pid, 0)
+	if err != nil {
+		return -1, fmt.Errorf("pidfd_open %d: %w", pid, err)
+	}
+	return fd, nil
+}
+
+// sshPTYWaitExit blocks until the process behind pidfd has exited (a pidfd is
+// readable from then on, zombie or reaped) and fails only after sshPTYGuard.
+func sshPTYWaitExit(pidfd int) error {
+	deadline := time.Now().Add(sshPTYGuard)
+	for {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return errors.New("process still running")
+		}
+		fds := []unix.PollFd{{Fd: int32(pidfd), Events: unix.POLLIN}}
+		n, err := unix.Poll(fds, int(remaining.Milliseconds())+1)
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("poll pidfd: %w", err)
+		}
+		if n > 0 {
+			return nil
+		}
+	}
 }

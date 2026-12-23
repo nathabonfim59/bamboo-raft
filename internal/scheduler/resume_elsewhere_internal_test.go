@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
@@ -26,6 +27,7 @@ type rsmStore struct {
 	*roomStore
 	sbx       db.Sandbox
 	gen       *db.Generation
+	genErr    error // LatestGeneration's error (a deleted newest snapshot)
 	evictions []string
 	sameErr   error
 	elseErr   map[string]error // per target node; nil accepts
@@ -45,6 +47,9 @@ func (s *rsmStore) AcceptSandboxResume(_ context.Context, p db.ResumeParams) (db
 }
 
 func (s *rsmStore) LatestGeneration(context.Context, uuid.UUID, string) (db.Generation, bool, error) {
+	if s.genErr != nil {
+		return db.Generation{}, false, s.genErr
+	}
 	if s.gen == nil {
 		return db.Generation{}, false, nil
 	}
@@ -140,6 +145,7 @@ func TestResumeArchivedDecisions(t *testing.T) {
 		name      string
 		sbx       func(db.Sandbox) db.Sandbox
 		gen       *db.Generation
+		genErr    error
 		evictions []string
 		sameErr   error
 		elseErr   map[string]error
@@ -205,6 +211,41 @@ func TestResumeArchivedDecisions(t *testing.T) {
 			sbx:     func(s db.Sandbox) db.Sandbox { s.State = db.StateArchiving; return s },
 			wantErr: db.ErrNoCapacity, wantSame: 1,
 		},
+		{
+			name: "unsaved disk, disk node fits", gen: gen,
+			sbx: func(s db.Sandbox) db.Sandbox { s.KeptDiskUnsaved = true; return s }, wantSame: 1,
+		},
+		{
+			name: "unsaved disk, disk node full", gen: gen, sameErr: db.ErrNoCapacity,
+			sbx:     func(s db.Sandbox) db.Sandbox { s.KeptDiskUnsaved = true; return s },
+			wantErr: db.ErrKeptDiskUnsaved, wantSame: 1,
+		},
+		{
+			name: "unsaved disk, disk node away", gen: gen, infos: without("node-a"),
+			sbx:     func(s db.Sandbox) db.Sandbox { s.KeptDiskUnsaved = true; return s },
+			wantErr: db.ErrKeptDiskUnsaved,
+		},
+		{
+			name: "unsaved disk, no object store", sameErr: db.ErrNoCapacity, phase1: true,
+			sbx:     func(s db.Sandbox) db.Sandbox { s.KeptDiskUnsaved = true; return s },
+			wantErr: db.ErrKeptDiskUnsaved, wantSame: 1,
+		},
+		{
+			name: "unsaved disk, other refusal passes through", gen: gen, sameErr: db.ErrTypeTooSmall,
+			sbx:     func(s db.Sandbox) db.Sandbox { s.KeptDiskUnsaved = true; return s },
+			wantErr: db.ErrTypeTooSmall, wantSame: 1,
+		},
+		// The owner deleted the newest snapshot (P18): the disk still
+		// resumes in place; without it no older snapshot stands in and the
+		// answer is snapshot_data_expired, never resume_failed.
+		{name: "newest deleted, disk node fits", genErr: db.ErrNewestSnapshotDeleted, wantSame: 1},
+		{
+			name: "newest deleted, no disk", genErr: db.ErrNewestSnapshotDeleted,
+			sbx:     func(s db.Sandbox) db.Sandbox { s.DiskNodeID = nil; return s },
+			wantErr: db.ErrSnapshotDataExpired,
+		},
+		// The disk still exists: wait for its node, as without a snapshot.
+		{name: "newest deleted, disk node away", genErr: db.ErrNewestSnapshotDeleted, infos: without("node-a"), wantErr: ErrNoNode},
 		{name: "phase 1 never moves", gen: gen, sameErr: db.ErrNoCapacity, phase1: true, wantErr: db.ErrNoCapacity, wantSame: 1},
 	}
 	for _, tc := range tests {
@@ -217,7 +258,7 @@ func TestResumeArchivedDecisions(t *testing.T) {
 				roomStore: &roomStore{nodes: []db.Node{
 					rsmNodeRow("node-a", 8192), rsmNodeRow("node-b", 4096), rsmNodeRow("node-c", 1024),
 				}},
-				sbx: sbx, gen: tc.gen, evictions: tc.evictions, sameErr: tc.sameErr, elseErr: tc.elseErr,
+				sbx: sbx, gen: tc.gen, genErr: tc.genErr, evictions: tc.evictions, sameErr: tc.sameErr, elseErr: tc.elseErr,
 			}
 			infos := tc.infos
 			if infos == nil {
@@ -242,6 +283,58 @@ func TestResumeArchivedDecisions(t *testing.T) {
 				t.Fatalf("elsewhere targets = %v, want %v", tried, tc.wantElse)
 			}
 		})
+	}
+}
+
+// deadlineNode records how long its probe was given and never answers.
+type deadlineNode struct{ left *time.Duration }
+
+func (n deadlineNode) Info(ctx context.Context, _ *nodev1.InfoRequest, _ ...grpc.CallOption) (*nodev1.InfoResponse, error) {
+	if d, ok := ctx.Deadline(); ok {
+		*n.left = time.Until(d)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+// TestUnsavedDiskProbeGetsWholeBudget: with no other node to try, the disk
+// node's probe is not cut to a share of the failFast budget; a saved disk's
+// is. A node that never answers ends the resume within the budget.
+func TestUnsavedDiskProbeGetsWholeBudget(t *testing.T) {
+	const budget = time.Second
+	for _, unsaved := range []bool{true, false} {
+		var left time.Duration
+		store := &rsmStore{
+			roomStore: &roomStore{nodes: []db.Node{
+				rsmNodeRow("node-a", 8192), rsmNodeRow("node-b", 8192), rsmNodeRow("node-c", 8192),
+			}},
+			sbx: db.Sandbox{
+				ID: "bx_rsm", State: db.StateArchived, SnapshotsEnabled: true, KeptDiskUnsaved: unsaved,
+				NodeID: new("node-a"), DiskNodeID: new("node-a"),
+				Desired: db.Resources{VCPUs: 1, MemoryMiB: 512, DiskGiB: 1},
+			},
+			gen: &db.Generation{ID: uuid.NewV7(), ManifestKey: "m", Image: "img-1", DiskBytes: 1 << 30},
+		}
+		s, err := New(Options{
+			Store: store, ResumeElsewhere: store, Log: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			FreshWithin: time.Minute, ProbeTimeout: 10 * budget, FailFastBudget: budget,
+			Dial: func(id string) (NodeClient, io.Closer, error) {
+				if id == "node-a" {
+					return deadlineNode{left: &left}, io.NopCloser(nil), nil
+				}
+				return roomNode{info: rsmInfo(id, "img-1")}, io.NopCloser(nil), nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = s.Resume(t.Context(), ResumeRequest{Owner: uuid.NewV7(), SandboxID: "bx_rsm", FailFast: true})
+		if unsaved && (!errors.Is(err, db.ErrKeptDiskUnsaved) || left < budget*3/4) {
+			t.Errorf("unsaved disk: %v after a probe of %v, want ErrKeptDiskUnsaved after the whole %v", err, left, budget)
+		}
+		if !unsaved && (err != nil || left > budget/2) {
+			t.Errorf("saved disk (control): %v after a probe of %v, want a move after a share of %v", err, left, budget)
+		}
 	}
 }
 

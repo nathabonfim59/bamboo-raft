@@ -1,0 +1,3 @@
+# The per-VM health probe period is a Go duration in 1s..5m; sub-second
+# probes are refused.
+bbraft_node_health_interval: "500ms"

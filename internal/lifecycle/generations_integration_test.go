@@ -43,6 +43,7 @@ type genNode struct {
 	snapHook    func(context.Context, *nodev1.SnapshotVMRequest) (*nodev1.Generation, error)
 	snapCalls   []*nodev1.SnapshotVMRequest
 	order       []string
+	deletes     []string
 	inFlight    int
 	maxInFlight int
 }
@@ -79,6 +80,19 @@ func (n *genNode) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (*nodev
 	return n.Node.StopVM(ctx, req)
 }
 
+func (n *genNode) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*nodev1.DeleteVMResponse, error) {
+	n.mu.Lock()
+	n.deletes = append(n.deletes, req.GetSandboxId())
+	n.mu.Unlock()
+	return n.Node.DeleteVM(ctx, req)
+}
+
+func (n *genNode) deleteCalls() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return append([]string(nil), n.deletes...)
+}
+
 func (n *genNode) snapshotCalls() int {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -105,9 +119,17 @@ func genStartNode(t *testing.T, e *lifecycleEnv, id string, objects objstore.Sto
 	fake.VCPUs = 64
 	fake.MemoryMiB = 256 << 10
 	fake.Store = objects
+	e.watch(id, fake)
 	n := &genNode{Node: fake, root: root}
+	genServe(t, e, id, n)
+	return n
+}
+
+// genServe connects node to the env's hub as id.
+func genServe(t *testing.T, e *lifecycleEnv, id string, node nodev1.NodeServer) {
+	t.Helper()
 	srv := grpc.NewServer(nodelink.ServerOptions()...)
-	nodev1.RegisterNodeServer(srv, n)
+	nodev1.RegisterNodeServer(srv, node)
 	// Node link lifetime: joined by t.Cleanup, so not the test context.
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
@@ -124,7 +146,6 @@ func genStartNode(t *testing.T, e *lifecycleEnv, id string, objects objstore.Sto
 	if _, err := e.hub.Wait(waitCtx, id); err != nil {
 		t.Fatalf("node %s did not connect: %v", id, err)
 	}
-	return n
 }
 
 // genSetup is one env with a registered node "node-a" on the shared store.
@@ -679,9 +700,13 @@ func TestStopTakesOverCrashedSnapshotAttempt(t *testing.T) {
 	e, n, mem := genSetup(t, true)
 	own := e.owner(t)
 	store := &genRenewStore{Store: e.store}
-	w := genWorker(t, e, store, mem, lifecycle.Options{
-		Lease: 300 * time.Millisecond, SnapshotTimeout: time.Minute,
+	// Only the worker that crashes has a short lease: with 300 ms a single slow
+	// renewal ends a healthy attempt too, and the stop would leave a dead
+	// attempt of its own.
+	crashing := genWorker(t, e, store, mem, lifecycle.Options{
+		Lease: 3 * time.Second, SnapshotTimeout: time.Minute,
 	})
+	w := genWorker(t, e, e.store, mem, lifecycle.Options{})
 	sbx := genCreate(t, e, w, own, nil)
 
 	var cancelled atomic.Bool
@@ -691,7 +716,7 @@ func TestStopTakesOverCrashedSnapshotAttempt(t *testing.T) {
 		cancelled.Store(true)
 		return nil, status.FromContextError(ctx.Err()).Err()
 	})
-	genRound(t, w)
+	genRound(t, crashing)
 	waitFor(t, "the crashed attempt's node call to end", cancelled.Load)
 	rows := genRows(t, e, sbx.ID)
 	if len(rows) != 1 || rows[0].status != db.GenerationPending {
@@ -704,7 +729,6 @@ func TestStopTakesOverCrashedSnapshotAttempt(t *testing.T) {
 		WHERE sandbox_id = $1 AND kind = 'sandbox.snapshot'`, sbx.ID); err != nil {
 		t.Fatal(err)
 	}
-	store.fail.Store(false)
 	n.setSnapHook(nil)
 
 	start := time.Now()

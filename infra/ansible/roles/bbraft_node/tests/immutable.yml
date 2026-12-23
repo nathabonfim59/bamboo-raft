@@ -34,6 +34,8 @@
         bbraft_node_data_group: "{{ ansible_facts['user_id'] }}"
         bbraft_node_config_owner: "{{ ansible_facts['user_id'] }}"
         bbraft_node_config_group: "{{ ansible_facts['user_id'] }}"
+        bbraft_node_server_tls_ca_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_node_server_tls_ca_group: "{{ ansible_facts['user_id'] }}"
         bbraft_node_token_owner: "{{ ansible_facts['user_id'] }}"
         bbraft_node_token_group: "{{ ansible_facts['user_id'] }}"
         bbraft_node_binary_owner: "{{ ansible_facts['user_id'] }}"

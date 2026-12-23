@@ -28,6 +28,12 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 		return permanent("invalid provision payload")
 	}
 
+	if p.FromPool {
+		// Whatever this attempt ends with, a take whose sandbox no longer
+		// boots gives up its row.
+		defer w.dropEndedTake(ctx, owner, sandboxID)
+	}
+
 	sbx, err := w.store.SandboxAny(ctx, owner, sandboxID)
 	if errors.Is(err, db.ErrNotFound) {
 		return permanent("sandbox missing")
@@ -44,8 +50,9 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 		return permanent("job payload does not match sandbox")
 	}
 	switch sbx.State {
-	case db.StateProvisioning:
-		// Continue below.
+	case db.StateProvisioning, db.StateProvisioned, db.StateCloning:
+		// Continue below: an attempt before this one may have booted the VM
+		// and got some way with its environment.
 	case db.StateArchiving:
 		// A stop accepted while this first boot was queued or running still
 		// needs the disk the boot creates: complete the boot (the state
@@ -56,7 +63,7 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 		if sbx.LifecycleGeneration != 0 {
 			return permanent("sandbox not provisionable")
 		}
-	case db.StateReady, db.StateIdle, db.StateRunning, db.StateProvisioned:
+	case db.StateReady, db.StateIdle, db.StateRunning:
 		return nil // duplicate delivery of already-booted work
 	case db.StateError:
 		return nil // terminal failure already recorded; reaper cleans
@@ -92,45 +99,82 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 	if !payloadMatches(sbx, p) {
 		return permanent("job payload does not match sandbox")
 	}
-	// The under-guard recheck accepts the same two states as the eligibility
-	// switch above: a normal provisioning boot, and the initial boot of a
+	// The under-guard recheck accepts the same states as the eligibility
+	// switch above: a normal start, and the initial boot of a
 	// sandbox whose stop was accepted mid-boot (the disk must still be
 	// created for the stop to retain).
-	if sbx.State != db.StateProvisioning &&
+	if !db.StartingState(sbx.State) &&
 		!(sbx.State == db.StateArchiving && sbx.LifecycleGeneration == 0) {
 		return nil
 	}
 
-	env, err := w.store.DecryptSandboxEnvForNode(ctx, owner, sandboxID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			return nil // deleted between the two reads
-		}
-		return retry("env unavailable", w.backoff(job.Attempts))
-	}
 	client, closer, err := w.dial(p.NodeID)
 	if err != nil {
 		return retry("node gateway unavailable", w.backoff(job.Attempts))
 	}
 	defer closer.Close()
+	boot, err := w.bootOptions(opCtx, client, sbx)
+	if guard.Err() != nil {
+		return w.afterGuardLoss(ctx, lease, guard, sbx)
+	}
+	if lease.Lost() || ctx.Err() != nil {
+		return nil
+	}
+	if err != nil {
+		if _, ok := errors.AsType[*environmentError](err); ok {
+			return w.bootFailed(ctx, job, lease, guard, opCtx, sbx, err)
+		}
+		if errors.Is(err, db.ErrNotFound) {
+			return nil // deleted between the two reads
+		}
+		// Nothing was asked of the node yet. After the last attempt the
+		// reaper ends the sandbox.
+		return retry(classify(err), w.backoff(job.Attempts))
+	}
 
+	// The read order learned by earlier restores of this manifest, filtered
+	// to its data entries (nil without a restore). It is a hint only.
+	prefetch := w.restorePrefetch(opCtx, owner, sbx.ID, sbx.FromManifestKey, job.SourceGenerationID)
+	machineID, hostname := vmIdentity(sbx)
 	bootCtx, bootCancel := context.WithTimeout(opCtx, w.bootTimeout)
 	defer bootCancel()
-	vm, err := client.CreateVM(bootCtx, &nodev1.CreateVMRequest{
-		SandboxId: sbx.ID,
-		Resources: resourcesOf(sbx.Reserved),
-		Image:     "", // the node's default image, always
-		// from_snapshot and from_manifest are the canonical immutable
-		// sources recorded on the sandbox row, never a payload or a
-		// re-resolved name.
-		FromSnapshot: sbx.FromSnapshotID,
-		FromManifest: sbx.FromManifestKey,
-		Env:          env,
-		// Hostname stays empty: the display name is user input that may
-		// contain spaces, unicode or exceed a hostname limit. The node
-		// chooses its canonical default.
-		Hostname: "",
-	})
+	// The warm pool: the pool VMs this create gave up go first (the node
+	// counts them), and a taken pool VM is assigned instead of created.
+	var vm *nodev1.VM
+	err = w.deleteYielded(bootCtx, client, p.NodeID, p.YieldPool)
+	if err == nil && p.FromPool {
+		vm, err = w.assignPoolVM(bootCtx, guard, client, sbx, boot.feature)
+	}
+	if err != nil {
+		bootCancel()
+		if guard.Err() != nil {
+			return w.afterGuardLoss(ctx, lease, guard, sbx)
+		}
+		if lease.Lost() || ctx.Err() != nil {
+			return w.abortedBoot(ctx, lease, guard, sbx)
+		}
+		return retry(classify(err), w.backoff(job.Attempts))
+	}
+	if vm == nil {
+		vm, err = w.createVMPrefetch(bootCtx, client, &nodev1.CreateVMRequest{
+			SandboxId: sbx.ID,
+			Resources: resourcesOf(sbx.Reserved),
+			Image:     "", // the node's default image, always
+			// from_snapshot and from_manifest are the canonical immutable
+			// sources recorded on the sandbox row, never a payload or a
+			// re-resolved name.
+			FromSnapshot: sbx.FromSnapshotID,
+			FromManifest: sbx.FromManifestKey,
+			Env:          boot.env,
+			HoldIngress:  boot.feature,
+			// The identity comes from the row, never from the display name (user
+			// input that may contain spaces, unicode or exceed a hostname
+			// limit): see vmIdentity. A sandbox without a machine id sends
+			// both empty and the node keeps its default.
+			MachineId: machineID,
+			Hostname:  hostname,
+		}, prefetch)
+	}
 	bootCancel()
 	if gerr := guard.Err(); gerr != nil {
 		return w.afterGuardLoss(ctx, lease, guard, sbx)
@@ -149,28 +193,36 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 			status.Error(codes.Internal, "CreateVM returned a non-ready VM"))
 	}
 
-	// Success: verify deletion did not slip in while the RPC ran, then
-	// move the row with the claim's token.
-	sbx, err = w.store.SandboxAny(ctx, owner, sandboxID)
-	if errors.Is(err, db.ErrNotFound) {
-		return nil
+	// Success: verify that no deletion or stop slipped in while the RPC ran.
+	// After a stop the VM stays held, and the stop job ends it.
+	sbx, going, err := w.firstBootGoing(ctx, opCtx, job)
+	if err != nil || !going {
+		return err
 	}
-	if err != nil {
-		return retry("sandbox read failed", w.backoff(job.Attempts))
+	scrubbed, err := w.startEnvironment(ctx, opCtx, environmentBoot{
+		job: job, lease: lease, guard: guard, client: client, sbx: sbx, vm: vm, feature: boot.feature,
+	})
+	if guard.Err() != nil {
+		return w.afterGuardLoss(ctx, lease, guard, sbx)
 	}
-	if sbx.DeletedAt != nil {
-		return w.compensateDeleted(opCtx, sbx)
+	if lease.Lost() || ctx.Err() != nil {
+		return w.abortedBoot(ctx, lease, guard, sbx)
 	}
-	if sbx.State == db.StateArchiving && sbx.LifecycleGeneration == 0 {
-		// The first disk exists and its guest answered (CreateVM returned
-		// READY): the confirmed-ready outcome may release a restore pin, and
-		// the stop job finalizes the archival this boot was racing.
-		w.releaseSnapshotPin(ctx, owner, sbx.ID)
-		w.markObjectStore(ctx, sbx)
-		return nil
+	if _, ok := errors.AsType[*environmentError](err); ok {
+		return w.bootFailed(ctx, job, lease, guard, opCtx, sbx, err)
 	}
-	if sbx.State != db.StateProvisioning {
-		return nil
+	if err != nil && !errors.Is(err, errStartSuperseded) && !errors.Is(err, errBootEnded) {
+		return err // the VM stays as it is, held, for the next attempt
+	}
+	startErr := err
+
+	// Again, then move the row with the claim's token.
+	sbx, going, err = w.firstBootGoing(ctx, opCtx, job)
+	if err != nil || !going {
+		return err
+	}
+	if startErr != nil {
+		return retry("the VM stopped during its start", w.backoff(job.Attempts))
 	}
 	if !CanTransition(sbx.State, db.StateReady) {
 		return permanent("illegal provisioning transition")
@@ -178,21 +230,27 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 	if guard.Err() != nil {
 		return w.afterGuardLoss(ctx, lease, guard, sbx)
 	}
+	hydrated, hydratedAt := vmHydrated(vm)
 	_, err = w.store.TransitionSandboxJob(ctx, job.ID, w.workerID, job.LeaseToken, db.TransitionParams{
 		SandboxID:       sbx.ID,
 		Owner:           owner,
-		FromStates:      []db.SandboxState{db.StateProvisioning},
+		FromStates:      []db.SandboxState{sbx.State},
 		ExpectedVersion: sbx.Version,
 		To:              db.StateReady,
-		// Restores are eager: a READY manifest restore has its
-		// whole disk local.
-		Hydrated: sbx.FromManifestKey != "",
+		DiskScrubbed:    scrubbed,
+		// A READY manifest restore is hydrated only when the VM says so
+		// (eager, or a node without lazy restore); a lazy one is finished
+		// by the hydration watcher.
+		Restored:   sbx.FromManifestKey != "",
+		Hydrated:   sbx.FromManifestKey != "" && hydrated,
+		HydratedAt: hydratedAt,
 	})
 	switch {
 	case err == nil:
 		// The boot is confirmed ready: the artifact pin may now release.
 		w.releaseSnapshotPin(ctx, owner, sbx.ID)
 		w.markObjectStore(ctx, sbx)
+		w.republishRawPorts(opCtx, owner, sbx.ID)
 		return nil
 	case errors.Is(err, db.ErrJobNotLeased):
 		return nil
@@ -212,6 +270,31 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 	}
 }
 
+// firstBootGoing reads the row of a first boot whose VM is READY and reports
+// whether the start goes on. For a deleted sandbox it removes the VM. A stop
+// accepted meanwhile has its disk now: the start ends and the stop job goes on.
+func (w *Worker) firstBootGoing(ctx, opCtx context.Context, job db.Job) (sbx db.Sandbox, going bool, _ error) {
+	sbx, err := w.store.SandboxAny(ctx, job.OwnerID, *job.SandboxID)
+	switch {
+	case errors.Is(err, db.ErrNotFound):
+		return sbx, false, nil
+	case err != nil:
+		return sbx, false, retry("sandbox read failed", w.backoff(job.Attempts))
+	case sbx.DeletedAt != nil:
+		return sbx, false, w.compensateDeleted(opCtx, sbx)
+	case sbx.LifecycleGeneration != 0:
+		return sbx, false, nil
+	case sbx.State == db.StateArchiving:
+		// The first disk exists and its guest answered (CreateVM returned
+		// READY): the confirmed-ready outcome may release a restore pin, and
+		// the stop job finalizes the archival this boot was racing.
+		w.releaseSnapshotPin(ctx, job.OwnerID, sbx.ID)
+		w.markObjectStore(ctx, sbx)
+		return sbx, false, nil
+	}
+	return sbx, db.StartingState(sbx.State), nil
+}
+
 // bootFailed handles a CreateVM error. Retryable transport/boot failures get
 // bounded attempts after an idempotent partial-VM delete; terminal failures
 // move the sandbox to error, confirm cleanup and only then release the
@@ -221,6 +304,15 @@ func (w *Worker) bootFailed(ctx context.Context, job db.Job, lease *Lease, guard
 ) error {
 	reason := classify(cause)
 	terminal := bootFailureReason(sbx, cause)
+	// The node's own message is the only explanation an operator gets: every
+	// failed attempt logs it, and the terminal one also keeps it, bounded, in
+	// the state.error event's data. error_reason and the job row keep the
+	// fixed reasons.
+	detail := failureDetail(cause)
+	if status.Code(cause) != codes.Aborted {
+		w.log.Warn("sandbox boot failed", "sandbox_id", sbx.ID, "attempt", job.Attempts,
+			"reason", reason, "detail", detail)
+	}
 	if status.Code(cause) == codes.Aborted {
 		// A DeleteVM fenced this boot. The deletion job owns the rest; if
 		// the row is somehow still live it is terminally broken.
@@ -254,10 +346,10 @@ func (w *Worker) bootFailed(ctx context.Context, job db.Job, lease *Lease, guard
 			// partial boot for it (CreateVM is idempotent) and let the
 			// retry settle the initial job under the archiving allowance.
 			return retry(reason, w.backoff(job.Attempts))
-		case cur.State == db.StateProvisioning:
+		case db.StartingState(cur.State):
 			// Still our own initial boot: remove the partial VM so the
 			// retry starts from a clean node, keeping the reservation.
-			if err := w.deleteVMUnderGuard(opCtx, guard, cur); err != nil {
+			if err := w.deleteNeverReady(opCtx, guard, cur); err != nil {
 				w.log.Warn("partial boot cleanup failed", "sandbox", cur.ID, "reason", classify(err))
 			}
 			return retry(reason, w.backoff(job.Attempts))
@@ -281,7 +373,7 @@ func (w *Worker) bootFailed(ctx context.Context, job db.Job, lease *Lease, guard
 		return w.compensateDeleted(opCtx, cur)
 	}
 	// Initial-create terminal cleanup owns only generation zero rows whose
-	// durable outcome is this attempt's (provisioning, or the error state it
+	// durable outcome is this attempt's (a starting state, or the error state it
 	// just recorded). A nonzero generation means a later resume owns the boot
 	// and its retained disk; an archiving or archived generation-zero row
 	// belongs to the accepted stop, which also owns the case where the first
@@ -290,17 +382,18 @@ func (w *Worker) bootFailed(ctx context.Context, job db.Job, lease *Lease, guard
 	if cur.LifecycleGeneration != 0 || cur.State == db.StateArchiving || cur.State == db.StateArchived {
 		return permanent(terminal)
 	}
-	if cur.State == db.StateProvisioning {
+	if db.StartingState(cur.State) {
 		if !CanTransition(cur.State, db.StateError) {
 			return permanent("illegal failure transition")
 		}
 		_, err = w.store.TransitionSandboxJob(ctx, job.ID, w.workerID, job.LeaseToken, db.TransitionParams{
 			SandboxID:       cur.ID,
 			Owner:           job.OwnerID,
-			FromStates:      []db.SandboxState{db.StateProvisioning},
+			FromStates:      []db.SandboxState{cur.State},
 			ExpectedVersion: cur.Version,
 			To:              db.StateError,
 			ErrorReason:     terminal,
+			Event:           failureEvent(detail),
 		})
 		switch {
 		case err == nil:
@@ -331,7 +424,7 @@ func (w *Worker) bootFailed(ctx context.Context, job db.Job, lease *Lease, guard
 	if cur.State == db.StateReady || cur.State == db.StateIdle || cur.State == db.StateRunning {
 		return nil // a concurrent attempt succeeded; leave it alone
 	}
-	if err := w.deleteVMUnderGuard(opCtx, guard, cur); err != nil {
+	if err := w.deleteNeverReady(opCtx, guard, cur); err != nil {
 		// Cleanup not confirmed: leave the reservation for the reaper,
 		// which retries this now-failed job.
 		return permanent(terminal)
@@ -384,7 +477,7 @@ func (w *Worker) afterGuardLoss(ctx context.Context, lease *Lease, guard *db.San
 	}()
 	cur, err := w.store.SandboxAny(ctx, lease.Job().OwnerID, sbx.ID)
 	if err == nil && cur.DeletedAt != nil {
-		if err := w.deleteVMUnderGuard(gctx, g, cur); err != nil {
+		if err := w.deleteForUser(gctx, g, cur); err != nil {
 			w.log.Warn("guard-loss compensation deferred to reconciliation", "sandbox", cur.ID)
 		}
 		return nil // the delete job owns completion
@@ -395,9 +488,12 @@ func (w *Worker) afterGuardLoss(ctx context.Context, lease *Lease, guard *db.San
 }
 
 // compensateDeleted removes the VM for a canonical deleted row while the
-// guard is held. The deletion job performs the final idempotent cleanup and
-// CompleteDeletion; this is belt-and-braces for a boot that raced a delete.
+// guard is held. The node step of the deletion erases the sandbox for good
+// (deletion_steps.go); this is belt-and-braces for a boot that raced a delete.
 func (w *Worker) compensateDeleted(ctx context.Context, sbx db.Sandbox) error {
+	if sbx.DeletedAt == nil {
+		return nil
+	}
 	if err := w.deleteVMOnNode(ctx, derefNode(sbx.NodeID), sbx.ID); err != nil {
 		w.log.Warn("deleted-sandbox compensation failed", "sandbox", sbx.ID, "reason", classify(err))
 	}
@@ -405,6 +501,8 @@ func (w *Worker) compensateDeleted(ctx context.Context, sbx db.Sandbox) error {
 }
 
 // deleteVMUnderGuard calls the canonical node with the canonical sandbox id.
+// It erases the disk: only the functions in delete_guard.go call it, each for
+// one reason it checks.
 // A guard loss cancels opCtx; the caller treats that as an unconfirmed
 // cleanup and never releases capacity.
 func (w *Worker) deleteVMUnderGuard(ctx context.Context, guard *db.SandboxGuard, sbx db.Sandbox) error {

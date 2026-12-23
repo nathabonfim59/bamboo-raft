@@ -64,6 +64,13 @@ printf '%s\n' UTC >/etc/timezone
 # Guest agent and root growth. The binary is installed by build.sh; the unit
 # intentionally runs as root because Freeze/Thaw need CAP_SYS_ADMIN.
 systemctl enable bbraft-guest.service bbraft-grow-root.service
+# The agent server runs the integrated agents as the sandbox user.
+systemctl enable bbraft-agent-server.service
+
+# Chromium's sandbox needs user namespaces, which Ubuntu 24.04 grants only to
+# a program an AppArmor profile names. /etc/apparmor.d/bbraft-chromium names
+# the pinned browser alone; the restriction stays on for everything else.
+systemctl enable apparmor.service
 
 # SSH host identity is generated per boot by bbraft-ssh-host-key.service into
 # /run/ssh; no host key may exist in the image. Drop anything openssh-server's

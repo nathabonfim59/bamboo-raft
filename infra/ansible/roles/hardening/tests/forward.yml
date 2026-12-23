@@ -1,0 +1,50 @@
+# The input chain's guest-facing forward ports, rendered from the real
+# template on the controller into a temporary file (run.sh): an empty list
+# renders no forward accept, a list renders exactly one scoped line per entry.
+- name: Hardening forward ports
+  hosts: localhost
+  gather_facts: false
+  vars:
+    hardening_test_dir: "{{ lookup('ansible.builtin.env', 'HARDENING_TEST_DIR') }}"
+  tasks:
+    - name: Render with the default (empty) list
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/nftables.conf.j2"
+        dest: "{{ hardening_test_dir }}/empty.nft"
+        mode: "0600"
+      vars:
+        hardening_trusted_interfaces: [tailscale0]
+        hardening_vm_bridge_interfaces: []
+        hardening_open_udp_ports: [41641]
+        hardening_vm_forward_ports: []
+
+    - name: Render with two ports
+      ansible.builtin.template:
+        src: "{{ playbook_dir }}/../templates/nftables.conf.j2"
+        dest: "{{ hardening_test_dir }}/two.nft"
+        mode: "0600"
+      vars:
+        hardening_trusted_interfaces: [tailscale0]
+        hardening_vm_bridge_interfaces: [bbraft0]
+        hardening_open_udp_ports: [41641]
+        hardening_vm_forward_ports:
+          - {interface: bbraft0, address: 10.42.0.1, port: 8480}
+          - {interface: bbraft0, address: 10.42.0.1, port: 8481}
+
+    - name: Read both
+      ansible.builtin.slurp:
+        src: "{{ hardening_test_dir }}/{{ item }}.nft"
+      loop: [empty, two]
+      register: hardening_rendered
+
+    - name: Exactly the scoped lines, none by default
+      ansible.builtin.assert:
+        that:
+          - "'tcp dport' not in empty"
+          - two.splitlines() | select('search', 'tcp dport') | map('trim') | list == [
+            'iifname "bbraft0" ip daddr 10.42.0.1 tcp dport 8480 accept',
+            'iifname "bbraft0" ip daddr 10.42.0.1 tcp dport 8481 accept']
+          - two | regex_findall('tcp dport') | length == 2
+      vars:
+        empty: "{{ hardening_rendered.results[0].content | b64decode }}"
+        two: "{{ hardening_rendered.results[1].content | b64decode }}"

@@ -1,0 +1,15 @@
+# Chromium's sandbox needs unprivileged user namespaces. Ubuntu 24.04 refuses
+# them to unconfined programs (kernel.apparmor_restrict_unprivileged_userns=1)
+# unless a profile allows them. This profile names only the pinned Chromium
+# (/opt/chromium/usr/lib/chromium/chromium, the payload of the .debs pinned in images/chromium/sums.txt): it stays unconfined in
+# every other respect and is the only program given "userns". The restriction
+# stays on for everything else, and Chromium never runs with --no-sandbox.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bbraft-chromium /opt/chromium/usr/lib/chromium/chromium flags=(unconfined) {
+  userns,
+
+  # Site-specific additions.
+  include if exists <local/bbraft-chromium>
+}

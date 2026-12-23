@@ -21,6 +21,9 @@ table inet bbraft_filter {
 {% for iface in hardening_trusted_interfaces %}
 		iifname "{{ iface }}" accept
 {% endfor %}
+{% for fwd in hardening_vm_forward_ports %}
+		iifname "{{ fwd.interface }}" ip daddr {{ fwd.address }} tcp dport {{ fwd.port }} accept
+{% endfor %}
 {% if hardening_open_udp_ports | length > 0 %}
 		udp dport { {{ hardening_open_udp_ports | join(', ') }} } accept
 {% endif %}

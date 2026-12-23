@@ -594,7 +594,7 @@ func TestDownloadIssueErrorsPinned(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			lookup := downloadTestReadyLookup()
-			if test.target != (api.CommandTarget{}) || test.lookupErr != nil {
+			if (test.target.NodeID != "" || test.target.State != "") || test.lookupErr != nil {
 				lookup.set(test.target, test.lookupErr)
 			}
 			if test.name == "missing identity" {

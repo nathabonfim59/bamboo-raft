@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -18,9 +19,11 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
 	"github.com/nathabonfim59/bamboo-raft/internal/auth"
+	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
 
@@ -38,9 +41,10 @@ const (
 )
 
 // DefaultCommandOutputLimit bounds each of stdout and stderr in a synchronous
-// response. The stream keeps flowing after the bound: the command keeps
-// running, the excess output is drained and the truncated flag is set.
-const DefaultCommandOutputLimit = 1 << 20
+// response (8 MiB, the v1 API's limit per stream). The stream keeps flowing
+// after the bound: the command keeps running, the excess output is drained
+// and the truncated flag is set.
+const DefaultCommandOutputLimit = CommandSyncCaptureBytes
 
 // DefaultCommandExecutionGrace is added to the requested command timeout for
 // the handler's own watchdog. The node enforces the real timeout and sends its
@@ -64,6 +68,10 @@ var ErrCommandTargetNotFound = errors.New("api: command target not found")
 type CommandTarget struct {
 	NodeID string
 	State  SandboxState
+	// Env are the variables each call has to carry, because the sandbox's guest
+	// agent is too old to hold its environment. Nil for every other sandbox.
+	// The values are secrets: never log them.
+	Env map[string]string
 }
 
 // CommandTargetLookup resolves one sandbox for one owner. Implementations must
@@ -90,6 +98,11 @@ type CommandsOptions struct {
 	// optional for the existing synchronous and streamed modes, and
 	// required for detached starts and the status endpoint.
 	Store CommandStore
+	// Records holds the rows of sync and stream commands and the facts that
+	// decide whether one is recorded and captured. NewCommandsHandler
+	// requires it; the status, stop and attach handlers use it only to hide
+	// a record of a sandbox without history.
+	Records CommandRecords
 	// Logger receives operational failures. Nil discards them.
 	Logger *slog.Logger
 	// StreamMaxSeconds caps streamed command timeouts. Zero uses
@@ -105,8 +118,26 @@ type CommandsOptions struct {
 	// sandbox is starting. Zero or negative uses DefaultCommandReadyPoll.
 	ReadyPoll time.Duration
 	// OutputLimit bounds each of stdout and stderr in a synchronous
-	// response. Zero or negative uses DefaultCommandOutputLimit (1 MiB).
+	// response. Zero or negative uses DefaultCommandOutputLimit (8 MiB).
 	OutputLimit int
+	// SyncMemory is the memory budget of synchronous answers, shared by every
+	// command of this process. Nil makes a private one of
+	// DefaultCommandSyncMemoryBytes.
+	SyncMemory *CommandMemoryBudget
+	// AnswerWriteTimeout is how long one piece of a synchronous answer may
+	// take to be accepted by the client; the deadline restarts with each piece.
+	// Zero uses DefaultCommandAnswerWriteTimeout; a negative value sets no
+	// deadline.
+	AnswerWriteTimeout time.Duration
+	// AnswerTotalTimeout is the most time the writing of one synchronous answer
+	// may take in all, next to the deadline per piece: whichever comes first
+	// ends it, and what the answer holds is given back. Zero uses
+	// DefaultCommandAnswerTotalTimeout (10 minutes); a negative value sets none.
+	AnswerTotalTimeout time.Duration
+	// FrameWriteTimeout is how long one frame of a streamed command may take to
+	// be accepted by the client. Zero uses DefaultCommandFrameWriteTimeout
+	// (30 seconds); a negative value sets none.
+	FrameWriteTimeout time.Duration
 	// ExecutionGrace is added to the requested timeout for the handler's
 	// watchdog. Zero uses DefaultCommandExecutionGrace; the watchdog only
 	// covers a node that never sends a terminal event.
@@ -124,12 +155,20 @@ type commandsHandler struct {
 	lookup        CommandTargetLookup
 	clients       NodeClientFactory
 	store         CommandStore
+	records       CommandRecords
 	logger        *slog.Logger
 	streamMax     int
 	readyDeadline time.Duration
 	readyPoll     time.Duration
 	outputLimit   int
 	execution     func(timeout time.Duration) time.Duration
+	syncMemory    *CommandMemoryBudget
+	answerTimeout time.Duration
+	// answerTotal and frameTimeout are the total deadline of an answer and the
+	// deadline of one stream frame.
+	answerTotal, frameTimeout time.Duration
+	// answerPiece is the raw bytes per piece of an answer; tests make it small.
+	answerPiece int
 }
 
 // NewCommandsHandler returns the v1 command handler. The caller
@@ -137,6 +176,9 @@ type commandsHandler struct {
 // through auth.IdentityFrom, resolves the sandbox through Lookup, and runs the
 // command over the node client returned by Clients.
 func NewCommandsHandler(opts CommandsOptions) (http.Handler, error) {
+	if opts.Records == nil {
+		return nil, errCommandRecordsRequired
+	}
 	return newCommandsHandler(opts)
 }
 
@@ -172,6 +214,11 @@ func newCommandsHandler(opts CommandsOptions) (*commandsHandler, error) {
 	if outputLimit <= 0 {
 		outputLimit = DefaultCommandOutputLimit
 	}
+	syncMemory := opts.SyncMemory
+	if syncMemory == nil {
+		syncMemory = NewCommandMemoryBudget(DefaultCommandSyncMemoryBytes, logger)
+	}
+	answerTimeout := cmp.Or(opts.AnswerWriteTimeout, DefaultCommandAnswerWriteTimeout)
 	grace := opts.ExecutionGrace
 	if grace <= 0 {
 		grace = DefaultCommandExecutionGrace
@@ -184,12 +231,18 @@ func newCommandsHandler(opts CommandsOptions) (*commandsHandler, error) {
 		lookup:        opts.Lookup,
 		clients:       opts.Clients,
 		store:         opts.Store,
+		records:       opts.Records,
 		logger:        logger,
 		streamMax:     streamMax,
 		readyDeadline: readyDeadline,
 		readyPoll:     readyPoll,
 		outputLimit:   outputLimit,
 		execution:     execution,
+		syncMemory:    syncMemory,
+		answerTimeout: answerTimeout,
+		answerTotal:   cmp.Or(opts.AnswerTotalTimeout, DefaultCommandAnswerTotalTimeout),
+		frameTimeout:  cmp.Or(opts.FrameWriteTimeout, DefaultCommandFrameWriteTimeout),
+		answerPiece:   commandEncodePiece,
 	}, nil
 }
 
@@ -213,6 +266,12 @@ func (h *commandsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	request, apiErr := decodeCommandRequest(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	// Before anything is looked up, written or sent to a node, for every mode.
+	if request.Cwd != nil && !db.CommandPathStorable(*request.Cwd) {
+		apierr.WriteError(w, r, apierr.New(http.StatusBadRequest, apierr.CodeInvalidJSON,
+			fmt.Sprintf("cwd must be text of at most %d bytes without a NUL", db.MaxCommandPathBytes)))
 		return
 	}
 	if request.Detached != nil && *request.Detached {
@@ -242,6 +301,11 @@ func (h *commandsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	owner, err := uuid.Parse(identity.Owner)
+	if err != nil || owner == uuid.Nil() {
+		apierr.WriteError(w, r, apierr.New(http.StatusUnauthorized, apierr.CodeUnauthorized, "unauthorized"))
+		return
+	}
 	client, closeClient, apiErr := h.dial(target.NodeID)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
@@ -249,17 +313,32 @@ func (h *commandsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.closeClient(closeClient)
 
+	mode := db.CommandModeSync
+	if stream {
+		mode = db.CommandModeStream
+	}
+	run, apiErr := h.beginCommand(r.Context(), owner, target, sandboxID, mode, request)
+	if apiErr != nil {
+		if r.Context().Err() == nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
+	}
 	execRequest := &nodev1.ExecRequest{
 		SandboxId:      sandboxID,
 		Command:        request.Command,
 		Cwd:            cwdOf(request),
 		TimeoutSeconds: timeout,
+		Env:            target.Env,
 	}
 	if stream {
-		h.serveStream(w, r, client, execRequest)
+		// A streamed command is not capped: the node keeps all of it.
+		run.apply(execRequest, 0)
+		h.serveStream(w, r, client, execRequest, run)
 		return
 	}
-	h.serveSync(w, r, client, execRequest, request)
+	run.apply(execRequest, CommandSyncCaptureBytes)
+	h.serveSync(w, r, client, execRequest, request, run)
 }
 
 // commandRequestSyntax is the strict member shape. Every member is kept as raw
@@ -574,37 +653,52 @@ func commandErrorName(err error) string {
 // the local watchdog only fires after the timeout plus a small grace so it
 // never races a healthy node's timeout. If it fires, the result is the same
 // exitCode:null timeout envelope, not an ambiguous node failure.
-func (h *commandsHandler) serveSync(w http.ResponseWriter, r *http.Request, client nodev1.NodeClient, execRequest *nodev1.ExecRequest, request CommandRequest) {
+func (h *commandsHandler) serveSync(w http.ResponseWriter, r *http.Request, client nodev1.NodeClient, execRequest *nodev1.ExecRequest, request CommandRequest, run *commandRun) {
 	ctx, cancel := h.executionContext(r, execRequest)
 	defer cancel()
 	startedAt := time.Now().UTC()
+	// What the answer holds stays reserved until it is written (or the
+	// handler ends any other way, a panic included).
+	lease := h.syncMemory.lease(run.owner)
+	defer lease.release()
+	stdout := newCommandCappedBuffer(h.outputLimit, lease)
+	stderr := newCommandCappedBuffer(h.outputLimit, lease)
+	counts := func() commandOutputCounts {
+		return commandOutputCounts{
+			stdout: stdout.total, stderr: stderr.total,
+			// The history keeps its own limit per stream: an answer cut by
+			// the budget alone is not a truncated record.
+			truncated: stdout.overLimit() || stderr.overLimit(),
+		}
+	}
 	events, err := client.Exec(ctx, execRequest)
 	if err != nil {
-		h.writeNodeError(w, r, err)
+		h.execStartFailed(w, r, run, err)
 		return
 	}
-	stdout := commandCappedBuffer{limit: h.outputLimit}
-	stderr := commandCappedBuffer{limit: h.outputLimit}
 	first, err := events.Recv()
 	if err != nil {
 		if r.Context().Err() != nil {
+			run.callerGone(r.Context(), counts())
 			return
 		}
 		// Nothing proved the command reached a terminal state; this is
 		// the ambiguous node failure, watchdog or not.
-		h.writeNodeError(w, r, err)
+		h.execStartFailed(w, r, run, err)
 		return
 	}
 	if first.GetStarted() == nil {
 		h.writeNodeProtocolError(w, r)
 		return
 	}
+	run.running(r.Context(), startedAt)
 
 	var exit *nodev1.ExecEvent_Exit
 	for exit == nil {
 		event, recvErr := events.Recv()
 		if recvErr != nil {
 			if r.Context().Err() != nil {
+				run.callerGone(r.Context(), counts())
 				return
 			}
 			if commandWatchdogExpired(ctx) {
@@ -634,8 +728,61 @@ func (h *commandsHandler) serveSync(w http.ResponseWriter, r *http.Request, clie
 		}
 	}
 	finishedAt := time.Now().UTC()
+	// The row is written before the answer, so a caller that saw the exit
+	// finds the final record. The write outlives a client that went away.
+	run.exited(r.Context(), exit, counts())
 	response := commandResponse(request, exit, stdout, stderr, startedAt, finishedAt)
-	apierr.Write(w, http.StatusOK, TypeCommandFinished, response)
+	response.CommandID = run.commandID()
+	h.writeCommandAnswer(w, r, response, stdout, stderr)
+}
+
+// writeCommandAnswer streams the finished envelope to the client. The answer
+// can hold 8 MiB of each stream (up to 96 MiB of JSON when every byte is
+// escaped), so the two streams are written straight from their buffers, in
+// pieces, and never held a second time as strings; the rest of the envelope is
+// marshalled with them empty and split around them, which is the same JSON as
+// marshalling the response whole. The small parts are made before the status
+// line, so a failure there is a 500 and never half an answer. A write that
+// does not complete in time ends the answer: the client is gone or stalled.
+func (h *commandsHandler) writeCommandAnswer(w http.ResponseWriter, r *http.Request, response CommandResponse, stdout, stderr *commandCappedBuffer) {
+	head, mid, tail, err := marshalCommandAnswer(response)
+	if err != nil {
+		h.logger.ErrorContext(r.Context(), "api: command answer cannot be encoded", "error", commandErrorName(err))
+		apierr.WriteError(w, r, commandInternal())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	out := newCommandAnswerWriter(w, h.answerTimeout, h.answerTotal, h.answerPiece)
+	err = out.write(head)
+	if err == nil {
+		err = out.body(stdout)
+	}
+	if err == nil {
+		err = out.write(mid)
+	}
+	if err == nil {
+		err = out.body(stderr)
+	}
+	if err == nil {
+		err = out.write(tail)
+	}
+	if finishErr := out.finish(); err == nil {
+		err = finishErr
+	}
+	if err != nil && r.Context().Err() == nil {
+		// The status line is out: nothing more can be told to the client.
+		h.logger.WarnContext(r.Context(), "api: command answer write failed", "error", commandErrorName(err))
+	}
+}
+
+// execStartFailed answers a failure before the started event and, when it
+// proves the command never ran, records the row as failed.
+func (h *commandsHandler) execStartFailed(w http.ResponseWriter, r *http.Request, run *commandRun, err error) {
+	if execStartDefinite(err) {
+		run.startFailed(r.Context())
+	}
+	h.writeNodeError(w, r, err)
 }
 
 // executionContext bounds one node Exec call with the requested timeout plus
@@ -655,7 +802,10 @@ func commandWatchdogExpired(ctx context.Context) bool {
 // commandResponse builds the synchronous API envelope from the node's exit
 // event. A timed-out command carries exitCode null, as the v1 API document
 // requires.
-func commandResponse(request CommandRequest, exit *nodev1.ExecEvent_Exit, stdout, stderr commandCappedBuffer, startedAt, finishedAt time.Time) CommandResponse {
+//
+// The streams are not in the response: writeCommandAnswer writes them from
+// their buffers. Their truncated flags are.
+func commandResponse(request CommandRequest, exit *nodev1.ExecEvent_Exit, stdout, stderr *commandCappedBuffer, startedAt, finishedAt time.Time) CommandResponse {
 	timedOut := exit.GetTimedOut()
 	var exitCode *int
 	success := false
@@ -663,8 +813,8 @@ func commandResponse(request CommandRequest, exit *nodev1.ExecEvent_Exit, stdout
 		exitCode = new(int(*exit.ExitCode))
 		success = *exit.ExitCode == 0 && exit.GetSignal() == "" && !exit.GetOomKilled()
 	}
-	response := NewCommandResponse(success, exitCode, stdout.String(), stderr.String(), timedOut)
-	if signal := exit.GetSignal(); signal != "" {
+	response := NewCommandResponse(success, exitCode, "", "", timedOut)
+	if signal := nodeSignal(exit.GetSignal()); signal != "" {
 		response.Signal = new(signal)
 	}
 	if exit.GetOomKilled() {

@@ -496,7 +496,7 @@ func TestEmittedEnvelopesMatchPin(t *testing.T) {
 	})
 
 	t.Run("delete completed", func(t *testing.T) {
-		env := cliTestNew(t, func(w http.ResponseWriter, r *http.Request) {
+		env := cliTestNew(t, delCLINoSteps(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodDelete {
 				cliTestWriteJSON(t, w, http.StatusAccepted, api.NewSandboxDeletingResponse(
 					cliTestOperation(cliTestOperationID, cliTestSandboxID, api.DeletionPending),
@@ -506,7 +506,7 @@ func TestEmittedEnvelopesMatchPin(t *testing.T) {
 			cliTestWriteJSON(t, w, http.StatusOK, api.NewDeletionOperationResponse(
 				cliTestOperation(cliTestOperationID, cliTestSandboxID, api.DeletionCompleted),
 			))
-		}, nil)
+		}), nil)
 		if status := env.run(t, "delete", cliTestSandboxID, "--yes", "--wait"); status != 0 {
 			t.Fatalf("exit status = %d, want 0", status)
 		}

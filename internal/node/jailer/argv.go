@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -16,6 +17,9 @@ const SandboxPolicy = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resour
 // Fixed option values. The QMP socket and serial log are the bind-mounted
 // control resources; the netdev uses the A8 TAP/vhost-net fds 3 and 4.
 const (
+	// argMachine is the maintenance and probe machine: they hold no guest
+	// state, so they keep the q35 alias. A guest launch uses the versioned
+	// type of Manager.SetMachine instead (see machineArg).
 	argMachine = "q35,accel=kvm"
 	argNetdev  = "tap,id=net0,fd=3,vhost=on,vhostfd=4"
 	argObject  = "rng-random,filename=/dev/urandom,id=rng0"
@@ -23,6 +27,10 @@ const (
 	argSerial  = "chardev:serial0"
 	argQMP     = "unix:" + GuestQMPPath + ",server=on,wait=off"
 	argDisplay = "none"
+	// argIncoming is the one -incoming value, and only LaunchSpec.Resume
+	// accepts it: the stream comes later over QMP (migrate-incoming with a
+	// descriptor passed by getfd), never from a path or a socket in the argv.
+	argIncoming = "defer"
 )
 
 type optionRule struct {
@@ -44,7 +52,7 @@ func supportedOption(name string) (optionRule, bool) {
 		return optionRule{required: true}, true
 	case "-blockdev", "-device":
 		return optionRule{value: true, required: true, multiple: true}, true
-	case "-append", "-object":
+	case "-append", "-object", "-incoming":
 		return optionRule{value: true}, true
 	case "-S":
 		return optionRule{}, true
@@ -58,6 +66,37 @@ func requiredOptions() []string {
 		"-m", "-smp", "-kernel", "-initrd", "-blockdev", "-device", "-netdev",
 		"-chardev", "-serial", "-qmp", "-display", "-sandbox",
 	}
+}
+
+// ValidMachine reports whether name is a versioned q35 machine type the node
+// may put into an argv: "pc-q35-" followed by one or more dot-separated runs of
+// digits ("pc-q35-8.2", "pc-q35-10.0"). It is the same rule as
+// qemu.ValidMachineName, written again on purpose: the jailer checks an argv
+// independently of the code that builds it. TestValidMachineMatchesQEMU keeps
+// the two equal.
+func ValidMachine(name string) bool {
+	rest, ok := strings.CutPrefix(name, "pc-q35-")
+	if !ok || len(name) > 32 {
+		return false
+	}
+	for part := range strings.SplitSeq(rest, ".") {
+		if part == "" || strings.Trim(part, "0123456789") != "" {
+			return false
+		}
+	}
+	return true
+}
+
+// machineArg is the one -machine value a launch accepts. Maintenance launches
+// keep the q35 alias. A guest launch accepts "<machine>,accel=kvm" for the
+// machine the Manager was given (SetMachine); once one is set the alias is no
+// longer accepted for a guest. Without one (tests and the dev fallback) the
+// alias stays the guest value.
+func machineArg(spec LaunchSpec) string {
+	if spec.Maintenance || spec.machine == "" {
+		return argMachine
+	}
+	return spec.machine + ",accel=kvm"
 }
 
 // decimal reports whether v is 1..maxDigits digits without a leading zero.
@@ -110,13 +149,15 @@ func validNodeName(v string) bool {
 // host-path-bearing value bound to a declared descriptor or control path:
 //
 //	-name guest=<id>,process=<id>        exactly SandboxID
-//	-machine q35,accel=kvm
+//	-machine <machine>,accel=kvm         the versioned type; see machineArg
 //	-cpu <model>[,<feature>...]          no paths, no help
 //	-nodefaults -no-user-config -no-reboot
 //	-m <n>M   -smp <n>
 //	-kernel /proc/self/fd/<kernel>       -initrd /proc/self/fd/<initrd>
 //	-append <guest kernel command line>  optional
-//	-blockdev (one per Disks entry, oldest first; see validateBlockdev)
+//	-blockdev (one per Disks entry, oldest first; see validateBlockdev;
+//	          with LaunchSpec.Lazy one more, directly before the overlay,
+//	          see validateLazyBlockdev)
 //	-netdev tap,id=net0,fd=3,vhost=on,vhostfd=4
 //	-device virtio-blk-pci,drive=<overlay node>[,write-cache=on|off][,werror=..][,rerror=..]
 //	-device virtio-net-pci,netdev=net0[,mac=<mac>][,romfile=]
@@ -130,6 +171,8 @@ func validNodeName(v string) bool {
 //	-qmp unix:/control/qmp.sock,server=on,wait=off
 //	-display none
 //	-sandbox SandboxPolicy
+//	-S                                   optional for a VM, required with -incoming
+//	-incoming defer                      exactly with LaunchSpec.Resume, never else
 //
 // Every option except -blockdev and -device occurs at most once; required
 // ones exactly once. QEMU's ",," comma escape, JSON option syntax and
@@ -167,7 +210,7 @@ func validateArgs(spec LaunchSpec, qcow []bool) error {
 			}
 			err = expectValue(option, value, want)
 		case "-machine":
-			err = expectValue(option, value, argMachine)
+			err = expectValue(option, value, machineArg(spec))
 		case "-cpu":
 			if !validCPU(value) {
 				err = fmt.Errorf("jailer: unsupported -cpu value %q", value)
@@ -204,10 +247,19 @@ func validateArgs(spec LaunchSpec, qcow []bool) error {
 			err = expectValue(option, value, argDisplay)
 		case "-sandbox":
 			err = expectValue(option, value, SandboxPolicy)
+		case "-incoming":
+			if !spec.Resume || spec.Maintenance {
+				err = errors.New("jailer: -incoming is accepted only for a memory resume launch")
+			} else {
+				err = expectValue(option, value, argIncoming)
+			}
 		}
 		if err != nil {
 			return err
 		}
+	}
+	if spec.Resume && (spec.Maintenance || counts["-incoming"] != 1 || counts["-S"] != 1) {
+		return errors.New("jailer: a memory resume launch needs exactly one -incoming " + argIncoming + " and -S, and is never a maintenance launch")
 	}
 	required := requiredOptions()
 	if spec.Maintenance {
@@ -221,17 +273,9 @@ func validateArgs(spec LaunchSpec, qcow []bool) error {
 			return fmt.Errorf("jailer: required QEMU option %s is missing", option)
 		}
 	}
-	if len(blockdevs) != len(spec.Disks) {
-		return fmt.Errorf("jailer: %d -blockdev options for %d disks", len(blockdevs), len(spec.Disks))
-	}
-	nodes := make(map[string]struct{}, 2*len(blockdevs))
-	previous := ""
-	for i, value := range blockdevs {
-		node, err := validateBlockdev(spec, i, qcow[i], value, previous, nodes)
-		if err != nil {
-			return err
-		}
-		previous = node
+	previous, err := validateBlockdevs(spec, qcow, blockdevs)
+	if err != nil {
+		return err
 	}
 	if spec.Maintenance {
 		// checkMaintenanceOptions refused every -device.
@@ -246,11 +290,53 @@ func validateArgs(spec LaunchSpec, qcow []bool) error {
 // additionally requires the virtio-net option ROM disabled (romfile=). A
 // restarted node uses it to prove a recovered process's complete argv.
 func ValidateArgv(sandboxID string, args []string, disks []string) error {
+	return validateRecoveredArgv(sandboxID, args, disks, false, "")
+}
+
+// ValidateArgvMachine is ValidateArgv for a VM that booted with the versioned
+// machine type recorded for it: the argv must carry exactly
+// "-machine <machine>,accel=kvm". An empty machine means a VM recorded before
+// the machine type was (the q35 alias), as ValidateArgv.
+func ValidateArgvMachine(sandboxID string, args []string, disks []string, machine string) error {
+	return validateRecoveredArgv(sandboxID, args, disks, false, machine)
+}
+
+// ValidateLazyArgv is ValidateArgv for a VM launched with LaunchSpec.Lazy:
+// disks still names only the real disks (base to overlay), and the argv must
+// carry exactly the one lazy -blockdev (see validateLazyBlockdev) before the
+// overlay. Recovery calls it, instead of ValidateArgv, when the VM's lazy
+// state says the node's export was in use; ValidateArgv refuses that argv and
+// this one refuses an argv without the node.
+func ValidateLazyArgv(sandboxID string, args []string, disks []string) error {
+	return validateRecoveredArgv(sandboxID, args, disks, true, "")
+}
+
+// ValidateLazyArgvMachine is ValidateLazyArgv with the machine of
+// ValidateArgvMachine.
+func ValidateLazyArgvMachine(sandboxID string, args []string, disks []string, machine string) error {
+	return validateRecoveredArgv(sandboxID, args, disks, true, machine)
+}
+
+// ValidateResumeArgvMachine is ValidateArgvMachine for a VM whose QEMU was
+// launched for a memory resume (LaunchSpec.Resume): the argv must carry
+// exactly one "-incoming defer", which ValidateArgvMachine refuses.
+func ValidateResumeArgvMachine(sandboxID string, args []string, disks []string, machine string) error {
+	return validateRecoveredSpec(sandboxID, args, disks, false, true, machine)
+}
+
+func validateRecoveredArgv(sandboxID string, args []string, disks []string, lazy bool, machine string) error {
+	return validateRecoveredSpec(sandboxID, args, disks, lazy, false, machine)
+}
+
+func validateRecoveredSpec(sandboxID string, args []string, disks []string, lazy, resume bool, machine string) error {
+	if machine != "" && !ValidMachine(machine) {
+		return fmt.Errorf("jailer: invalid machine type %q", machine)
+	}
 	files := []Descriptor{{Name: TAPName}, {Name: VhostNetName}, {Name: KernelName}, {Name: InitrdName}, {Name: VhostVsockName}}
 	for _, name := range disks {
 		files = append(files, Descriptor{Name: name})
 	}
-	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks}
+	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks, Lazy: lazy, Resume: resume, machine: machine}
 	if len(disks) == 0 {
 		return errors.New("jailer: disk chain is empty")
 	}
@@ -339,6 +425,128 @@ func checkKeys(option string, kv map[string]string, allowed map[string]keyCheck,
 		}
 	}
 	return nil
+}
+
+// validateBlockdevs checks the -blockdev values against the disk chain and
+// returns the overlay's node name. Without LaunchSpec.Lazy there is one value
+// per Disks entry. With it there is exactly one extra NBD node, directly
+// before the overlay, which has no descriptor; no other NBD node is accepted
+// anywhere.
+func validateBlockdevs(spec LaunchSpec, qcow []bool, blockdevs []string) (string, error) {
+	lazyAt := -1
+	for k, value := range blockdevs {
+		kv, err := parseKeyval("-blockdev", value, "")
+		if err != nil {
+			return "", err
+		}
+		if kv["file.driver"] != "nbd" {
+			continue
+		}
+		if !spec.Lazy {
+			return "", errors.New("jailer: -blockdev file.driver=nbd requires LaunchSpec.Lazy")
+		}
+		if lazyAt >= 0 {
+			return "", errors.New("jailer: -blockdev file.driver=nbd occurs more than once")
+		}
+		lazyAt = k
+	}
+	want := len(spec.Disks)
+	if spec.Lazy {
+		if len(spec.Disks) < 2 {
+			return "", errors.New("jailer: LaunchSpec.Lazy needs a base disk before the overlay")
+		}
+		if lazyAt < 0 {
+			return "", errors.New("jailer: LaunchSpec.Lazy requires the lazy -blockdev (file.driver=nbd)")
+		}
+		want++
+	}
+	if len(blockdevs) != want {
+		return "", fmt.Errorf("jailer: %d -blockdev options for %d disks", len(blockdevs), len(spec.Disks))
+	}
+	if spec.Lazy && lazyAt != len(blockdevs)-2 {
+		return "", errors.New("jailer: the lazy -blockdev (file.driver=nbd) must come directly before the overlay")
+	}
+	nodes := make(map[string]struct{}, 2*len(blockdevs))
+	previous := ""
+	disk := 0
+	for k, value := range blockdevs {
+		var node string
+		var err error
+		if k == lazyAt {
+			node, err = validateLazyBlockdev(value, previous, nodes)
+		} else {
+			node, err = validateBlockdev(spec, disk, qcow[disk], value, previous, nodes)
+			disk++
+		}
+		if err != nil {
+			return "", err
+		}
+		previous = node
+	}
+	return previous, nil
+}
+
+// Lazy layer values, fixed by the QEMU graph the node renders.
+const (
+	lazyNodeName     = "lazy"
+	lazyFileNodeName = "lazyfile"
+	lazyExportName   = "lazy"
+	// minReconnectDelay and maxReconnectDelay bound file.reconnect-delay.
+	minReconnectDelay = 1
+	maxReconnectDelay = 3600
+)
+
+// validateLazyBlockdev accepts the one extra node of a LaunchSpec.Lazy launch:
+//
+//	driver=qcow2,node-name=lazy,read-only=on,backing=<previous node>,
+//	file.driver=nbd,file.node-name=lazyfile,file.server.type=unix,
+//	file.server.path=/control/lazy.sock,file.export=lazy,
+//	file.reconnect-delay=<1..3600>
+//
+// Every key is required with exactly that value, so the node can reach
+// nothing but the node's own export socket. The overlay then must name it as
+// backing, which validateBlockdev enforces through the previous node.
+func validateLazyBlockdev(value, previous string, nodes map[string]struct{}) (string, error) {
+	kv, err := parseKeyval("-blockdev", value, "")
+	if err != nil {
+		return "", err
+	}
+	delay := func(v string) error {
+		if !decimal(v, 4) {
+			return fmt.Errorf("value %q is not a decimal %d..%d", v, minReconnectDelay, maxReconnectDelay)
+		}
+		if n, _ := strconv.Atoi(v); n < minReconnectDelay || n > maxReconnectDelay {
+			return fmt.Errorf("value %q is outside %d..%d", v, minReconnectDelay, maxReconnectDelay)
+		}
+		return nil
+	}
+	allowed := map[string]keyCheck{
+		"driver":               exactly("qcow2"),
+		"node-name":            exactly(lazyNodeName),
+		"read-only":            exactly("on"),
+		"backing":              exactly(previous),
+		"file.driver":          exactly("nbd"),
+		"file.node-name":       exactly(lazyFileNodeName),
+		"file.server.type":     exactly("unix"),
+		"file.server.path":     exactly(GuestLazyPath),
+		"file.export":          exactly(lazyExportName),
+		"file.reconnect-delay": delay,
+	}
+	required := make([]string, 0, len(allowed))
+	for key := range allowed {
+		required = append(required, key)
+	}
+	slices.Sort(required)
+	if err := checkKeys("-blockdev", kv, allowed, required...); err != nil {
+		return "", err
+	}
+	for _, name := range []string{lazyNodeName, lazyFileNodeName} {
+		if _, dup := nodes[name]; dup {
+			return "", fmt.Errorf("jailer: -blockdev node name %q is used twice", name)
+		}
+		nodes[name] = struct{}{}
+	}
+	return lazyNodeName, nil
 }
 
 // validateBlockdev accepts one explicit node of the disk chain:

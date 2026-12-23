@@ -69,7 +69,7 @@ func TestDeleteSendsConfirmationHeader(t *testing.T) {
 func TestDeleteWaitPollsToCompletion(t *testing.T) {
 	const id = cliTestSandboxID
 	var polls atomic.Int64
-	env := cliTestNew(t, func(w http.ResponseWriter, r *http.Request) {
+	env := cliTestNew(t, delCLINoSteps(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			cliTestWriteJSON(t, w, http.StatusAccepted, api.NewSandboxDeletingResponse(cliTestDeletion(cliTestOperationID, id, api.DeletionPending)))
 			return
@@ -79,7 +79,7 @@ func TestDeleteWaitPollsToCompletion(t *testing.T) {
 			status = api.DeletionCompleted
 		}
 		cliTestWriteJSON(t, w, http.StatusOK, api.NewDeletionOperationResponse(cliTestDeletion(cliTestOperationID, id, status)))
-	}, nil)
+	}), nil)
 	if status := env.run(t, "delete", id, "--yes", "--wait"); status != 0 {
 		t.Fatalf("exit status = %d, stderr = %s", status, env.stderr)
 	}
@@ -98,13 +98,13 @@ func TestDeleteWaitPollsToCompletion(t *testing.T) {
 
 func TestDeleteWaitBlockedIsFailure(t *testing.T) {
 	const id = cliTestSandboxID
-	env := cliTestNew(t, func(w http.ResponseWriter, r *http.Request) {
+	env := cliTestNew(t, delCLINoSteps(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			cliTestWriteJSON(t, w, http.StatusAccepted, api.NewSandboxDeletingResponse(cliTestDeletion(cliTestOperationID, id, api.DeletionPending)))
 			return
 		}
 		cliTestWriteJSON(t, w, http.StatusOK, api.NewDeletionOperationResponse(cliTestDeletion(cliTestOperationID, id, api.DeletionBlocked)))
-	}, nil)
+	}), nil)
 	if status := env.run(t, "delete", id, "--yes", "--wait"); status != 1 {
 		t.Fatalf("exit status = %d, want 1", status)
 	}
@@ -120,18 +120,18 @@ func TestDeleteWaitBlockedIsFailure(t *testing.T) {
 
 func TestDeleteWaitTimeout(t *testing.T) {
 	const id = cliTestSandboxID
-	env := cliTestNew(t, func(w http.ResponseWriter, r *http.Request) {
+	env := cliTestNew(t, delCLINoSteps(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			cliTestWriteJSON(t, w, http.StatusAccepted, api.NewSandboxDeletingResponse(cliTestDeletion(cliTestOperationID, id, api.DeletionPending)))
 			return
 		}
 		cliTestWriteJSON(t, w, http.StatusOK, api.NewDeletionOperationResponse(cliTestDeletion(cliTestOperationID, id, api.DeletionProcessing)))
-	}, func(opts *Options) {
+	}), func(opts *Options) {
 		opts.WaitTimeout = 20 * time.Millisecond
 		opts.PollInterval = 2 * time.Millisecond
 	})
-	if status := env.run(t, "delete", id, "--yes", "--wait"); status != 1 {
-		t.Fatalf("exit status = %d, want 1", status)
+	if status := env.run(t, "delete", id, "--yes", "--wait"); status != 124 {
+		t.Fatalf("exit status = %d, want 124", status)
 	}
 	lines := cliTestJSONLines(t, env.stdout)
 	last := lines[len(lines)-1]
@@ -142,13 +142,13 @@ func TestDeleteWaitTimeout(t *testing.T) {
 
 func TestDeleteWaitRejectsDifferentOperation(t *testing.T) {
 	const id = cliTestSandboxID
-	env := cliTestNew(t, func(w http.ResponseWriter, r *http.Request) {
+	env := cliTestNew(t, delCLINoSteps(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodDelete {
 			cliTestWriteJSON(t, w, http.StatusAccepted, api.NewSandboxDeletingResponse(cliTestDeletion(cliTestOperationID, id, api.DeletionPending)))
 			return
 		}
 		cliTestWriteJSON(t, w, http.StatusOK, api.NewDeletionOperationResponse(cliTestDeletion(cliTestOperationID2, id, api.DeletionCompleted)))
-	}, nil)
+	}), nil)
 	if status := env.run(t, "delete", id, "--yes", "--wait"); status != 1 {
 		t.Fatalf("exit status = %d, want 1", status)
 	}

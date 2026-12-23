@@ -1,0 +1,58 @@
+{
+  "description": "Starting list shipped with bbraft-server, to be maintained by the operator: copy it, edit it and point -agents.catalog-file (BBRAFT_AGENTS_CATALOG_FILE) at the copy, which replaces this list as a whole. It holds only model ids written as ids in a source named in the provider's sources, and only the tiers a source states. reasoningEfforts are empty because no source lists them per model: add them for your models. defaultModel is empty where no source names the harness's default (the harness then runs its own). A model missing here still runs when a prompt names it; it just has no fast or ultrafast tier, and fast or ultrafast on a model not listed is refused.",
+  "providers": [
+    {
+      "provider": "claude",
+      "defaultModel": "",
+      "sources": ["Claude API model ids: claude-fable-5-2, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5", "Opus fast mode: the v1 API documentation's page on harnesses and models"],
+      "models": [
+        {"id": "claude-fable-5-2", "name": "Claude Fable 5.2", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "claude-opus-5-5", "name": "Claude Opus 5.5", "reasoningEfforts": [], "fastMode": true, "ultrafastMode": false},
+        {"id": "claude-sonnet-5-5", "name": "Claude Sonnet 5.5", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "claude-haiku-5-5", "name": "Claude Haiku 5.5", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false}
+      ]
+    },
+    {
+      "provider": "codex",
+      "defaultModel": "",
+      "sources": ["Model ids gpt-6.2-sol, gpt-6.1-sol, gpt-5.6-terra: the v1 API documentation and spec (prompt model examples, harnesses and models page)", "Fast mode of GPT-6.1 Sol and ultrafast of GPT-6.2 Sol and GPT-6.1 Sol: the same harnesses and models page"],
+      "models": [
+        {"id": "gpt-6.2-sol", "name": "GPT-6.2 Sol", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": true},
+        {"id": "gpt-6.1-sol", "name": "GPT-6.1 Sol", "reasoningEfforts": [], "fastMode": true, "ultrafastMode": true},
+        {"id": "gpt-5.6-terra", "name": "GPT-5.6 Terra", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false}
+      ]
+    },
+    {
+      "provider": "pi",
+      "defaultModel": "",
+      "sources": ["Pay-as-you-go ids as the v1 API documentation's keys page writes them"],
+      "models": [
+        {"id": "opencode:claude-opus-5-5", "name": "Claude Opus 5.5 (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "opencode:claude-sonnet-5-5", "name": "Claude Sonnet 5.5 (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "opencode:gpt-6.1-sol", "name": "GPT-6.1 Sol (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false}
+      ]
+    },
+    {
+      "provider": "opencode",
+      "defaultModel": "",
+      "sources": ["Pay-as-you-go ids as the v1 API documentation's keys page writes them"],
+      "models": [
+        {"id": "opencode:claude-opus-5-5", "name": "Claude Opus 5.5 (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "opencode:claude-sonnet-5-5", "name": "Claude Sonnet 5.5 (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "opencode:gpt-6.1-sol", "name": "GPT-6.1 Sol (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false}
+      ]
+    },
+    {
+      "provider": "prime-agent",
+      "defaultModel": "",
+      "sources": ["Pay-as-you-go ids as the v1 API documentation's keys page writes them"],
+      "models": [
+        {"id": "opencode:claude-opus-5-5", "name": "Claude Opus 5.5 (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "opencode:claude-sonnet-5-5", "name": "Claude Sonnet 5.5 (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false},
+        {"id": "opencode:gpt-6.1-sol", "name": "GPT-6.1 Sol (pay as you go)", "reasoningEfforts": [], "fastMode": false, "ultrafastMode": false}
+      ]
+    },
+    {"provider": "kimi", "defaultModel": "", "models": []},
+    {"provider": "mistral", "defaultModel": "", "models": []}
+  ]
+}

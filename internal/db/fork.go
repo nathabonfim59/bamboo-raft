@@ -34,9 +34,15 @@ type ForkAdmitParams struct {
 	// Env is the plaintext env the fork request supplied. When InheritEnv is
 	// true it is ignored and the source's sealed env is copied inside the
 	// transaction, so the source env never leaves the database.
-	Env         map[string]string
-	InheritEnv  bool
-	TTLSeconds  *int
+	Env        map[string]string
+	InheritEnv bool
+	TTLSeconds *int
+	// Subdomain, when set, stores a caller-chosen subdomain instead of a
+	// generated one: it is validated like a PATCH subdomain
+	// ([ErrInvalidSubdomain]) and a collision answers [ErrSubdomainTaken]
+	// rather than triggering a retry. A fork never inherits the source's
+	// subdomain; the live-subdomain index forbids it.
+	Subdomain   *string
 	NodeID      string
 	Reserve     Resources
 	MaxAttempts int
@@ -48,12 +54,24 @@ type ForkAdmitParams struct {
 	// It is set for a stopped (archived) source, whose chain sees no new
 	// generation, and nil for a ready source the job cuts a fresh one from.
 	SourceGenerationID *uuid.UUID
+	// Environment changes the environment the fork inherits from its source.
+	// An unknown name answers [ErrUnknownEnvironment]. A fork of a noEnv
+	// sandbox is noEnv whatever is asked; one that becomes noEnv here does not
+	// inherit the source's env.
+	Environment EnvironmentChoice
+	// Monitoring is the fork's monitoring setting; nil keeps the source's.
+	Monitoring *bool
+	// CreatedByKeyID is the api_keys row of the key that made the request; nil
+	// for no key.
+	CreatedByKeyID *uuid.UUID
 }
 
 // AdmitFork writes one accepted fork in a single transaction: it rechecks the
 // owner-scoped source (flags, expiry, state), pins the source generation when
 // one is given, reserves the fork sandbox on NodeID, inserts the sandbox on a
-// new chain in provisioning with a fresh state event, and enqueues the
+// new chain in provisioning with a fresh state event (hydration_pending set,
+// and the pinned generation, if any, as its restore source: a fork always
+// restores), and enqueues the
 // [JobFork] that hands it to its provision job. The idempotency key is
 // honoured exactly like a create, in its own namespace (a create key never
 // replays a fork and vice versa): a replay returns the original fork sandbox
@@ -73,6 +91,11 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 	}
 	if err := ValidateTTLSeconds(p.TTLSeconds); err != nil {
 		return CreateSandboxResult{}, err
+	}
+	if p.Subdomain != nil {
+		if err := ValidateSubdomain(*p.Subdomain); err != nil {
+			return CreateSandboxResult{}, err
+		}
 	}
 	labels, err := marshalStringMap(p.Labels)
 	if err != nil {
@@ -116,12 +139,35 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 			}
 		}
 
+		account, err := s.lockQuotaTx(ctx, tx, p.Owner)
+		if err != nil {
+			return err
+		}
+		// A fork is a new sandbox: the account's defaults apply to it. It has
+		// no snapshots member, so only an account with snapshots off changes it.
+		snapshots, monitoring, err := accountDefaultsTx(ctx, tx, p.Owner, nil, p.Monitoring)
+		if err != nil {
+			return err
+		}
 		source, err := forkSourceTx(ctx, tx, p.Owner, p.SourceID)
 		if err != nil {
 			return err
 		}
+		pin, err := pinChangeTx(ctx, tx, p.Owner, p.Environment, source.version, source.noEnv)
+		if err != nil {
+			return err
+		}
+		inherit := p.InheritEnv && (source.noEnv || !pin.noEnv)
+		if err := s.checkMergedEnvTx(ctx, tx, pin, func() (map[string]string, error) {
+			if inherit {
+				return s.sealedSandboxEnv(source.envSealed, p.Owner, p.SourceID)
+			}
+			return p.Env, nil
+		}); err != nil {
+			return err
+		}
 		forkEnv := requestEnv
-		if p.InheritEnv {
+		if inherit {
 			if forkEnv, err = s.forkEnv(source.envSealed, p.Owner, p.SourceID, p.ID); err != nil {
 				return err
 			}
@@ -135,24 +181,38 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 			return err
 		}
 
-		row := tx.QueryRow(ctx, `
-			INSERT INTO sandboxes (id, owner_id, state, machine_type, name, labels, env_sealed,
-				node_id, reserved_vcpus, reserved_memory_mib, reserved_disk_gib,
-				desired_vcpus, desired_memory_mib, desired_disk_gib,
-				expires_at, ttl_seconds,
-				chain_id, snapshots_enabled, disk_node_id, created_at)
-			VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::bytea,
-				$8, $9, $10, $11, $9, $10, $11,
-				CASE WHEN $12::integer IS NULL THEN NULL
-				     ELSE now() + make_interval(secs => $12::integer) END,
-				$12, $13, true, $8, now())
-			RETURNING `+sandboxCols,
-			p.ID, p.Owner, StateProvisioning, p.MachineType, p.Name, labels, forkEnv,
-			p.NodeID, p.Reserve.VCPUs, p.Reserve.MemoryMiB, p.Reserve.DiskGiB,
-			p.TTLSeconds, uuid.NewV7())
-		out.Sandbox, err = scanSandbox(row)
+		machineID, err := newMachineID()
 		if err != nil {
-			return fmtError("admit fork insert", err)
+			return err
+		}
+		out.Sandbox, err = s.insertSandboxSlugTx(ctx, tx, "admit fork", p.Subdomain, func(subdomain string) (Sandbox, error) {
+			row := tx.QueryRow(ctx, `
+				INSERT INTO sandboxes (id, owner_id, state, machine_type, name, labels, env_sealed,
+					node_id, reserved_vcpus, reserved_memory_mib, reserved_disk_gib,
+					desired_vcpus, desired_memory_mib, desired_disk_gib,
+					expires_at, ttl_seconds,
+					chain_id, snapshots_enabled, disk_node_id,
+					hydration_pending, restore_source_generation_id, subdomain, created_at,
+					environment_version_id, no_env, monitoring, machine_id, created_by_key_id)
+				VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::bytea,
+					$8, $9, $10, $11, $9, $10, $11,
+					CASE WHEN $12::integer IS NULL THEN NULL
+					     ELSE now() + make_interval(secs => $12::integer) END,
+					$12, $13, COALESCE($20::boolean, true), $8, true, $14, $15, now(), $16::uuid, $17,
+					-- omitted: the source's setting
+					COALESCE($18::boolean, $19), $21, $22)
+				RETURNING `+sandboxCols,
+				p.ID, p.Owner, StateProvisioning, p.MachineType, p.Name, labels, forkEnv,
+				p.NodeID, p.Reserve.VCPUs, p.Reserve.MemoryMiB, p.Reserve.DiskGiB,
+				p.TTLSeconds, uuid.NewV7(), p.SourceGenerationID, subdomain,
+				pin.versionID(), pin.noEnv, monitoring, source.monitoring, snapshots, machineID, p.CreatedByKeyID)
+			return scanSandbox(row)
+		})
+		if err != nil {
+			return err
+		}
+		if err := admitStartsTx(ctx, tx, account, startFork, out.Sandbox); err != nil {
+			return err
 		}
 		if err := insertEventTx(ctx, tx, out.Sandbox, EventInput{
 			Type: EventStatePrefix + string(StateProvisioning),
@@ -191,7 +251,10 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 // forkSource is the source state [Store.AdmitFork] re-reads under its row
 // lock before reserving anything.
 type forkSource struct {
-	envSealed []byte
+	envSealed  []byte
+	version    *uuid.UUID
+	noEnv      bool
+	monitoring bool
 }
 
 // forkEnv re-seals the source's env for the fork sandbox. Env ciphertext is
@@ -229,10 +292,10 @@ func forkSourceTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sourceID stri
 		sealed  *[]byte
 	)
 	err := tx.QueryRow(ctx, `
-		SELECT snapshots_enabled, data_expired_at, env_sealed
+		SELECT snapshots_enabled, data_expired_at, env_sealed, environment_version_id, no_env, monitoring
 		FROM sandboxes
 		WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL
-		FOR SHARE`, sourceID, owner).Scan(&enabled, &expired, &sealed)
+		FOR SHARE`, sourceID, owner).Scan(&enabled, &expired, &sealed, &source.version, &source.noEnv, &source.monitoring)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return forkSource{}, ErrNotFound
 	}
@@ -259,7 +322,7 @@ func lockForkGenerationTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sourc
 	gen, err := scanGeneration(tx.QueryRow(ctx, `
 		SELECT `+generationCols+` FROM snapshots
 		WHERE id = $1 AND owner_id = $2 AND sandbox_id = $3
-		  AND status = 'completed' AND purged_at IS NULL
+		  AND status = 'completed' AND purged_at IS NULL AND deleted_at IS NULL
 		FOR SHARE`, id, owner, sourceID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Generation{}, ErrSnapshotNotFound
@@ -381,7 +444,8 @@ type StartForkParams struct {
 // StartFork hands a fork sandbox to its provision job in one transaction
 // fenced by the live claim of the [JobFork] jobID: it re-validates that the
 // generation is one completed, unpurged generation of the source that fits the
-// fork's reservation, records it as the fork's manifest, enqueues the
+// fork's reservation, records it as the fork's manifest and restore source
+// (hydration_pending set, hydrated_at cleared), enqueues the
 // provision job that boots CreateVM from_manifest (carrying the generation so
 // the chunk collector keeps it), and marks the fork job done. The hand-off is
 // idempotent: a fork that already has a provision job returns it without
@@ -447,9 +511,26 @@ func (s *Store) StartFork(ctx context.Context, jobID uuid.UUID, worker string, t
 			return ErrSnapshotNotFound
 		}
 		if _, err := tx.Exec(ctx,
-			`UPDATE sandboxes SET from_manifest_key = $2, updated_at = now() WHERE id = $1`,
-			p.ForkID, gen.ManifestKey); err != nil {
+			`UPDATE sandboxes SET from_manifest_key = $2,
+				hydration_pending = true, hydrated_at = NULL, restore_source_generation_id = $3,
+				read_order_learned_at = NULL,
+				updated_at = now()
+			WHERE id = $1`,
+			p.ForkID, gen.ManifestKey, gen.ID); err != nil {
 			return fmtError("start fork manifest", err)
+		}
+		if _, err := restoreDiskTx(ctx, tx, p.Owner, p.ForkID, gen.ID); err != nil {
+			return err
+		}
+		// The source became noEnv between the admission and the generation: the
+		// fork is noEnv too, and enters it like a resume does, without the env.
+		if !fork.NoEnv {
+			if _, err := tx.Exec(ctx, `
+				UPDATE sandboxes SET no_env = true, environment_version_id = NULL, env_sealed = NULL
+				WHERE id = $1 AND EXISTS (SELECT 1 FROM snapshots WHERE id = $2 AND no_env)`,
+				p.ForkID, gen.ID); err != nil {
+				return fmtError("start fork environment", err)
+			}
 		}
 		provisionPayload, err := marshalJobPayload(ProvisionPayload{
 			NodeID:       p.NodeID,

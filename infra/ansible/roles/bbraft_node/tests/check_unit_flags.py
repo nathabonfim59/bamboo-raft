@@ -43,15 +43,25 @@ def main() -> int:
     if not argv:
         raise SystemExit("empty ExecStart")
 
-    # Every rendered flag takes a value (the unit has no boolean flags), so
-    # the arguments are name/value pairs. A value may itself start with '-'
-    # (-node.cpu-features -vmx-apicv-vid); Go's flag package takes it as the
-    # value, so only even positions are flag names.
-    if len(argv[1:]) % 2 != 0:
-        raise SystemExit(f"ExecStart has an unpaired flag: {argv[1:]}")
-    flags = argv[1::2]
-    if not all(flag.startswith("-") for flag in flags):
-        raise SystemExit(f"ExecStart has a value where a flag belongs: {flags}")
+    # The unit renders flags as name/value pairs, except a boolean flag, which
+    # is one token in Go's -name=value form (-server.tls=true). A value may
+    # itself start with '-' (-node.cpu-features -vmx-apicv-vid); Go's flag
+    # package takes it as the value, so only even positions are flag names.
+    args = argv[1:]
+    flags: list[str] = []
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if not token.startswith("-") or token == "-":
+            raise SystemExit(f"ExecStart has a value where a flag belongs: {args}")
+        if "=" in token:
+            flags.append(token)
+            index += 1
+        else:
+            if index + 1 >= len(args):
+                raise SystemExit(f"ExecStart has an unpaired flag: {args}")
+            flags.append(token)
+            index += 2
     if "-h" in flags or "-help" in flags or "--help" in flags:
         raise SystemExit("the unit unexpectedly contains a help flag")
 
@@ -60,12 +70,13 @@ def main() -> int:
     )
     usage_text = usage.stdout + usage.stderr
     listed = set(re.findall(r"^\s+-([A-Za-z0-9._-]+)", usage_text, re.MULTILINE))
-    missing = sorted({flag[1:] for flag in flags} - listed)
+    names = {flag[1:].split("=", 1)[0] for flag in flags}
+    missing = sorted(names - listed)
     if missing:
         raise SystemExit(f"flags missing from {binary} -h: {', '.join(missing)}")
 
     parsed = subprocess.run(
-        [binary, *argv[1:], "-h"], capture_output=True, text=True, check=False
+        [binary, *args, "-h"], capture_output=True, text=True, check=False
     )
     output = parsed.stdout + parsed.stderr
     if parsed.returncode == 2 or "flag provided but not defined" in output or "invalid value" in output:

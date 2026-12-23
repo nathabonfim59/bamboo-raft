@@ -1,0 +1,11 @@
+# hand-written: Codex refuses thread/resume (id 2); the adapter starts a new thread (id 3) and its turn (id 4).
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"error":{"code":-32600,"message":"no rollout found for thread id 01a2828f-922c-7c63-b772-523c37304d1c"}}
+{"id":3,"result":{"thread":{"id":"thr_new","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":4,"result":{"turn":{"id":"turn_h3","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_new","turn":{"id":"turn_h3","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_h3","clientId":null,"content":[{"type":"text","text":"again","text_elements":[]}]},"threadId":"thr_new","turnId":"turn_h3"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_h3","text":""},"threadId":"thr_new","turnId":"turn_h3"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_new","turnId":"turn_h3","itemId":"msg_h3","delta":"Fresh"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_h3","text":"Fresh"},"threadId":"thr_new","turnId":"turn_h3"}}
+{"method":"turn/completed","params":{"threadId":"thr_new","turn":{"id":"turn_h3","items":[],"status":"completed","error":null}}}

@@ -83,6 +83,61 @@
   notify: Restart bbraft-server
   when: bbraft_server_node_tokens | length > 0
 
+# The operator provides the node link TLS pair; this role only verifies it.
+# Verify it exists and that only the owner and the service group can read the
+# key: a world-readable private key defeats the transport. Diagnostics name
+# the path and mode, never the file contents.
+- name: Read the node link TLS pair
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    get_checksum: false
+  loop:
+    - "{{ bbraft_server_node_tls_cert_file }}"
+    - "{{ bbraft_server_node_tls_key_file }}"
+  register: bbraft_server_node_tls_files
+  when:
+    - bbraft_server_node_tls_cert_file | length > 0
+    - not ansible_check_mode
+
+- name: The node link TLS pair is regular files owned by the service group
+  ansible.builtin.assert:
+    that:
+      - item.stat.exists
+      - item.stat.isreg
+      # The role accepts an owner name or a numeric id, as Ansible facts give.
+      - >-
+        (item.stat.pw_name | string) == (bbraft_server_file_owner | string) or
+        (item.stat.uid | string) == (bbraft_server_file_owner | string)
+      - >-
+        (item.stat.gr_name | string) == (bbraft_server_file_group | string) or
+        (item.stat.gid | string) == (bbraft_server_file_group | string)
+    fail_msg: >-
+      a node link TLS file is missing, not a regular file, or not owned by
+      {{ bbraft_server_file_owner }}:{{ bbraft_server_file_group }}; the node
+      hub cannot read it
+    quiet: true
+  loop: "{{ bbraft_server_node_tls_files.results }}"
+  when:
+    - bbraft_server_node_tls_cert_file | length > 0
+    - not ansible_check_mode
+
+- name: The node link TLS key is private and readable by the service
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_node_tls_files.results[1].stat.mode in ['0400', '0440', '0600', '0640']
+      - >-
+        (bbraft_server_file_owner | string) == (bbraft_server_user | string) or
+        bbraft_server_node_tls_files.results[1].stat.mode in ['0440', '0640']
+    fail_msg: >-
+      {{ bbraft_server_node_tls_key_file }} has mode
+      {{ bbraft_server_node_tls_files.results[1].stat.mode }}; a node link TLS
+      key must be 0640 or stricter, and readable by the service through its
+      group when the owner is not the service user
+    quiet: true
+  when:
+    - bbraft_server_node_tls_cert_file | length > 0
+    - not ansible_check_mode
+
 # The object store is optional. s3.env carries only non-secret settings; the
 # secret access key is written alone to its own root-only file and reaches the
 # service through LoadCredential, never through ExecStart or the environment
@@ -121,6 +176,92 @@
   no_log: true
   notify: Restart bbraft-server
   when: bbraft_server_s3_enabled | bool
+
+# Edge, webhooks and quota files, each only when its variable is set. The edge
+# TLS key and the DNSimple token are 0600 and owned by the service user; the
+# unit names their paths and never their contents.
+- name: Write the edge TLS certificate
+  ansible.builtin.copy:
+    dest: "{{ bbraft_server_edge_tls_cert_file }}"
+    content: "{{ bbraft_server_edge_tls_cert | trim }}\n"
+    owner: "{{ bbraft_server_file_owner }}"
+    group: "{{ bbraft_server_file_group }}"
+    mode: "{{ bbraft_server_secret_mode }}"
+  no_log: true
+  notify: Restart bbraft-server
+  when: bbraft_server_edge_tls_cert | length > 0
+
+- name: Write the edge TLS key
+  ansible.builtin.copy:
+    dest: "{{ bbraft_server_edge_tls_key_file }}"
+    content: "{{ bbraft_server_edge_tls_key | trim }}\n"
+    owner: "{{ bbraft_server_edge_secret_owner }}"
+    group: "{{ bbraft_server_edge_secret_group }}"
+    mode: "{{ bbraft_server_edge_secret_mode }}"
+  no_log: true
+  notify: Restart bbraft-server
+  when: bbraft_server_edge_tls_key | length > 0
+
+- name: Write the DNSimple token
+  ansible.builtin.copy:
+    dest: "{{ bbraft_server_edge_dnsimple_token_file }}"
+    content: "{{ bbraft_server_edge_dnsimple_token }}\n"
+    owner: "{{ bbraft_server_edge_secret_owner }}"
+    group: "{{ bbraft_server_edge_secret_group }}"
+    mode: "{{ bbraft_server_edge_secret_mode }}"
+  no_log: true
+  notify: Restart bbraft-server
+  when: bbraft_server_edge_dnsimple_token | length > 0
+
+- name: Install the extra ACME roots
+  ansible.builtin.copy:
+    src: "{{ bbraft_server_edge_acme_ca_src }}"
+    dest: "{{ bbraft_server_edge_acme_ca_file }}"
+    owner: "{{ bbraft_server_file_owner }}"
+    group: "{{ bbraft_server_file_group }}"
+    mode: "{{ bbraft_server_secret_mode }}"
+  notify: Restart bbraft-server
+  when: bbraft_server_edge_acme_ca_src | length > 0
+
+- name: Install the webhook CA file
+  ansible.builtin.copy:
+    src: "{{ bbraft_server_webhooks_ca_src }}"
+    dest: "{{ bbraft_server_webhooks_ca_file }}"
+    owner: "{{ bbraft_server_file_owner }}"
+    group: "{{ bbraft_server_file_group }}"
+    mode: "{{ bbraft_server_secret_mode }}"
+  notify: Restart bbraft-server
+  when: bbraft_server_webhooks_ca_src | length > 0
+
+- name: Install the telemetry CA file
+  ansible.builtin.copy:
+    src: "{{ bbraft_server_telemetry_ca_src }}"
+    dest: "{{ bbraft_server_telemetry_ca_file }}"
+    owner: "{{ bbraft_server_file_owner }}"
+    group: "{{ bbraft_server_file_group }}"
+    mode: "{{ bbraft_server_secret_mode }}"
+  notify: Restart bbraft-server
+  when: bbraft_server_telemetry_ca_src | length > 0
+
+- name: Install the quota profiles file
+  ansible.builtin.copy:
+    src: "{{ bbraft_server_quota_profiles_src }}"
+    dest: "{{ bbraft_server_quota_profiles_file }}"
+    owner: "{{ bbraft_server_file_owner }}"
+    group: "{{ bbraft_server_file_group }}"
+    mode: "{{ bbraft_server_secret_mode }}"
+  notify: Restart bbraft-server
+  when: bbraft_server_quota_profiles_src | length > 0
+
+- name: Install the agent model catalog file
+  ansible.builtin.copy:
+    src: "{{ bbraft_server_agents_catalog_src }}"
+    dest: "{{ bbraft_server_agents_catalog_file }}"
+    owner: "{{ bbraft_server_file_owner }}"
+    group: "{{ bbraft_server_file_group }}"
+    mode: "{{ bbraft_server_secret_mode }}"
+  notify: Restart bbraft-server
+  when: bbraft_server_agents_catalog_src | length > 0
 
 - name: Write the hardened systemd unit
   ansible.builtin.template:

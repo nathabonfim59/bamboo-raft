@@ -1,0 +1,20 @@
+# Usage samples
+
+Answers in each provider's own documented shape, written by hand from the
+provider's documentation (no recorded traffic, no keys). `TestUsageDocumentedSamples`
+reads each one, whole and one byte at a time, and checks the counts.
+
+| file | wire shape | source |
+|---|---|---|
+| `anthropic-stream.sse` | Anthropic Messages, streamed | <https://docs.anthropic.com/en/docs/build-with-claude/streaming>, <https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching> |
+| `anthropic-stream-cumulative.sse` | Anthropic Messages, streamed; `message_delta` restates input and cache | <https://docs.anthropic.com/en/docs/build-with-claude/streaming> |
+| `anthropic-body.json` | Anthropic Messages, not streamed | <https://docs.anthropic.com/en/docs/build-with-claude/prompt-caching> |
+| `chat-stream.sse` | OpenAI Chat Completions, streamed with `include_usage` | <https://platform.openai.com/docs/api-reference/chat-streaming>, <https://platform.openai.com/docs/guides/prompt-caching> |
+| `chat-body.json` | OpenAI Chat Completions, not streamed | <https://platform.openai.com/docs/api-reference/chat/object>, <https://platform.openai.com/docs/guides/prompt-caching> |
+| `responses-stream.sse` | OpenAI Responses, streamed | <https://platform.openai.com/docs/api-reference/responses-streaming> |
+| `responses-body.json` | OpenAI Responses, not streamed | <https://platform.openai.com/docs/api-reference/responses/object> |
+| `deepseek-stream.sse` | DeepSeek Chat Completions, streamed | <https://api-docs.deepseek.com/api/create-chat-completion>, <https://api-docs.deepseek.com/guides/kv_cache> |
+| `deepseek-body.json` | DeepSeek Chat Completions, not streamed | <https://api-docs.deepseek.com/api/create-chat-completion>, <https://api-docs.deepseek.com/guides/kv_cache> |
+
+The event streams name their sources in SSE comment lines (`: ...`), which
+clients and the proxy's parser skip.

@@ -1,0 +1,3 @@
+# The node-to-guest firewall mark must be non-zero: "0" (and "0x0") is
+# refused.
+bbraft_node_port_mark: "0"

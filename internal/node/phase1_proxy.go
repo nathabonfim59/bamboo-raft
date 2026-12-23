@@ -24,6 +24,9 @@ const MaxReadFileChunk = 1 << 20
 // environment under the request's values. The server chooses process_id; the
 // guest owns the registry, idempotency and log paths.
 func (m *Manager) StartProcess(ctx context.Context, req *nodev1.StartProcessRequest) (*nodev1.Process, error) {
+	if req.GetCapture().GetEnabled() {
+		return m.startCaptured(ctx, req)
+	}
 	client, env, err := m.guestTarget(req.GetSandboxId())
 	if err != nil {
 		return nil, err

@@ -1,0 +1,7 @@
+{
+  "starter": {
+    "activeSandboxes": 2,
+    "startsPerMinute": 5,
+    "maxTTLSeconds": 7200
+  }
+}

@@ -39,6 +39,7 @@ func dpStartNode(t *testing.T, e *lifecycleEnv, id string, mem *memstore.Store) 
 	e.registerNode(t, id, db.Resources{VCPUs: 8, MemoryMiB: 8192, DiskGiB: 100})
 	root := t.TempDir()
 	n := newLifecycleNode(id, root)
+	e.watch(id, n.Node)
 	n.Store = mem
 	srv := grpc.NewServer(nodelink.ServerOptions()...)
 	nodev1.RegisterNodeServer(srv, n)

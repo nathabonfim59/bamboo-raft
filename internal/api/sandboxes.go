@@ -63,7 +63,16 @@ func (h *coreHandlers) me(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	apierr.Write(w, http.StatusOK, TypeUserInfo, NewMeResponse(MeUser{ID: owner.String()}))
+	user := MeUser{ID: owner.String()}
+	// The account's zero data retention. A failed read leaves the members out
+	// rather than fail the call (docs/api.md).
+	if policy, err := h.store.AccountRetention(r.Context(), owner); err == nil {
+		user.ZeroDataRetention = new(policy.ZDR())
+		user.ZeroDataRetentionEnabledAt = utcPtr(policy.ZDREnabledAt)
+	} else if r.Context().Err() == nil {
+		h.logger.WarnContext(r.Context(), "api: me could not read data retention", "error", coreErrorName(err))
+	}
+	apierr.Write(w, http.StatusOK, TypeUserInfo, NewMeResponse(user))
 }
 
 // listSandboxes serves GET /api/v1/sandboxes with the accepted strict query
@@ -128,8 +137,9 @@ func (h *coreHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sandboxes := make([]Sandbox, len(rows))
+	probe := newDesktopFeatureProbe(h.store, h.logger)
 	for i, row := range rows {
-		view, apiErr := h.coreSandboxView(r.Context(), owner, row)
+		view, apiErr := h.coreSandboxView(r.Context(), owner, row, probe)
 		if apiErr != nil {
 			apierr.WriteError(w, r, apiErr)
 			return
@@ -138,6 +148,12 @@ func (h *coreHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		sandboxes[i] = view
+	}
+	if err := labelEnvironments(r.Context(), h.store, owner, sandboxes, rows); err != nil {
+		if apiErr := h.storeFailure(r.Context(), "list sandboxes environments", err); apiErr != nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
 	}
 	var nextCursor *string
 	if next != nil {
@@ -234,11 +250,23 @@ func (h *coreHandlers) getSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	sandbox, apiErr := h.coreSandboxView(r.Context(), owner, row)
+	sandbox, apiErr := h.coreSandboxView(r.Context(), owner, row,
+		newDesktopFeatureProbe(h.store, h.logger))
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
+	views := []Sandbox{sandbox}
+	if err := labelEnvironments(r.Context(), h.store, owner, views, []db.Sandbox{row}); err != nil {
+		if apiErr := h.storeFailure(r.Context(), "get sandbox environment", err); apiErr != nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
+	}
+	sandbox = views[0]
+	// Restore progress is a live read on the detail endpoint only; every list
+	// and every other response carries null.
+	sandbox.Hydration = h.hydrationProgress(r.Context(), row)
 	if r.Context().Err() != nil {
 		return
 	}
@@ -271,9 +299,10 @@ func (h *coreHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		h.createBatchSandboxes(w, r, owner, input)
 		return
 	}
+	sandboxID := coreNewSandboxID()
 	result, err := h.admission.Admit(r.Context(), AdmissionRequest{
 		Owner:            owner,
-		SandboxID:        coreNewSandboxID(),
+		SandboxID:        sandboxID,
 		MachineType:      input.machine.Name,
 		Resources:        input.resources(),
 		From:             input.from,
@@ -286,6 +315,11 @@ func (h *coreHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		IdempotencyKey:   input.idempotencyKey,
 		RequestSHA256:    input.requestSHA256,
 		SnapshotsEnabled: input.snapshots,
+		Monitoring:       input.monitoring,
+		CreatedByKeyID:   requestKeyID(r),
+		HostedPorts:      h.hosting.createSpecs(owner, sandboxID, input.hostedPorts),
+		Environment:      input.environment,
+		Setup:            input.setup,
 	})
 	if err != nil {
 		if apiErr := h.admissionFailure(r.Context(), input.failFast, err); apiErr != nil {
@@ -299,7 +333,11 @@ func (h *coreHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	response := NewCreateSandboxResponse(createStatus(result), configuredTTL(result.Sandbox), sandboxFromRow(result.Sandbox))
+	response := NewCreateSandboxResponse(createStatus(result), configuredTTL(result.Sandbox),
+		labeledSandbox(r.Context(), h.store, h.logger, owner, result.Sandbox))
+	if len(input.hostedPorts) > 0 {
+		response.HostedPorts = h.hosting.createdPorts(r.Context(), owner, result.Sandbox, input.hostedPorts)
+	}
 	apierr.Write(w, http.StatusAccepted, TypeSandboxCreated, response)
 }
 
@@ -327,6 +365,10 @@ func (h *coreHandlers) createBatchSandboxes(w http.ResponseWriter, r *http.Reque
 			TTLSeconds:       input.ttl,
 			FailFast:         false,
 			SnapshotsEnabled: input.snapshots,
+			Monitoring:       input.monitoring,
+			CreatedByKeyID:   requestKeyID(r),
+			Environment:      input.environment,
+			Setup:            input.setup,
 		}
 	}
 	// Only the first request keys the whole batch; every sandbox created by
@@ -348,6 +390,7 @@ func (h *coreHandlers) createBatchSandboxes(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	views := make([]Sandbox, len(results))
+	rows := make([]db.Sandbox, len(results))
 	for i, result := range results {
 		if result.Sandbox.ID == "" || result.Sandbox.OwnerID != owner {
 			if apiErr := h.storeFailure(r.Context(), "batch create admission result", errors.New("admission returned a malformed or foreign sandbox")); apiErr != nil {
@@ -355,8 +398,9 @@ func (h *coreHandlers) createBatchSandboxes(w http.ResponseWriter, r *http.Reque
 			}
 			return
 		}
-		views[i] = sandboxFromRow(result.Sandbox)
+		views[i], rows[i] = sandboxFromRow(result.Sandbox), result.Sandbox
 	}
+	labelAccepted(r.Context(), h.store, h.logger, owner, views, rows)
 	response := NewCreateSandboxBatchResponse(createStatus(results[0]), configuredTTL(results[0].Sandbox), views)
 	apierr.Write(w, http.StatusAccepted, TypeSandboxCreated, response)
 }
@@ -384,6 +428,10 @@ func (h *coreHandlers) deleteSandbox(w http.ResponseWriter, r *http.Request) {
 	}
 	operation, _, err := h.store.AcceptSandboxDeletion(r.Context(), owner, sandboxID, db.DeletionExplicit)
 	if err != nil {
+		if db.IsLockTimeout(err) && r.Context().Err() == nil {
+			apierr.WriteError(w, r, sandboxBusy(r.Context(), h.logger, "delete sandbox"))
+			return
+		}
 		if apiErr := h.storeFailure(r.Context(), "accept sandbox deletion", err); apiErr != nil {
 			apierr.WriteError(w, r, apiErr)
 		}
@@ -432,6 +480,10 @@ type coreCreateInput struct {
 	idempotencyKey string
 	requestSHA256  [sha256.Size]byte
 	snapshots      *bool
+	monitoring     *bool
+	hostedPorts    []HostedPortRequest
+	environment    db.EnvironmentChoice
+	setup          db.SetupInput
 }
 
 // coreDefaultNameLayout is the pinned display-name form: "Sandbox" plus the
@@ -557,6 +609,30 @@ func (h *coreHandlers) parseCreateSandbox(r *http.Request) (coreCreateInput, *ap
 	if apiErr := coreValidateUnsupportedCreate(request); apiErr != nil {
 		return coreCreateInput{}, apiErr
 	}
+	environment, apiErr := environmentChoice(request.Environment, request.NoEnv)
+	if apiErr != nil {
+		return coreCreateInput{}, apiErr
+	}
+	var setup db.SetupInput
+	if setup.Files, apiErr = createFiles(request.Files); apiErr != nil {
+		return coreCreateInput{}, apiErr
+	}
+	if request.SetupScript != nil {
+		setup.Script = *request.SetupScript
+	}
+	if len(request.HostedPorts) > 0 {
+		if request.Count != nil {
+			return coreCreateInput{}, apierr.New(http.StatusBadRequest, apierr.CodeCountWithHostedPorts,
+				"count cannot be combined with hostedPorts")
+		}
+		if request.FailFast != nil && *request.FailFast {
+			return coreCreateInput{}, apierr.New(http.StatusBadRequest, apierr.CodeFailFastWithHostedPorts,
+				"failFast cannot be combined with hostedPorts")
+		}
+		if !h.hosting.enabled() {
+			return coreCreateInput{}, hostingDisabled()
+		}
+	}
 	count := 1
 	countSet := request.Count != nil
 	if countSet {
@@ -591,6 +667,10 @@ func (h *coreHandlers) parseCreateSandbox(r *http.Request) (coreCreateInput, *ap
 		idempotencyKey: key,
 		requestSHA256:  hash,
 		snapshots:      request.Snapshots,
+		monitoring:     request.Monitoring,
+		hostedPorts:    request.HostedPorts,
+		environment:    environment,
+		setup:          setup,
 	}, nil
 }
 
@@ -652,7 +732,6 @@ func coreValidateCreateSyntax(raw []byte) *apierr.Error {
 		{"monitoring", syntax.Monitoring, coreJSONBool, "a boolean"},
 		{"failFast", syntax.FailFast, coreJSONBool, "a boolean"},
 		{"count", syntax.Count, coreJSONInteger, "an integer"},
-		{"setupScript", syntax.SetupScript, coreJSONString, "a string"},
 		{"name", syntax.Name, coreJSONString, "a string"},
 		{"visibility", syntax.Visibility, coreJSONString, "a string"},
 		{"org", syntax.Org, coreJSONString, "a string"},
@@ -674,6 +753,17 @@ func coreValidateCreateSyntax(raw []byte) *apierr.Error {
 		if !bytes.Equal(value, []byte("null")) && !coreJSONString(value) && !coreJSONInteger(value) {
 			return coreInvalidJSON(`ttlSeconds must be an integer, null or "infinite"`)
 		}
+	}
+	if !coreJSONAbsent(syntax.HostedPorts) {
+		if apiErr := coreValidateHostedPorts(syntax.HostedPorts); apiErr != nil {
+			return apiErr
+		}
+	}
+	if apiErr := validateSetupScript(syntax.SetupScript); apiErr != nil {
+		return apiErr
+	}
+	if apiErr := validateCreateFiles(syntax.Files); apiErr != nil {
+		return apiErr
 	}
 	if !coreJSONAbsent(syntax.Labels) {
 		if !coreJSONObject(syntax.Labels) || !coreStringMapShape(syntax.Labels) {
@@ -791,31 +881,11 @@ func coreValidateEnv(env map[string]string) *apierr.Error {
 	return nil
 }
 
-// coreValidateUnsupportedCreate refuses every pinned member whose behavior
-// Phase 0.5 cannot durably provide. An explicit monitoring member is rejected
-// even when false because it sets a durable per-sandbox policy (snapshots is
-// supported and stored with the sandbox); an
-// explicit count is rejected because no batch/from create exists. noEnv is
-// effective as-is: Phase 0.5 never injects account or platform credentials.
-// Empty scripts and arrays request nothing extra and are accepted.
+// coreValidateUnsupportedCreate refuses every member of the v1 document whose
+// behavior this server does not provide.
 func coreValidateUnsupportedCreate(request CreateSandboxRequest) *apierr.Error {
-	if request.Environment != nil && *request.Environment != "base" {
-		return coreUnknownEnvironment()
-	}
-	if request.Monitoring != nil {
-		return coreInvalidJSON("monitoring is not supported in Phase 0.5")
-	}
-	if request.SetupScript != nil && *request.SetupScript != "" {
-		return coreInvalidJSON("setupScript is not supported in Phase 0.5")
-	}
 	if request.Visibility != nil {
 		return coreInvalidJSON("visibility is not supported in Phase 0.5")
-	}
-	if len(request.HostedPorts) > 0 {
-		return coreInvalidJSON("hostedPorts is not supported in Phase 0.5")
-	}
-	if len(request.Files) > 0 {
-		return coreInvalidJSON("files is not supported in Phase 0.5")
 	}
 	if request.Org != nil {
 		return coreInvalidJSON("org is not supported in Phase 0.5")

@@ -57,6 +57,13 @@ func (w *Worker) relieveNodeDisk(ctx context.Context, n db.Node) {
 	low := func() bool {
 		return free*100 < n.Total.DiskGiB*uint64(w.diskLowPercent)
 	}
+	if low() {
+		// Pool VMs are the cheapest disk to give back: drop their rows and
+		// reservations; VM reconciliation deletes the VMs, and the pool does
+		// not refill a node that is this low (see warmpool).
+		w.dropPoolVMs(ctx, n.ID, "low disk")
+		w.logUnsavedDisks(ctx, n.ID)
+	}
 	for low() {
 		if ctx.Err() != nil {
 			return
@@ -88,6 +95,21 @@ func (w *Worker) relieveNodeDisk(ctx context.Context, n db.Node) {
 		}
 		if evicted == 0 || len(candidates) < diskPressurePageSize {
 			return
+		}
+	}
+}
+
+// logUnsavedDisks logs, once per sandbox and node, the stopped disks on a low
+// node that stay because no generation has their last writes.
+func (w *Worker) logUnsavedDisks(ctx context.Context, nodeID string) {
+	ids, err := w.store.UnsavedDisks(ctx, nodeID, diskPressurePageSize)
+	if err != nil {
+		w.log.Warn("unsaved disk scan failed", "node", nodeID, "reason", classify(err))
+		return
+	}
+	for _, id := range ids {
+		if w.unsavedWarned.mark(id, nodeID) {
+			w.log.Warn("node low on disk; keeping a stopped disk that is in no snapshot", "sandbox", id, "node", nodeID)
 		}
 	}
 }

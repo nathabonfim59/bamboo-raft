@@ -23,6 +23,13 @@ type forkCommandOptions struct {
 	noAutoStop  bool
 	failFast    bool
 	wait        bool
+	// snapshot is the --snapshot id: fork from that snapshot of the sandbox
+	// instead of its current state.
+	snapshot    string
+	snapshotSet bool
+
+	envFlags  sandboxEnvFlags
+	envValues sandboxEnvValues
 }
 
 // newForkCommand builds `bbraft fork ID [flags]`.
@@ -32,10 +39,29 @@ func newForkCommand(a *App) *cobra.Command {
 	cmd = &cobra.Command{
 		Use:   "fork ID",
 		Short: "Fork a sandbox into a new sandbox on a new snapshot chain",
-		Args:  cobra.ExactArgs(1),
+		Long: `Fork a sandbox into a new sandbox on a new snapshot chain.
+
+Without --snapshot the fork starts from the sandbox as it is now: a running
+sandbox is snapshotted first, a stopped one restores its latest snapshot.
+
+With --snapshot SNAPSHOT the fork starts from that snapshot of the sandbox, to
+go back to a state from before a crash or a mistake. List the ids with
+"bbraft snapshots ID". The sandbox keeps running or stays stopped; it is not
+changed.`,
+		Example: `  bbraft fork bx_2k7m9p4q
+  bbraft fork bx_2k7m9p4q --snapshot 0190a7c2-52c3-7e0a-9b2f-3d2a5c8e1f40 --wait`,
+		Args: cobra.ExactArgs(1),
 		RunE: a.runE(func(ctx context.Context, args []string) error {
 			opts.typeSet = cmd.Flags().Changed("type")
 			opts.ttlSet = cmd.Flags().Changed("ttl")
+			opts.snapshotSet = cmd.Flags().Changed("snapshot")
+			opts.snapshot = strings.TrimSpace(opts.snapshot)
+			opts.envFlags.capture(cmd)
+			values, err := opts.envFlags.resolve(ctx, a)
+			if err != nil {
+				return err
+			}
+			opts.envValues = values
 			req, err := opts.request()
 			if err != nil {
 				return &UsageError{Err: err}
@@ -44,7 +70,7 @@ func newForkCommand(a *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			return a.forkSandbox(ctx, client, args[0], opts.wait, req)
+			return a.forkSandbox(ctx, client, args[0], opts.snapshot, opts.wait, req)
 		}),
 	}
 	cmd.Flags().StringVar(&opts.machineType, "type", "", "machine size: small, default, large or xlarge")
@@ -54,12 +80,17 @@ func newForkCommand(a *App) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.failFast, "fail-fast", false, "fork only if a machine is ready now")
 	cmd.Flags().StringArrayVar(&opts.labels, "label", nil, "label KEY=VALUE (repeatable)")
 	cmd.Flags().BoolVar(&opts.wait, "wait", false, "wait until the forked sandbox is ready")
+	cmd.Flags().StringVar(&opts.snapshot, "snapshot", "", "fork from this snapshot of the sandbox (an id from \"bbraft snapshots ID\") instead of its current state")
+	opts.envFlags.register(cmd, true, true, false)
 	return cmd
 }
 
 // request validates the fork flags and builds the v1 API request body.
 func (o forkCommandOptions) request() (api.ForkSandboxRequest, error) {
 	var req api.ForkSandboxRequest
+	if o.snapshotSet && o.snapshot == "" {
+		return req, errors.New("--snapshot needs a snapshot id (list them with: bbraft snapshots ID)")
+	}
 	if o.ttlSet && o.noAutoStop {
 		return req, errors.New("--ttl and --no-auto-stop cannot be used together")
 	}
@@ -100,6 +131,9 @@ func (o forkCommandOptions) request() (api.ForkSandboxRequest, error) {
 		}
 		req.Labels = labels
 	}
+	req.Environment = o.envValues.environment
+	req.NoEnv = o.envValues.noEnv
+	req.Monitoring = o.envValues.monitoring
 	return req, nil
 }
 
@@ -122,8 +156,19 @@ func parseKeyValueFlag(flag string, pairs []string) (map[string]string, error) {
 
 // forkSandbox sends the fork request and either reports acceptance or polls
 // until the forked sandbox is ready.
-func (a *App) forkSandbox(ctx context.Context, client APIClient, sourceID string, wait bool, req api.ForkSandboxRequest) error {
-	response, err := client.ForkSandbox(ctx, sourceID, req)
+func (a *App) forkSandbox(ctx context.Context, client APIClient, sourceID, snapshotID string, wait bool, req api.ForkSandboxRequest) error {
+	var (
+		response api.SandboxActionResponse
+		err      error
+	)
+	if snapshotID == "" {
+		response, err = client.ForkSandbox(ctx, sourceID, req)
+	} else {
+		if err = a.requireSandboxSnapshot(ctx, client, sourceID, snapshotID); err != nil {
+			return err
+		}
+		response, err = client.ForkSnapshot(ctx, snapshotID, req)
+	}
 	if err != nil {
 		return err
 	}
@@ -140,6 +185,7 @@ func (a *App) forkSandbox(ctx context.Context, client APIClient, sourceID string
 			Message: "fork response returned mismatched sandbox ids",
 		}
 	}
+	a.setCurrentSandbox(ctx, forkID)
 	if !wait {
 		if err := ctx.Err(); err != nil {
 			return err

@@ -23,6 +23,8 @@ import (
 	"testing"
 	"testing/iotest"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // jailKVMSampleUnit is a complete unit rendered by the role's own
@@ -1086,7 +1088,7 @@ func TestJailKVMRenderedUnits(t *testing.T) {
 	if err := json.Unmarshal(raw, &m, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}
-	if got := slices.Sorted(maps.Keys(m.Attempts)); !slices.Equal(got, []string{"direct", "link", "restart", "snapshot", "startup"}) {
+	if got := slices.Sorted(maps.Keys(m.Attempts)); !slices.Equal(got, []string{"direct", "lazy", "link", "restart", "snapshot", "startup"}) {
 		t.Fatalf("attempts %q", got)
 	}
 	seen := map[string]bool{}
@@ -1109,7 +1111,7 @@ func TestJailKVMRenderedUnits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err := jailKVMImmutable(u, jailKVMBoundaryWant{NetnsPath: "/run/netns/x", DataDir: r.DataDir, Service: r.Service}); err != nil {
+			if _, err := jailKVMImmutable(u, jailKVMBoundaryWant{NetnsPath: "/run/netns/x", DataDir: r.DataDir, Service: r.Service, Memory: r.Memory}); err != nil {
 				t.Fatalf("rendered unit boundary: %v", err)
 			}
 			if filepath.Base(r.UnitPath) != r.Service+".service" || !strings.HasSuffix(r.Service, r.Attempt) {
@@ -1129,6 +1131,12 @@ func TestJailKVMRenderedUnits(t *testing.T) {
 			}
 			if !slices.Contains(u.Service["ReadWritePaths"], `"`+r.DataDir+`" /sys/fs/cgroup/system.slice/`+r.Service+`.service`) {
 				t.Fatalf("ReadWritePaths %q", u.Service["ReadWritePaths"])
+			}
+			if name == "direct" {
+				cfg := jailKVMDirectConfig{Flags: jailKVMExecFlags(u.ExecStart), Socket: filepath.Join(r.DataDir, "direct.sock")}
+				if _, err := jailKVMDirectPlan(cfg, jailKVMHostFacts{VCPUs: 8, MemoryMiB: 16384, DiskGiB: 100}); err != nil {
+					t.Fatal(err)
+				}
 			}
 		})
 	}
@@ -1177,6 +1185,114 @@ func TestJailKVMShowSystemCallFilter(t *testing.T) {
 	for _, bad := range []string{"SystemCallFilter=~@mount\n", "SystemCallFilter=@system-service\n", "SystemCallFilter=~ \n", "SystemCallFilter=~~\n"} {
 		if err := jailKVMCheckShow(want, bad); err == nil {
 			t.Fatalf("%q accepted as no filter", bad)
+		}
+	}
+}
+
+// TestJailKVMListFDs: a descriptor closed between the listing and its stat
+// (QEMU opens and closes some while it runs) makes the listing start over,
+// so the result is one complete pass; a directory that never settles is an
+// error, never a partial list.
+func TestJailKVMListFDs(t *testing.T) {
+	newDir := func(t *testing.T) string {
+		dir := t.TempDir()
+		for _, name := range []string{"0", "1", "21"} {
+			if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	t.Run("closed while listed", func(t *testing.T) {
+		dir := newDir(t)
+		got, err := jailKVMListFDs(dir, 8, func(p string, st *unix.Stat_t) error {
+			if filepath.Base(p) == "21" {
+				if err := os.Remove(p); err != nil {
+					return err
+				}
+			}
+			return unix.Stat(p, st)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var nums []int
+		for _, fd := range got {
+			nums = append(nums, fd.Num)
+		}
+		slices.Sort(nums)
+		if !slices.Equal(nums, []int{0, 1}) {
+			t.Errorf("descriptors %v, want each remaining one once: [0 1]", nums)
+		}
+	})
+	t.Run("never settles", func(t *testing.T) {
+		got, err := jailKVMListFDs(newDir(t), 8, func(string, *unix.Stat_t) error { return unix.ENOENT })
+		if !errors.Is(err, unix.ENOENT) || got != nil {
+			t.Errorf("listing = %v, %v; want ENOENT", got, err)
+		}
+	})
+	t.Run("another error", func(t *testing.T) {
+		calls := 0
+		_, err := jailKVMListFDs(newDir(t), 8, func(string, *unix.Stat_t) error { calls++; return unix.EACCES })
+		if !errors.Is(err, unix.EACCES) || calls != 1 {
+			t.Errorf("listing: %v after %d stats; want EACCES at once", err, calls)
+		}
+	})
+}
+
+// TestJailKVMImmutableMemory: an attempt with a memory snapshot budget is
+// the sample unit plus exactly CAP_IPC_LOCK and LimitMEMLOCK; the boundary
+// check accepts that only with the budget named, refuses either half alone,
+// and the live main process's mask grows by the same capability.
+func TestJailKVMImmutableMemory(t *testing.T) {
+	memoryUnit := strings.Replace(jailKVMSampleUnit, "CAP_SYS_PTRACE", "CAP_SYS_PTRACE CAP_IPC_LOCK", 1)
+	memoryUnit = strings.Replace(memoryUnit, "\nLimitCORE=0\n", "\nLimitCORE=0\nLimitMEMLOCK="+jailKVMMemoryLimit+"\n", 1)
+	if memoryUnit == jailKVMSampleUnit || !strings.Contains(memoryUnit, "CAP_IPC_LOCK") || !strings.Contains(memoryUnit, "LimitMEMLOCK=") {
+		t.Fatal("the sample unit has no place for the memory lines: update this test")
+	}
+	memoryWant := jailKVMSampleWant
+	memoryWant.Memory = true
+	capsOnly := strings.Replace(jailKVMSampleUnit, "CAP_SYS_PTRACE", "CAP_SYS_PTRACE CAP_IPC_LOCK", 1)
+	limitOnly := strings.Replace(jailKVMSampleUnit, "\nLimitCORE=0\n", "\nLimitCORE=0\nLimitMEMLOCK="+jailKVMMemoryLimit+"\n", 1)
+	for _, tc := range []struct {
+		name string
+		unit string
+		want jailKVMBoundaryWant
+		ok   bool
+	}{
+		{"plain unit, no budget", jailKVMSampleUnit, jailKVMSampleWant, true},
+		{"memory unit, budget named", memoryUnit, memoryWant, true},
+		{"memory unit, no budget named", memoryUnit, jailKVMSampleWant, false},
+		{"plain unit, budget named", jailKVMSampleUnit, memoryWant, false},
+		{"capability without the limit", capsOnly, memoryWant, false},
+		{"limit without the capability", limitOnly, memoryWant, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := jailKVMParseUnit(tc.unit)
+			if err != nil {
+				t.Fatal(err)
+			}
+			show, err := jailKVMImmutable(u, tc.want)
+			if (err == nil) != tc.ok {
+				t.Fatalf("jailKVMImmutable error = %v, want ok %v", err, tc.ok)
+			}
+			if tc.ok && tc.want.Memory && (show["LimitMEMLOCK"] != jailKVMMemoryLimit || !strings.Contains(show["CapabilityBoundingSet"], "cap_ipc_lock")) {
+				t.Errorf("expected live values %v lack the memory limit or capability", show)
+			}
+		})
+	}
+	if plain, mem := jailKVMBoundaryCapMaskFor(false), jailKVMBoundaryCapMaskFor(true); mem != plain|1<<unix.CAP_IPC_LOCK || plain&(1<<unix.CAP_IPC_LOCK) != 0 {
+		t.Errorf("capability masks plain %x, memory %x", plain, mem)
+	}
+	st := map[string]string{"CapBnd": "0", "CapPrm": "0", "CapEff": "0", "CapInh": "0", "CapAmb": "0", "NoNewPrivs": "1", "Uid": "0\t0\t0\t0"}
+	for _, memory := range []bool{false, true} {
+		mask := fmt.Sprintf("%016x", jailKVMBoundaryCapMaskFor(memory))
+		st["CapBnd"], st["CapPrm"], st["CapEff"] = mask, mask, mask
+		if err := jailKVMCheckMainStatusFor(st, memory); err != nil {
+			t.Errorf("status of a main with memory=%v: %v", memory, err)
+		}
+		if err := jailKVMCheckMainStatusFor(st, !memory); err == nil {
+			t.Errorf("a main with memory=%v passed the check for memory=%v", memory, !memory)
 		}
 	}
 }

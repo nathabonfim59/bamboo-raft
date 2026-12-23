@@ -1,0 +1,4 @@
+# hand-written: noise on stderr does not fail a turn.
+#stderr Reading API keys from the system keyring (set them as environment variables to skip this)
+#stderr Couldn't load your connectors: Failed to load connectors (HTTP 401). Their tools are unavailable in this session.
+{"id":"assistant-n","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","createdAt":1,"updatedAt":1,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Hello"}],"source":"harness","outcome":{"type":"committed"}}

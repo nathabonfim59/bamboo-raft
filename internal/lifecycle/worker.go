@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -78,6 +79,11 @@ type Store interface {
 	RetrySandboxDeletion(ctx context.Context, owner uuid.UUID, opID, sandboxID string, in db.JobInput) (db.DeletionOperation, bool, error)
 
 	SandboxAny(ctx context.Context, owner uuid.UUID, id string) (db.Sandbox, error)
+	// AccountRetention reads the account's retention settings: a stop under
+	// zero data retention saves nothing, and its finalization deletes the
+	// sandbox. The sweep of retention_zdr.go lists with the others below.
+	AccountRetention(ctx context.Context, owner uuid.UUID) (db.AccountRetention, error)
+	QueueZDR(ctx context.Context, owner uuid.UUID, budget int) (db.ZDRQueue, error)
 	TransitionSandboxJob(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, p db.TransitionParams) (db.Sandbox, error)
 	TransitionSandbox(ctx context.Context, p db.TransitionParams) (db.Sandbox, error)
 	ReleaseSandboxReservation(ctx context.Context, owner uuid.UUID, sandboxID string) error
@@ -86,6 +92,8 @@ type Store interface {
 	// release. It is the durable backstop for failed best-effort releases.
 	ReleaseSnapshotPin(ctx context.Context, owner uuid.UUID, sandboxID string) error
 	DecryptSandboxEnvForNode(ctx context.Context, owner uuid.UUID, sandboxID string) (map[string]string, error)
+	environmentStore
+	setupStore
 	SandboxesExpiring(ctx context.Context, before time.Time, limit int) ([]db.Sandbox, error)
 	AcceptSandboxDeletion(ctx context.Context, owner uuid.UUID, sandboxID string, reason db.DeletionReason) (db.DeletionOperation, db.Sandbox, error)
 	// AcceptSandboxExpiryStop accepts the TTL auto-stop while the reaper's
@@ -93,6 +101,15 @@ type Store interface {
 	// deadline under the row lock, so a concurrent extension or manual stop
 	// wins (B1.2).
 	AcceptSandboxExpiryStop(ctx context.Context, owner uuid.UUID, sandboxID string, expectedVersion int64, deadline time.Time, force bool) (db.StopOperation, db.Sandbox, db.Job, bool, error)
+	// AcceptInternalStop accepts the stop the server decides itself for a
+	// sandbox whose VM failed or is off: it is archived with its disk kept.
+	// SandboxWasReady reports whether a sandbox ever had a disk worth
+	// keeping; DeleteVM of a failed first boot asks it first.
+	AcceptInternalStop(ctx context.Context, p db.InternalStopParams) (db.StopOperation, db.Sandbox, error)
+	SandboxWasReady(ctx context.Context, owner uuid.UUID, sandboxID string) (bool, error)
+	// RecordGoodGeneration remembers the newest completed generation from
+	// before the sandbox's VM failed, unless one is recorded.
+	RecordGoodGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) error
 	// StoppedSandboxesBefore lists archived retention candidates by their
 	// stopped timestamp; AcceptStoppedRetentionDeletion rechecks every one
 	// transactionally before the normal deletion path runs (B1.2).
@@ -104,7 +121,9 @@ type Store interface {
 	StoppedSandboxesWithDataBefore(ctx context.Context, before time.Time, limit int) ([]db.Sandbox, error)
 	AcceptDataExpiry(ctx context.Context, owner uuid.UUID, sandboxID string, stoppedBefore time.Time) (db.Sandbox, bool, error)
 	SandboxesOnNode(ctx context.Context, nodeID string) ([]db.Sandbox, error)
-	NodeIDs(ctx context.Context) ([]string, error)
+	// RequeueStrandedStarts queues again the starts that a server of an older
+	// build took for finished.
+	RequeueStrandedStarts(ctx context.Context, limit int) ([]string, error)
 
 	// Durable stop and resume operations (B1.2): workers reread the
 	// canonical operation instead of trusting a job payload, record failed
@@ -119,6 +138,9 @@ type Store interface {
 	// stop failing with the fixed vm_missing error, all remaining
 	// reservations released exactly once; replays report applied=false.
 	FinalizeSandboxStopMissingDisk(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, p db.FinalizeStopParams) (db.Sandbox, db.StopOperation, bool, error)
+	// MarkResumeStarted records, under the claim, that a same-node resume is
+	// about to boot its disk.
+	MarkResumeStarted(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID) error
 	FinalizeSandboxResume(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, p db.FinalizeResumeParams) (db.Sandbox, error)
 	FinalizeSandboxResumeFailure(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, p db.FinalizeResumeFailureParams, reason string) (db.Sandbox, error)
 	FinalizeSandboxResumeMissingDisk(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, p db.FinalizeResumeFailureParams) (db.Sandbox, error)
@@ -131,7 +153,42 @@ type Store interface {
 	DeletionOperation(ctx context.Context, owner uuid.UUID, opID string) (db.DeletionOperation, error)
 	ActiveSandboxDeletion(ctx context.Context, owner uuid.UUID, sandboxID string) (db.DeletionOperation, error)
 	BeginDeletionAttempt(ctx context.Context, owner uuid.UUID, opID string) (db.DeletionOperation, error)
-	CompleteDeletion(ctx context.Context, owner uuid.UUID, opID string) (db.DeletionOperation, error)
+
+	// Deletion steps (deletion_steps.go): runners claim a due step under a
+	// lease, record its outcome under the lease's token, and use the stores
+	// of each step's proof.
+	ClaimDeletionStep(ctx context.Context, holder string, lease time.Duration, kinds []db.DeletionStepKind) (db.ClaimedDeletionStep, error)
+	ClaimDeletionStepByKey(ctx context.Context, holder string, lease time.Duration, key db.DeletionStepKey) (db.ClaimedDeletionStep, error)
+	RenewDeletionStep(ctx context.Context, key db.DeletionStepKey, token uuid.UUID, lease time.Duration) error
+	SettleDeletionStep(ctx context.Context, key db.DeletionStepKey, token uuid.UUID, out db.StepOutcome) (db.StepResult, error)
+	Node(ctx context.Context, id string) (db.Node, error)
+	DeletionClock(ctx context.Context, owner uuid.UUID, sandboxID string) (fence, now time.Time, err error)
+	DeleteSandboxOutput(ctx context.Context, owner uuid.UUID, sandboxID string, batch int) (int64, error)
+	SandboxOutputRows(ctx context.Context, owner uuid.UUID, sandboxID string) (int64, error)
+	EraseSandboxRecords(ctx context.Context, p db.EraseRecordsParams) (db.RecordCounts, error)
+	SandboxRecordsLeft(ctx context.Context, owner uuid.UUID, sandboxID string) (db.RecordCounts, error)
+	SinkStep(ctx context.Context, op db.DeletionOperation) (db.SinkStepAge, error)
+	DeletionStepOpen(ctx context.Context, key db.DeletionStepKey) (bool, error)
+	EraseMemory(ctx context.Context, sel db.MemorySelector, reason string) (int, error)
+	MemoryOf(ctx context.Context, owner uuid.UUID, sandboxID string) (db.MemorySnapshot, bool, error)
+
+	// The agents' prompt runs end with the processes of a stop, a reset, a
+	// node loss or a delete (agents.go).
+	InterruptAgentRunsOfBoot(ctx context.Context, owner uuid.UUID, sandboxID, bootID, reason string) ([]db.AgentRunChange, error)
+	AgentBootOf(ctx context.Context, owner uuid.UUID, sandboxID string) (string, error)
+	SyncAgentSandbox(ctx context.Context, owner uuid.UUID, sandboxID string, sync db.AgentSandboxSync) (db.AgentSandboxState, error)
+
+	// The collector's deletion steps and the nodes' cache epochs
+	// (deletion_gc.go).
+	DeletionGCTargets(ctx context.Context, op db.DeletionOperation) ([]db.DeletionGCTarget, time.Time, error)
+	DeletionStepEvidence(ctx context.Context, key db.DeletionStepKey) ([]byte, bool, error)
+	GCProvingRound(ctx context.Context, writtenBy, notBefore time.Time) (db.GCRound, error)
+	GCPublishedSettings(ctx context.Context) (db.GCSettings, bool, error)
+	GCLastEpoch(ctx context.Context) (int64, error)
+	GCEpochHashes(ctx context.Context, epoch int64) ([][]byte, bool, error)
+	GCEpochAbove(ctx context.Context, nodeEpoch int64) (int64, error)
+	SetNodeCacheEpoch(ctx context.Context, nodeID string, epoch uint64) error
+	GCPruneEpochs(ctx context.Context, maxAge time.Duration) (int64, error)
 
 	AcquireSandboxGuard(ctx context.Context, owner uuid.UUID, sandboxID string) (*db.SandboxGuard, error)
 	ListenJobs(ctx context.Context, pollEvery time.Duration) (*db.JobListener, error)
@@ -174,6 +231,22 @@ type Store interface {
 	OpenEvictionNodes(ctx context.Context, owner uuid.UUID, sandboxID string) ([]string, error)
 	MarkEvictionDone(ctx context.Context, nodeID, sandboxID string) error
 
+	// Warm pool rows (internal/warmpool owns them): reconciliation compares
+	// them with a node's VMs, and node loss and disk pressure drop a node's
+	// rows with their reservations.
+	PoolVMsOnNode(ctx context.Context, nodeID string) ([]db.PoolVM, error)
+	DropReadyPoolVM(ctx context.Context, id string) error
+	MarkReadyPoolVMDeleting(ctx context.Context, id string) error
+	DropNodePoolVMs(ctx context.Context, nodeID string) (int, error)
+	// The provision job of a create that took a pool VM or gave some up
+	// (pool_take.go).
+	PoolVM(ctx context.Context, id string) (db.PoolVM, error)
+	// SandboxIDExists: a pool VM is never deleted by an id a sandbox row of
+	// any owner has (reconciliation's orphans, a create's yielded VMs).
+	SandboxIDExists(ctx context.Context, id string) (bool, error)
+	DropTakenPoolVM(ctx context.Context, sandboxID string) error
+	DropYieldedPoolVM(ctx context.Context, id, nodeID string) error
+
 	// Node loss: the reaper lists nodes not observed connected for the
 	// grace and their sandboxes, then decides each one in a store
 	// transaction that rechecks the row and the node: move it from its
@@ -192,6 +265,37 @@ type Store interface {
 	LowDiskNodes(ctx context.Context, percent int) ([]db.Node, error)
 	DiskPressureCandidates(ctx context.Context, nodeID string, limit int) ([]db.Sandbox, error)
 	EvictSandboxDisk(ctx context.Context, p db.DiskPressureParams) (db.Sandbox, error)
+	// UnsavedDisks lists the stopped disks on a node that no completed
+	// generation covers; they are never evicted.
+	UnsavedDisks(ctx context.Context, nodeID string, limit int) ([]string, error)
+
+	// Lazy restore: the hydration watcher lists pending ready-ish restores
+	// and records each one whose VM reports its disk fully local.
+	HydrationCandidates(ctx context.Context) ([]db.HydrationCandidate, error)
+	MarkHydrated(ctx context.Context, p db.MarkHydratedParams) (bool, error)
+
+	// Prefetch: a restore's final read order is learned once, and the
+	// stored list is resolved for the next restore of a generation.
+	LearnReadOrder(ctx context.Context, p db.LearnReadOrderParams) (bool, error)
+	PrefetchFor(ctx context.Context, owner uuid.UUID, sandboxID string, generationID uuid.UUID) ([]uint32, error)
+
+	// Self-fence: the reaper checks every node's reported self-fence
+	// against the node-loss grace; VM reconciliation enqueues one unfence
+	// job per fence of a VM whose sandbox stayed on its node, and the job
+	// records its outcome under its live claim.
+	Nodes(ctx context.Context) ([]db.Node, error)
+	EnqueueUnfenceJob(ctx context.Context, owner uuid.UUID, sandboxID string, p db.UnfencePayload) (added, spent bool, err error)
+	RecordUnfenceEvent(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, owner uuid.UUID, sandboxID string, e db.EventInput) error
+
+	// Raw ports are published again after every boot.
+	rawPortStore
+
+	// Health: the watcher records what each node's probes report.
+	healthStore
+
+	// Memory snapshots: the suspend and the memory resume
+	// (memory_suspend.go).
+	memoryStore
 }
 
 // Placer ranks nodes for a sandbox; *scheduler.Scheduler implements it. The
@@ -282,6 +386,56 @@ type Options struct {
 	// (-lifecycle.disk-low-percent). Zero disables disk-pressure eviction
 	// and so does a nil ObjectStore; anything above 90 is rejected.
 	DiskLowPercent int
+
+	// HydrationPoll is the hydration watcher's period
+	// (-lifecycle.hydration-poll-seconds); zero selects
+	// [DefaultHydrationPoll], a negative value is rejected.
+	HydrationPoll time.Duration
+
+	// HealthPoll is the health watcher's period; zero selects
+	// [DefaultHealthPoll], a negative value is rejected.
+	HealthPoll time.Duration
+
+	// EnvironmentWorkers is how many sandbox.environment jobs (upgrades, hot
+	// pushes and repairs) this process runs at once, in loops of their own: they
+	// never take a worker of the main pool, and the main pool never claims them.
+	// Zero keeps them in the main pool, as before. EnvironmentAccountMax limits
+	// the running ones of one account (zero: no limit).
+	EnvironmentWorkers    int
+	EnvironmentAccountMax int
+	// UpgradeApplyTimeout, UpgradeRollbackTimeout and UpgradeBudget are the call
+	// that puts a new version in force, the call that puts the old one back, and
+	// the time after which an upgrade's outcome may no longer be recorded. Zero
+	// selects the defaults of environment_upgrade.go.
+	UpgradeApplyTimeout    time.Duration
+	UpgradeRollbackTimeout time.Duration
+	UpgradeBudget          time.Duration
+
+	// DeletionQuiet is for tests only: how long after a deletion's fence its
+	// output listing may start. Zero selects [db.DeletionQuiet], the real
+	// bound (the collector's lease TTL plus its PUT deadline); no flag,
+	// variable or config file sets it.
+	DeletionQuiet time.Duration
+	// DeletionPoll, DeletionLease, DeletionListTimeout and DeletionWebhookWait
+	// are the deletion steps' timing (deletion_steps.go); zero selects the
+	// Default constants.
+	DeletionPoll        time.Duration
+	DeletionLease       time.Duration
+	DeletionListTimeout time.Duration
+	DeletionWebhookWait time.Duration
+	// SinkClock is for tests only: the time the sink step compares with
+	// (deletion_sink.go). Nil selects the database's time.
+	SinkClock func() time.Time
+
+	// SetupTimeout is how long one setup script may run before it is killed
+	// (setup_scripts.go); zero selects [DefaultSetupTimeout], and more than
+	// [MaxSetupTimeout] is rejected.
+	SetupTimeout time.Duration
+
+	// MemorySnapshots is -lifecycle.memory-snapshots: off, a suspend whose
+	// job runs only stops the VM and erases the snapshot's row
+	// (memory_suspend.go).
+	MemorySnapshots bool
 }
 
 // Worker owns one process's lifecycle loops. Construct it once; Handlers is
@@ -318,6 +472,46 @@ type Worker struct {
 	started        time.Time // node loss waits nodeLostAfter from here
 	lostWarned     warnOnce
 	lowWarned      warnOnce // low nodes with nothing left to evict
+	unsavedWarned  warnOnce // stopped disks a low node keeps because nothing else has them
+
+	hydrationPoll   time.Duration
+	hydrationWarned warnOnce // hydrated VMs reported without a time
+	readOrderWarned warnOnce // read orders that could not be learned
+	prefetch        prefetchCache
+
+	healthPoll   time.Duration
+	healthWarned warnOnce // nodes whose health inventory failed
+	// wayBackWarned: sandboxes whose pinned environment was refused while open.
+	wayBackWarned warnOnce
+
+	envWorkers, envAccountMax                    int
+	upgradeApply, upgradeRollback, upgradeBudget time.Duration
+	// envWake has one place: the end of an environment job tells the pool's loop
+	// that a slot, and perhaps an account's allowance, is free.
+	envWake chan struct{}
+
+	// cloning counts the starts that gave their worker back (start_giveback.go).
+	cloning *cloningStarts
+	// setupTimeout is how long one setup script may run (setup_scripts.go).
+	setupTimeout time.Duration
+	// memorySnapshots is Options.MemorySnapshots.
+	memorySnapshots bool
+	// scriptGuardFor replaces the sandbox's guard of a script's start in tests
+	// without PostgreSQL; nil takes the guard.
+	scriptGuardFor func(ctx context.Context, sbx db.Sandbox) (context.Context, func(), error)
+
+	// setupWatch is how often a start that clones looks whether it still counts.
+	setupWatch time.Duration
+
+	fenceWarned   warnOnce // node id → the self-fence value warned about
+	unfenceWarned warnOnce // sandbox id → the fence whose job was spent
+
+	deletionQuiet, deletionPoll, deletionLease time.Duration
+	deletionListTimeout, deletionWebhookWait   time.Duration
+	deletionRunners                            map[db.DeletionStepKind]deletionRunner
+	deletionNotice                             noticeEvery
+	deletionWake                               chan struct{}
+	sinkClock                                  func() time.Time
 }
 
 // New validates opts, copies the handler map and installs the built-in
@@ -337,10 +531,17 @@ func New(opts Options) (*Worker, error) {
 	if opts.Lease < 0 || opts.BootTimeout < 0 || opts.RetryBase < 0 ||
 		opts.MaxBackoff < 0 || opts.JobPoll < 0 || opts.ReaperInterval < 0 ||
 		opts.CleanupTimeout < 0 || opts.ReapGuardWait < 0 || opts.GuardReacquire < 0 ||
-		opts.SnapshotInterval < 0 || opts.SnapshotTimeout < 0 || opts.NodeLostAfter < 0 {
+		opts.SnapshotInterval < 0 || opts.SnapshotTimeout < 0 || opts.NodeLostAfter < 0 ||
+		opts.HydrationPoll < 0 || opts.HealthPoll < 0 ||
+		opts.UpgradeApplyTimeout < 0 || opts.UpgradeRollbackTimeout < 0 || opts.UpgradeBudget < 0 ||
+		opts.DeletionQuiet < 0 || opts.DeletionPoll < 0 || opts.DeletionLease < 0 ||
+		opts.DeletionListTimeout < 0 || opts.DeletionWebhookWait < 0 || opts.SetupTimeout < 0 {
 		return nil, errors.New("lifecycle: durations must not be negative")
 	}
-	if opts.Workers < 0 {
+	if opts.SetupTimeout > MaxSetupTimeout {
+		return nil, fmt.Errorf("lifecycle: SetupTimeout is at most %s", MaxSetupTimeout)
+	}
+	if opts.Workers < 0 || opts.EnvironmentWorkers < 0 || opts.EnvironmentAccountMax < 0 {
 		return nil, errors.New("lifecycle: Workers must not be negative")
 	}
 	if opts.Lease > 0 && opts.Lease < MinLease {
@@ -395,6 +596,36 @@ func New(opts Options) (*Worker, error) {
 		nodeLostAfter:    opts.NodeLostAfter,
 		diskLowPercent:   opts.DiskLowPercent,
 		started:          time.Now(),
+		hydrationPoll:    cmp.Or(opts.HydrationPoll, DefaultHydrationPoll),
+		healthPoll:       cmp.Or(opts.HealthPoll, DefaultHealthPoll),
+		setupWatch:       defaultSetupWatch,
+		cloning:          newCloningStarts(),
+		setupTimeout:     cmp.Or(opts.SetupTimeout, DefaultSetupTimeout),
+		memorySnapshots:  opts.MemorySnapshots,
+
+		envWorkers:      opts.EnvironmentWorkers,
+		envAccountMax:   opts.EnvironmentAccountMax,
+		upgradeApply:    cmp.Or(opts.UpgradeApplyTimeout, DefaultUpgradeApplyTimeout),
+		upgradeRollback: cmp.Or(opts.UpgradeRollbackTimeout, DefaultUpgradeRollbackTimeout),
+		upgradeBudget:   cmp.Or(opts.UpgradeBudget, DefaultUpgradeBudget),
+		envWake:         make(chan struct{}, 1),
+
+		deletionQuiet:       cmp.Or(opts.DeletionQuiet, db.DeletionQuiet),
+		deletionPoll:        cmp.Or(opts.DeletionPoll, DefaultDeletionPoll),
+		deletionLease:       cmp.Or(opts.DeletionLease, DefaultDeletionLease),
+		deletionListTimeout: cmp.Or(opts.DeletionListTimeout, DefaultDeletionListTimeout),
+		deletionWebhookWait: cmp.Or(opts.DeletionWebhookWait, DefaultDeletionWebhookWait),
+		deletionWake:        make(chan struct{}, 1),
+		sinkClock:           opts.SinkClock,
+	}
+	w.deletionRunners = map[db.DeletionStepKind]deletionRunner{
+		db.StepNode:      w.eraseOnNode,
+		db.StepMemory:    w.eraseMemoryOfDeleted,
+		db.StepOutput:    w.eraseOutput,
+		db.StepRecords:   w.eraseRecords,
+		db.StepSnapshots: w.proveSnapshots,
+		db.StepCaches:    w.proveCaches,
+		db.StepSink:      w.proveSinkAged,
 	}
 	if w.snapshotRand == nil {
 		w.snapshotRand = rand.Float64
@@ -405,7 +636,10 @@ func New(opts Options) (*Worker, error) {
 	w.handlers[db.JobDeleteVM] = w.deleteVM
 	w.handlers[db.JobSnapshot] = w.snapshotSandbox
 	w.handlers[db.JobRecover] = w.recoverSandbox
+	w.handlers[db.JobUnfence] = w.unfenceSandbox
 	w.handlers[db.JobFork] = w.forkSandbox
+	w.handlers[db.JobEnvironment] = w.repairEnvironment
+	w.handlers[db.JobMemoryDrop] = w.dropMemory
 	for kind, h := range opts.Handlers {
 		w.handlers[kind] = h
 	}
@@ -419,9 +653,9 @@ func defaultWorkerID() string {
 	return fmt.Sprintf("%s-%d-%s", cmp.Or(host, "lifecycle"), os.Getpid(), uuid.NewV7())
 }
 
-// Run serves jobs, the reaper and (with an object store) the snapshot
-// scheduler until ctx ends, then cancels in-flight attempts and joins every
-// goroutine and the listener. It can be called once.
+// Run serves jobs, the reaper, the hydration and health watchers and (with an
+// object store) the snapshot scheduler until ctx ends, then cancels in-flight
+// attempts and joins every goroutine and the listener. It can be called once.
 func (w *Worker) Run(ctx context.Context) error {
 	if !w.runOnce.CompareAndSwap(false, true) {
 		return errors.New("lifecycle: Run may only be called once")
@@ -433,15 +667,37 @@ func (w *Worker) Run(ctx context.Context) error {
 	}
 	defer listener.Close()
 
+	// Both listeners are open before any loop starts: Run returns with nothing
+	// running when one fails.
+	var envListener *db.JobListener
+	if w.envWorkers > 0 {
+		// Their own listener: a wake-up the main loops took would otherwise
+		// leave these waiting for the poll.
+		envListener, err = w.store.ListenJobs(ctx, w.jobPoll)
+		if err != nil {
+			return fmt.Errorf("lifecycle: start environment job listener: %w", err)
+		}
+		defer envListener.Close()
+	}
+
 	var wg sync.WaitGroup
 	for range w.workers {
 		wg.Go(func() { w.jobLoop(ctx, listener) })
 	}
+	if envListener != nil {
+		wg.Go(func() { w.environmentLoop(ctx, envListener) })
+	}
 	wg.Go(func() { w.reaperLoop(ctx) })
+	wg.Go(func() { w.deletionLoop(ctx) })
+	wg.Go(func() { w.epochLoop(ctx) })
+	wg.Go(func() { w.hydrationLoop(ctx) })
+	wg.Go(func() { w.healthLoop(ctx) })
+	wg.Go(func() { w.setupLoop(ctx) })
 	if w.objectStore != nil {
 		wg.Go(func() { w.snapshotLoop(ctx) })
 	}
 	wg.Wait()
+	w.cloning.running.Wait() // the starts that gave their worker back see ctx too
 	return nil
 }
 
@@ -452,7 +708,7 @@ func (w *Worker) jobLoop(ctx context.Context, listener *db.JobListener) {
 		if ctx.Err() != nil {
 			return
 		}
-		worked, err := w.ProcessNext(ctx)
+		worked, err := w.processNextGiving(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -466,7 +722,7 @@ func (w *Worker) jobLoop(ctx context.Context, listener *db.JobListener) {
 		if worked {
 			continue
 		}
-		if err := listener.Await(ctx); err != nil {
+		if err := w.awaitJobs(ctx, listener); err != nil {
 			if ctx.Err() != nil {
 				return
 			}
@@ -482,7 +738,12 @@ func (w *Worker) jobLoop(ctx context.Context, listener *db.JobListener) {
 // queue has no runnable job. Tests use it as the deterministic one-job seam;
 // production runs it from Run's worker loops.
 func (w *Worker) ProcessNext(ctx context.Context) (bool, error) {
-	job, err := w.store.ClaimJob(ctx, w.workerID, w.lease)
+	return w.processNext(ctx, w.mainClaim)
+}
+
+// processNext claims one job with claim and runs it.
+func (w *Worker) processNext(ctx context.Context, claim func(context.Context, string, time.Duration) (db.Job, error)) (bool, error) {
+	job, err := claim(ctx, w.workerID, w.lease)
 	if errors.Is(err, db.ErrNoJobs) {
 		return false, nil
 	}
@@ -535,6 +796,8 @@ type Lease struct {
 	ctx       context.Context
 	cancel    context.CancelCauseFunc
 	renewDone sync.WaitGroup
+	// handBack, when set, frees the worker that runs the job (start_giveback.go).
+	handBack func()
 }
 
 // Context is cancelled when the claim is lost or the worker stops. Blocking
@@ -550,14 +813,20 @@ func (l *Lease) Lost() bool { return errors.Is(context.Cause(l.ctx), ErrLeaseLos
 // runJob executes one claimed job under a lease-renewal loop and finalizes
 // the queue row according to the handler's outcome.
 func (w *Worker) runJob(ctx context.Context, job db.Job) error {
+	return w.runJobWith(ctx, job, nil)
+}
+
+// runJobWith is runJob with the lease's handBack.
+func (w *Worker) runJobWith(ctx context.Context, job db.Job, handBack func()) error {
 	leaseCtx, cancel := context.WithCancelCause(ctx)
 	lease := &Lease{
-		store:  w.store,
-		job:    job,
-		worker: w.workerID,
-		lease:  w.lease,
-		ctx:    leaseCtx,
-		cancel: cancel,
+		store:    w.store,
+		job:      job,
+		worker:   w.workerID,
+		lease:    w.lease,
+		ctx:      leaseCtx,
+		cancel:   cancel,
+		handBack: handBack,
 	}
 	lease.renewDone.Go(func() { w.renewLoop(lease) })
 
@@ -691,9 +960,42 @@ func (w *Worker) backoff(attempt int) time.Duration {
 	return min(d, w.maxBackoff)
 }
 
+// A node answers about a VM whose QEMU its restart could neither adopt nor
+// prove gone ("ownership unresolved") with these messages, UNAVAILABLE from
+// StopVM and INTERNAL from DeleteVM; nodes before the versioned machine type
+// answer the same. The node keeps the VM's reservation and never touches that
+// QEMU, so nothing the server retries changes the answer until the node itself
+// resolves it: a node of the current build that adopts it after a restart, or
+// an operator. The contract has no code of its own for it, so the message is
+// what tells it apart from a node that is merely away.
+const (
+	unresolvedStopText   = "could not be resolved after a restart"
+	unresolvedDeleteText = "ownership unresolved"
+	// reasonNodeUnresolved is classify's reason for such an answer: the stop
+	// operation's error and the cleanup log lines say it.
+	reasonNodeUnresolved = "node cannot resolve the VM"
+	// unresolvedRetry is the least wait before such a call is tried again.
+	unresolvedRetry = 10 * time.Minute
+)
+
+// nodeUnresolved reports whether err is a node's answer about a VM whose
+// ownership it could not resolve after a restart.
+func nodeUnresolved(err error) bool {
+	st, ok := status.FromError(err)
+	if !ok || st.Code() == codes.OK {
+		return false
+	}
+	msg := st.Message()
+	return strings.Contains(msg, unresolvedStopText) || strings.Contains(msg, unresolvedDeleteText)
+}
+
 // classify maps errors to fixed, non-secret reasons. Raw node, driver and
-// secret-bearing errors never reach job rows, logs or events.
+// secret-bearing errors never reach job rows; a failed boot's node status
+// message reaches logs and its failure event only through [failureDetail].
 func classify(err error) string {
+	if nodeUnresolved(err) {
+		return reasonNodeUnresolved
+	}
 	switch status.Code(err) {
 	case codes.Unavailable:
 		return "node unavailable"
@@ -747,6 +1049,9 @@ func terminalProvisionReason(err error) string {
 // succeed. Request and image errors are terminal; transport and boot errors
 // retry until the attempt budget is exhausted.
 func retryableProvision(err error) bool {
+	if _, ok := errors.AsType[*environmentError](err); ok {
+		return false
+	}
 	switch status.Code(err) {
 	case codes.InvalidArgument, codes.NotFound, codes.ResourceExhausted,
 		codes.Unauthenticated, codes.PermissionDenied:

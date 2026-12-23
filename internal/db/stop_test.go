@@ -494,16 +494,12 @@ func TestSandboxStopFinalizeAfterDeletion(t *testing.T) {
 		t.Fatalf("stop operation after deletion: %+v err=%v", superseded, err)
 	}
 
-	if _, err := s.CompleteDeletion(t.Context(), own, del.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, del.ID)
 	if got := nodeReserved(t, s, "node-a"); got != (db.Resources{}) {
 		t.Fatalf("node after deletion: %+v", got)
 	}
 	// Repeat completion and the stale stop job cannot release again.
-	if _, err := s.CompleteDeletion(t.Context(), own, del.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, del.ID)
 	late, err := s.FailSandboxStopAttempt(t.Context(), stopJob.ID, "stop-worker", stopJob.LeaseToken, own, op.ID, "late")
 	if err != nil || late.Status != db.StopSuperseded {
 		t.Fatalf("late stop failure: %+v err=%v", late, err)
@@ -596,16 +592,12 @@ func TestSandboxStopAndDeleteReleaseOnlyRemainingCapacity(t *testing.T) {
 	if got := nodeReserved(t, s, "node-a"); got.VCPUs != 0 || got.DiskGiB != 10 {
 		t.Fatalf("delete acceptance released disk early: %+v", got)
 	}
-	if _, err := s.CompleteDeletion(t.Context(), own, op.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, op.ID)
 	if got := nodeReserved(t, s, "node-a"); got.VCPUs != 0 || got.MemoryMiB != 0 || got.DiskGiB != 0 {
 		t.Fatalf("node after delete: %+v", got)
 	}
 	// Duplicate completion is idempotent.
-	if _, err := s.CompleteDeletion(t.Context(), own, op.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, op.ID)
 	if got := nodeReserved(t, s, "node-a"); got.VCPUs != 0 || got.DiskGiB != 0 {
 		t.Fatalf("double release after stop: %+v", got)
 	}

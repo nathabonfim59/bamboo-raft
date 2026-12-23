@@ -144,7 +144,7 @@ func Open(cfg Config) (*Store, error) {
 	// The Store's private directories are declared 0700, so their mode does
 	// not depend on the umask (production's UMask=0077 already gave 0700).
 	// An existing directory is used as it is, never chmod'ed.
-	for _, d := range []string{vmsDir, orphansDir, snapshotsDir, snapshotStagingDir, snapshotCommittedDir} {
+	for _, d := range []string{vmsDir, orphansDir, removingDir, snapshotsDir, snapshotStagingDir, snapshotCommittedDir} {
 		if err := root.Mkdir(d, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 			root.Close()
 			return nil, fmt.Errorf("storage: create %s: %w", d, err)
@@ -263,8 +263,8 @@ func syncDir(root *os.Root, name string) error {
 
 // Quarantine moves an owned VM directory under orphans/ for manual review.
 // The original name is preserved with a timestamp suffix so repeated
-// quarantines never collide. Nothing in orphans/ is ever read or deleted by
-// the node again.
+// quarantines never collide. Nothing in orphans/ is ever read by the node
+// again; only the erase of the sandbox removes it (Copies, RemoveCopy).
 //
 // ListQuarantinedIDs is the one inspection exception, and it is deliberately
 // read-only: it lists directory names only, never opens a manifest or

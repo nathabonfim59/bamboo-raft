@@ -1,0 +1,104 @@
+# Commands, logs role, setup timeout, telemetry and memory settings. Imported by
+# validate.yml; mirrors internal/server/config (commands, logs.go, telemetry.go,
+# the setup timeout in config.go) and works out the unit's memory limits.
+# Ranges are the ones of the Go constants named in defaults/main.yml.
+- name: Command, logs and setup settings are valid
+  ansible.builtin.assert:
+    that:
+      - (bbraft_server_sync_memory_mib | bbraft_int_in(16, 1048576, 'bbraft_server_sync_memory_mib')) >= 16
+      - (bbraft_server_logs_hourly_budget_mib | bbraft_int_in(-1, 1073741824, 'bbraft_server_logs_hourly_budget_mib')) >= -1
+      - (bbraft_server_logs_spool_max_mib | bbraft_int_in(8, 1073741824, 'bbraft_server_logs_spool_max_mib')) >= 8
+      - (bbraft_server_logs_command_retention_days | bbraft_int_in(1, 36500, 'bbraft_server_logs_command_retention_days')) >= 1
+      - (bbraft_server_logs_process_retention_hours | bbraft_int_in(1, 876000, 'bbraft_server_logs_process_retention_hours')) >= 1
+      - (bbraft_server_logs_agent_result_retention_days | bbraft_int_in(1, 36500, 'bbraft_server_logs_agent_result_retention_days')) >= 1
+      - (bbraft_server_setup_timeout_seconds | bbraft_int_in(1, 7200, 'bbraft_server_setup_timeout_seconds')) >= 1
+    fail_msg: >-
+      sync memory is 16 to 1048576 MiB; the logs hourly budget is -1 (no
+      limit), 0 (the default) or a size in MiB; the spool is at least 8 MiB;
+      retention is at least 1 day and 1 hour; the setup timeout is 1 to 7200
+      seconds
+    quiet: true
+
+- name: Normalize the command and logs settings to validated integers
+  ansible.builtin.set_fact:
+    bbraft_server_sync_memory_mib_int: "{{ bbraft_server_sync_memory_mib | bbraft_int_in(16, 1048576) }}"
+    bbraft_server_logs_hourly_budget_mib_int: "{{ bbraft_server_logs_hourly_budget_mib | bbraft_int_in(-1, 1073741824) }}"
+    bbraft_server_logs_spool_max_mib_int: "{{ bbraft_server_logs_spool_max_mib | bbraft_int_in(8, 1073741824) }}"
+    bbraft_server_logs_command_retention_days_int: "{{ bbraft_server_logs_command_retention_days | bbraft_int_in(1, 36500) }}"
+    bbraft_server_logs_process_retention_hours_int: "{{ bbraft_server_logs_process_retention_hours | bbraft_int_in(1, 876000) }}"
+    bbraft_server_logs_agent_result_retention_days_int: "{{ bbraft_server_logs_agent_result_retention_days | bbraft_int_in(1, 36500) }}"
+    bbraft_server_setup_timeout_seconds_int: "{{ bbraft_server_setup_timeout_seconds | bbraft_int_in(1, 7200) }}"
+
+- name: Telemetry settings are well formed
+  ansible.builtin.assert:
+    that:
+      - (bbraft_server_telemetry_allow_private_targets | string | lower) in ['true', 'false']
+      - bbraft_server_telemetry_ca_src is string
+    fail_msg: >-
+      bbraft_server_telemetry_allow_private_targets must be true or false and
+      bbraft_server_telemetry_ca_src a path or ""
+    quiet: true
+
+- name: Memory sizing settings are valid
+  ansible.builtin.assert:
+    that:
+      - (bbraft_server_nodes | bbraft_int_in(1, 1048576, 'bbraft_server_nodes')) >= 1
+      - >-
+        bbraft_server_gomemlimit_mib is string and bbraft_server_gomemlimit_mib | length == 0 or
+        (bbraft_server_gomemlimit_mib | bbraft_int_in(128, 1073741824, 'bbraft_server_gomemlimit_mib')) >= 128
+      - >-
+        bbraft_server_memory_max_mib is string and bbraft_server_memory_max_mib | length == 0 or
+        (bbraft_server_memory_max_mib | bbraft_int_in(129, 1073741824, 'bbraft_server_memory_max_mib')) >= 129
+    fail_msg: >-
+      bbraft_server_nodes is at least 1; bbraft_server_gomemlimit_mib is empty
+      or at least 128; bbraft_server_memory_max_mib is empty or an integer
+    quiet: true
+
+- name: Work out the memory limits of the unit
+  ansible.builtin.set_fact:
+    bbraft_server_memory_defaults: "{{ bbraft_server_nodes | bbraft_memory_defaults(bbraft_server_sync_memory_mib_int) }}"
+
+- name: Name the effective memory limits
+  ansible.builtin.set_fact:
+    bbraft_server_gomemlimit_mib_eff: >-
+      {{ bbraft_server_gomemlimit_mib | bbraft_int_in(128, 1073741824)
+         if (bbraft_server_gomemlimit_mib | string | length > 0)
+         else bbraft_server_memory_defaults.gomemlimit_mib }}
+
+# A MemoryMax that is not above GOMEMLIMIT would kill the server for memory the
+# Go runtime was still allowed to use. When only GOMEMLIMIT is set, MemoryMax
+# follows it (1.25 times, rounded up to 64 MiB), as in the computed default.
+- name: Work out MemoryMax
+  ansible.builtin.set_fact:
+    bbraft_server_memory_max_mib_eff: >-
+      {{ bbraft_server_memory_max_mib | bbraft_int_in(129, 1073741824)
+         if (bbraft_server_memory_max_mib | string | length > 0)
+         else (((bbraft_server_gomemlimit_mib_eff | int * 5 + 3) // 4 + 63) // 64) * 64 }}
+
+- name: The memory limits are consistent
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_memory_max_mib_eff | int > bbraft_server_gomemlimit_mib_eff | int
+    fail_msg: >-
+      bbraft_server_memory_max_mib must be above bbraft_server_gomemlimit_mib:
+      the Go limit is soft, and the unit's limit is the one that kills the server
+    quiet: true
+
+- name: The connection check settings are valid
+  ansible.builtin.assert:
+    that:
+      - (bbraft_server_connections_check | string | lower) in ['true', 'false']
+      - >-
+        bbraft_server_postgres_max_connections is string and bbraft_server_postgres_max_connections | length == 0 or
+        (bbraft_server_postgres_max_connections | bbraft_int_in(1, 1073741824, 'bbraft_server_postgres_max_connections')) >= 1
+      - (bbraft_server_postgres_reserved_connections | bbraft_int_in(0, 1073741824, 'bbraft_server_postgres_reserved_connections')) >= 0
+      - (bbraft_server_connections_other | bbraft_int_in(0, 1073741824, 'bbraft_server_connections_other')) >= 0
+      - >-
+        bbraft_server_pool_cpus is string and bbraft_server_pool_cpus | length == 0 or
+        (bbraft_server_pool_cpus | bbraft_int_in(1, 1048576, 'bbraft_server_pool_cpus')) >= 1
+    fail_msg: >-
+      bbraft_server_connections_check is true or false;
+      bbraft_server_postgres_max_connections and bbraft_server_pool_cpus are
+      empty or positive integers; the reserved and other connections are
+      integers of at least 0
+    quiet: true

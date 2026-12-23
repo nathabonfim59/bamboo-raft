@@ -228,6 +228,27 @@ func (f *fakeJail) SettleTools(ctx context.Context) (jailer.ToolReport, error) {
 	return jailer.ToolReport{}, nil
 }
 
+// EraseLeftovers refuses an id that still has a record, like the jailer.
+func (f *fakeJail) EraseLeftovers(_ context.Context, id string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if rec, ok := f.records[id]; ok {
+		return fmt.Errorf("fake jail: %s still has a reservation (attempt %s)", id, rec.Attempt)
+	}
+	return nil
+}
+
+// StateDir is empty: the fake keeps nothing on disk.
+func (f *fakeJail) StateDir() string { return "" }
+
+// CgroupExists reports a cgroup for every id with a record.
+func (f *fakeJail) CgroupExists(id string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, ok := f.records[id]
+	return ok, nil
+}
+
 // TargetHolder returns the record holding dev/ino, of any kind.
 func (f *fakeJail) TargetHolder(dev, ino uint64) (jailer.Ref, bool) {
 	f.mu.Lock()
@@ -639,6 +660,11 @@ func TestJailLimits(t *testing.T) {
 // jailArgvHelperEnv selects the argv helper in a re-executed test binary.
 const jailArgvHelperEnv = "BBRAFT_NODE_ARGV_HELPER"
 
+// jailRaceEnv ends a re-executed test binary at once. A program built with
+// -race sleeps for a second when it exits. Its races are still reported and
+// still change its exit code.
+const jailRaceEnv = "GORACE=atexit_sleep_ms=0"
+
 // jailArgvHelper is the argv helper TestMain runs when the env is set: it
 // reports ready on fd 3 once running its final image, then blocks on stdin.
 // Its process argv is exactly what the parent exec'd, with no test flags.
@@ -655,7 +681,7 @@ func jailArgvHelper() {
 func TestArgvDigestMatchesProcCmdline(t *testing.T) {
 	argv := []string{os.Args[0], "with space", "", "last"}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), jailArgvHelperEnv+"=1")
+	cmd.Env = append(os.Environ(), jailArgvHelperEnv+"=1", jailRaceEnv)
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)

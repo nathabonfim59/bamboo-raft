@@ -29,12 +29,30 @@ const MaxCommandProcessID uint32 = 1<<32 - 1
 // for StartProcess and stores only this prefix.
 const maxStoredCommandBytes = 64 * 1024
 
-// Command-mode values. Phase 1 records only detached starts; sync, stream and
-// process-history modes are later work.
+// CommandMode says how a command was run. Only detached commands are
+// addressed by a process id; the others by their command id.
 type CommandMode string
 
-// CommandModeDetached marks a command started with StartProcess.
-const CommandModeDetached CommandMode = "detached"
+const (
+	// CommandModeSync is a command run to its end within one request.
+	CommandModeSync CommandMode = "sync"
+	// CommandModeStream is a command whose output is relayed as it is written.
+	CommandModeStream CommandMode = "stream"
+	// CommandModeDetached marks a command started with StartProcess.
+	CommandModeDetached CommandMode = "detached"
+	// CommandModeProcess is a process the platform itself started and
+	// captured (the setup scripts); it is kept shorter than the others.
+	CommandModeProcess CommandMode = "process"
+)
+
+// valid reports whether m is one of the four modes.
+func (m CommandMode) valid() bool {
+	switch m {
+	case CommandModeSync, CommandModeStream, CommandModeDetached, CommandModeProcess:
+		return true
+	}
+	return false
+}
 
 // CommandStatus is the durable command state. The pinned wire enum is
 // running, exited, lost, killed, failed and timed_out. CommandStarting is
@@ -63,9 +81,9 @@ const (
 // Errors reported by the command store. They are returned unwrapped so
 // callers compare with errors.Is.
 var (
-	// ErrInvalidCommand rejects command or cwd text that is not valid
-	// UTF-8 or contains a NUL byte, and observations with a negative pid,
-	// stdout or stderr byte count.
+	// ErrInvalidCommand rejects command text, or a cwd, that is not valid
+	// UTF-8 or contains a NUL byte, a cwd over [MaxCommandPathBytes], and
+	// observations with a negative pid, stdout or stderr byte count.
 	ErrInvalidCommand = errors.New("db: invalid command text")
 
 	// ErrInvalidCommandStatus rejects an observation with an unknown or
@@ -76,6 +94,15 @@ var (
 	// 4294967295; no further id can be allocated and the counter does not
 	// wrap or change.
 	ErrCommandIDExhausted = errors.New("db: command process ids exhausted")
+
+	// ErrInvalidCommandMode rejects a mode the operation does not start (for
+	// example StartCommand with the detached mode).
+	ErrInvalidCommandMode = errors.New("db: invalid command mode")
+
+	// ErrSandboxMoved means the sandbox is no longer as the caller saw it on the
+	// node it is about to call: it is on another one, or it is starting again,
+	// there or elsewhere. No record was written; the caller may look again.
+	ErrSandboxMoved = errors.New("db: sandbox is on another node")
 )
 
 // CommandRecord is one durable detached command. Command is the recorded
@@ -86,9 +113,11 @@ var (
 // time the node did not record (Process.finished_at_unix_ms is 0 for LOST);
 // the pinned CommandRecord.finishedAt allows null.
 type CommandRecord struct {
-	CommandID       string
-	OwnerID         uuid.UUID
-	SandboxID       string
+	CommandID string
+	OwnerID   uuid.UUID
+	SandboxID string
+	// ProcessID is 0 for a command that has none (sync, stream and process
+	// commands without a reserved id); a real id is at least 1.
 	ProcessID       uint32
 	Mode            CommandMode
 	Command         string
@@ -106,6 +135,20 @@ type CommandRecord struct {
 	ErrLogPath      string
 	CreatedAt       time.Time
 	UpdatedAt       time.Time
+	// Captured: the node journals this command's output, so segments may
+	// exist. NodeStatus is the node's exact end status (cmdlog.NodeExited and
+	// the like), "" until known. StoredStdout and StoredStderr are the bytes
+	// of each stream the segment index holds, gaps included.
+	// OutputCompleteAt is when the index was complete up to the totals.
+	Captured         bool
+	NodeStatus       string
+	StoredStdout     int64
+	StoredStderr     int64
+	OutputCompleteAt *time.Time
+	// NodeID is the node the command was started on, which holds its journal
+	// even after the sandbox moved. "" only on records older than the column,
+	// none of which was captured.
+	NodeID string
 }
 
 // AllocateCommandParams is one detached start. Env is deliberately absent:
@@ -114,6 +157,12 @@ type AllocateCommandParams struct {
 	SandboxID string
 	Command   string
 	Cwd       *string
+	// Captured records that the start asks the node to journal the output.
+	Captured bool
+	// NodeID is the node the caller will start the command on. When the
+	// sandbox is on another one by now, or starting again, the start is refused
+	// with [ErrSandboxMoved]. "" takes the sandbox's node.
+	NodeID string
 }
 
 // CommandObservation is what the server learned from StartProcess, GetProcess
@@ -124,6 +173,14 @@ type AllocateCommandParams struct {
 // node did not record a finish time and is stored as NULL. Byte counts and
 // OutputTruncated merge monotonically, so a stale observation cannot shrink
 // or un-truncate a record.
+//
+// The guest decides Signal and partly the times, and the node reports Cwd,
+// LogPath and ErrLogPath, so a value a record can't hold is dropped instead of
+// refusing the observation (see [CommandObservation.Cleaned]): a Signal that is
+// not storable text or longer than 32 bytes is recorded as no signal, with
+// Status as given, a Cwd, LogPath or ErrLogPath that fails
+// [CommandPathStorable] counts as nil or empty, and a StartedAt or FinishedAt
+// before 1970 or after the year 9999 counts as nil.
 type CommandObservation struct {
 	Status          CommandStatus
 	PID             int32
@@ -139,32 +196,83 @@ type CommandObservation struct {
 	OutputTruncated bool
 }
 
+// maxStoredSignalBytes bounds the recorded exit signal, which is a name such as
+// SIGKILL.
+const maxStoredSignalBytes = 32
+
+// CommandSignalStorable reports whether an exit signal's name can be kept in a
+// command record and answered: storable text of at most 32 bytes. The guest
+// writes it, so [CommandObservation.Cleaned] and the API's answers drop one
+// that fails it, and only the name: the exit's status is decided without it.
+func CommandSignalStorable(signal string) bool {
+	return len(signal) <= maxStoredSignalBytes && storableText(signal)
+}
+
+// Cleaned returns obs without the signal and the times a record can't hold, as
+// every observation is merged. It is exported for stores that stand in for this
+// one in tests.
+func (obs CommandObservation) Cleaned() CommandObservation {
+	if obs.Signal != nil && !CommandSignalStorable(*obs.Signal) {
+		obs.Signal = nil
+	}
+	if obs.Cwd != nil && !CommandPathStorable(*obs.Cwd) {
+		obs.Cwd = nil
+	}
+	if !CommandPathStorable(obs.LogPath) {
+		obs.LogPath = ""
+	}
+	if !CommandPathStorable(obs.ErrLogPath) {
+		obs.ErrLogPath = ""
+	}
+	if obs.StartedAt != nil && !storableTime(*obs.StartedAt) {
+		obs.StartedAt = nil
+	}
+	if obs.FinishedAt != nil && !storableTime(*obs.FinishedAt) {
+		obs.FinishedAt = nil
+	}
+	return obs
+}
+
 const commandRecordCols = `id, owner_id, sandbox_id, process_id, mode, command,
 	cwd, status, pid, exit_code, signal, started_at, finished_at, stdout_bytes,
-	stderr_bytes, output_truncated, log_path, err_log_path, created_at, updated_at`
+	stderr_bytes, output_truncated, log_path, err_log_path, created_at, updated_at,
+	captured, node_status, stored_stdout, stored_stderr, output_complete_at, node_id`
 
 // commandRecordColsQualified is [commandRecordCols] for reads that join the
 // sandbox row, where the column names would otherwise be ambiguous.
 const commandRecordColsQualified = `r.id, r.owner_id, r.sandbox_id, r.process_id,
 	r.mode, r.command, r.cwd, r.status, r.pid, r.exit_code, r.signal,
 	r.started_at, r.finished_at, r.stdout_bytes, r.stderr_bytes,
-	r.output_truncated, r.log_path, r.err_log_path, r.created_at, r.updated_at`
+	r.output_truncated, r.log_path, r.err_log_path, r.created_at, r.updated_at,
+	r.captured, r.node_status, r.stored_stdout, r.stored_stderr, r.output_complete_at,
+	r.node_id`
 
 func scanCommandRecord(row scanner) (CommandRecord, error) {
 	var (
-		rec       CommandRecord
-		processID int64
-		mode      string
+		rec        CommandRecord
+		processID  *int64
+		mode       string
+		nodeStatus *string
+		nodeID     *string
 	)
 	err := row.Scan(&rec.CommandID, &rec.OwnerID, &rec.SandboxID, &processID,
 		&mode, &rec.Command, &rec.Cwd, &rec.Status, &rec.PID, &rec.ExitCode,
 		&rec.Signal, &rec.StartedAt, &rec.FinishedAt, &rec.StdoutBytes,
 		&rec.StderrBytes, &rec.OutputTruncated, &rec.LogPath, &rec.ErrLogPath,
-		&rec.CreatedAt, &rec.UpdatedAt)
+		&rec.CreatedAt, &rec.UpdatedAt, &rec.Captured, &nodeStatus,
+		&rec.StoredStdout, &rec.StoredStderr, &rec.OutputCompleteAt, &nodeID)
 	if err != nil {
 		return CommandRecord{}, err
 	}
-	rec.ProcessID = uint32(processID)
+	if processID != nil {
+		rec.ProcessID = uint32(*processID)
+	}
+	if nodeStatus != nil {
+		rec.NodeStatus = *nodeStatus
+	}
+	if nodeID != nil {
+		rec.NodeID = *nodeID
+	}
 	rec.Mode = CommandMode(mode)
 	return rec, nil
 }
@@ -173,13 +281,81 @@ func scanCommandRecord(row scanner) (CommandRecord, error) {
 // commits its command record. The sandbox row is locked for the whole
 // transaction, so a concurrent deletion or stop serializes against this
 // allocation. An unknown, foreign or deleted sandbox answers [ErrNotFound]; a
-// sandbox that is not ready, idle or running answers [ErrInvalidState]. A
+// sandbox that is not ready, idle or running answers [ErrInvalidState]. With
+// p.NodeID set, one that is not on that node or is starting answers
+// [ErrSandboxMoved]. A
 // failed allocation consumes no process id because the counter update rolls
-// back with the transaction.
+// back with the transaction. Ids go up by one from 1; those of a sandbox with a
+// copied disk begin at a large number (nextCommandIDTx).
 //
 // The returned row is CommandStarting. The caller keeps the full command text
 // for StartProcess and must retry an ambiguous start with the same ProcessID.
 func (s *Store) AllocateCommand(ctx context.Context, owner uuid.UUID, p AllocateCommandParams) (CommandRecord, error) {
+	return s.insertCommand(ctx, owner, "allocate command", insertCommandParams{
+		SandboxID: p.SandboxID,
+		Mode:      CommandModeDetached,
+		Command:   p.Command,
+		Cwd:       p.Cwd,
+		Captured:  p.Captured,
+		WithID:    true,
+		NodeID:    p.NodeID,
+	})
+}
+
+// StartCommandParams is one sync, stream or process command. Like
+// [AllocateCommandParams] it never carries the environment.
+type StartCommandParams struct {
+	SandboxID string
+	// Mode is sync, stream or process; detached commands start through
+	// [Store.AllocateCommand].
+	Mode    CommandMode
+	Command string
+	Cwd     *string
+	// Captured records that the start asks the node to journal the output.
+	Captured bool
+	// NodeID is as in [AllocateCommandParams].
+	NodeID string
+}
+
+// StartCommand commits the record of a sync, stream or process command
+// before the node call, so the command id can name its journal. The row has
+// no process id. Sandbox lock, state check and text rules are those of
+// [Store.AllocateCommand]: an unknown, foreign or deleted sandbox answers
+// [ErrNotFound], one that is not ready, idle or running [ErrInvalidState], a
+// mode other than sync, stream or process [ErrInvalidCommandMode]. The row is
+// CommandStarting.
+func (s *Store) StartCommand(ctx context.Context, owner uuid.UUID, p StartCommandParams) (CommandRecord, error) {
+	switch p.Mode {
+	case CommandModeSync, CommandModeStream, CommandModeProcess:
+	default:
+		return CommandRecord{}, ErrInvalidCommandMode
+	}
+	return s.insertCommand(ctx, owner, "start command", insertCommandParams{
+		SandboxID: p.SandboxID,
+		Mode:      p.Mode,
+		Command:   p.Command,
+		Cwd:       p.Cwd,
+		Captured:  p.Captured,
+		NodeID:    p.NodeID,
+	})
+}
+
+// insertCommandParams is what AllocateCommand and StartCommand share.
+type insertCommandParams struct {
+	SandboxID string
+	Mode      CommandMode
+	Command   string
+	Cwd       *string
+	Captured  bool
+	// WithID hands out the sandbox's next process id with the row.
+	WithID bool
+	// NodeID is the node the caller will call, "" for the sandbox's.
+	NodeID string
+}
+
+// insertCommand validates the text, locks the sandbox, checks its state and
+// inserts the record (with the next process id when asked to).
+func (s *Store) insertCommand(ctx context.Context, owner uuid.UUID, name string, p insertCommandParams) (CommandRecord, error) {
 	if owner == uuid.Nil() {
 		return CommandRecord{}, ErrNoOwner
 	}
@@ -187,61 +363,62 @@ func (s *Store) AllocateCommand(ctx context.Context, owner uuid.UUID, p Allocate
 	if err != nil {
 		return CommandRecord{}, err
 	}
-	var cwd *string
+	var cwdDB any
 	if p.Cwd != nil {
-		if !storableText(*p.Cwd) {
+		if !CommandPathStorable(*p.Cwd) {
 			return CommandRecord{}, ErrInvalidCommand
 		}
-		cwd = p.Cwd
+		cwdDB = *p.Cwd
 	}
-	var (
-		rec   CommandRecord
-		cwdDB any
-	)
-	if cwd != nil {
-		cwdDB = *cwd
-	}
-	err = s.runTx(ctx, "allocate command", func(ctx context.Context, tx pgx.Tx) error {
+	var rec CommandRecord
+	err = s.runTx(ctx, name, func(ctx context.Context, tx pgx.Tx) error {
 		sbx, err := sandboxRowForUpdateTx(ctx, tx, owner, p.SandboxID)
 		if err != nil {
 			return err
 		}
-		switch sbx.State {
-		case StateReady, StateIdle, StateRunning:
+		switch {
+		case readyishState(sbx.State):
+		case p.NodeID != "" && StartingState(sbx.State):
+			return ErrSandboxMoved // the caller saw it ready a moment ago
 		default:
 			return ErrInvalidState
 		}
-		// Insert the first id for a new sandbox; otherwise advance the
-		// counter only while the last allocated id is below the uint32
-		// maximum. At the maximum the conflict update matches no row, so
-		// the counter stays put and the allocation refuses.
-		var last int64
-		err = tx.QueryRow(ctx, `
-			INSERT INTO command_process_counters (sandbox_id, last_process_id)
-			VALUES ($1, 1)
-			ON CONFLICT (sandbox_id) DO UPDATE
-				SET last_process_id = command_process_counters.last_process_id + 1
-				WHERE command_process_counters.last_process_id < 4294967295
-			RETURNING last_process_id`, p.SandboxID).Scan(&last)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrCommandIDExhausted
+		if p.NodeID != "" && (sbx.NodeID == nil || *sbx.NodeID != p.NodeID) {
+			return ErrSandboxMoved
 		}
-		if err != nil {
-			return fmtError("allocate command process id", err)
-		}
-		rec, err = scanCommandRecord(tx.QueryRow(ctx, `
-			INSERT INTO command_records (
-				id, owner_id, sandbox_id, process_id, mode, command, cwd, status)
-			VALUES ($1, $2, $3, $4, 'detached', $5, $6, 'starting')
-			RETURNING `+commandRecordCols,
-			ids.New("cmd_", 12), owner, p.SandboxID, last, command, cwdDB))
-		if err != nil {
-			return fmtError("insert command record", err)
-		}
-		return nil
+		rec, err = insertCommandTx(ctx, tx, sbx, owner, command, cwdDB, p)
+		return err
 	})
 	if err != nil {
 		return CommandRecord{}, err
+	}
+	return rec, nil
+}
+
+// insertCommandTx inserts the record into the locked sandbox sbx, with the next
+// process id when asked to. command is the text for the record, cwd nil or a
+// storable path.
+func insertCommandTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, owner uuid.UUID, command string, cwd any, p insertCommandParams) (CommandRecord, error) {
+	if p.Captured && sbx.NodeID == nil {
+		return CommandRecord{}, ErrInvalidState // no node can journal it
+	}
+	var processID any
+	if p.WithID {
+		id, err := nextCommandIDTx(ctx, tx, sbx)
+		if err != nil {
+			return CommandRecord{}, err
+		}
+		processID = int64(id)
+	}
+	rec, err := scanCommandRecord(tx.QueryRow(ctx, `
+		INSERT INTO command_records (
+			id, owner_id, sandbox_id, process_id, mode, command, cwd, status, captured, node_id)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'starting', $8, $9)
+		RETURNING `+commandRecordCols,
+		ids.New("cmd_", 12), owner, p.SandboxID, processID, string(p.Mode),
+		command, cwd, p.Captured, sbx.NodeID))
+	if err != nil {
+		return CommandRecord{}, fmtError("insert command record", err)
 	}
 	return rec, nil
 }
@@ -263,14 +440,84 @@ func (s *Store) ObserveCommand(ctx context.Context, owner uuid.UUID, sandboxID s
 	if processID == 0 {
 		return CommandRecord{}, ErrNotFound
 	}
+	return s.observeCommand(ctx, owner, sandboxID, commandSelector{processID: processID}, obs)
+}
+
+// FinalizeCommand is [Store.ObserveCommand] for a command addressed by its
+// command id, which is the only address a sync or stream command has. The
+// rules are the same, since both run one implementation: the first final
+// status wins, counts and truncation merge, and an unknown or foreign command
+// or sandbox answers [ErrNotFound].
+func (s *Store) FinalizeCommand(ctx context.Context, owner uuid.UUID, sandboxID, commandID string, obs CommandObservation) (CommandRecord, error) {
+	if owner == uuid.Nil() {
+		return CommandRecord{}, ErrNoOwner
+	}
+	if commandID == "" {
+		return CommandRecord{}, ErrNotFound
+	}
+	return s.observeCommand(ctx, owner, sandboxID, commandSelector{commandID: commandID}, obs)
+}
+
+// commandSelector names the command row an observation applies to: by process
+// id when set, else by command id.
+type commandSelector struct {
+	processID uint32
+	commandID string
+}
+
+// where returns the WHERE clause (after owner = $1 AND sandbox_id = $2) and
+// its argument.
+func (c commandSelector) where() (string, any) {
+	if c.commandID != "" {
+		return "id = $3", c.commandID
+	}
+	return "process_id = $3", int64(c.processID)
+}
+
+// validate checks the observation's own fields.
+func (obs CommandObservation) validate() error {
 	if !obs.Status.observable() {
-		return CommandRecord{}, ErrInvalidCommandStatus
+		return ErrInvalidCommandStatus
 	}
-	if obs.Cwd != nil && !storableText(*obs.Cwd) {
-		return CommandRecord{}, ErrInvalidCommand
-	}
+	// A cwd that can't be kept is not refused here: the node reports it, so
+	// [CommandObservation.Cleaned] drops it.
 	if obs.PID < 0 || obs.StdoutBytes < 0 || obs.StderrBytes < 0 {
-		return CommandRecord{}, ErrInvalidCommand
+		return ErrInvalidCommand
+	}
+	return nil
+}
+
+// updateCommandObservedTx merges obs into the locked row current and writes
+// the result.
+func updateCommandObservedTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID string, current CommandRecord, obs CommandObservation) (CommandRecord, error) {
+	next := mergeCommandObservation(current, obs, time.Now())
+	rec, err := scanCommandRecord(tx.QueryRow(ctx, `
+		UPDATE command_records SET
+			status = $4, pid = $5, exit_code = $6, signal = $7,
+			started_at = $8, finished_at = $9, cwd = $15,
+			stdout_bytes = $10, stderr_bytes = $11,
+			output_truncated = $12, log_path = $13,
+			err_log_path = $14, output_complete_at = $16, updated_at = now()
+		WHERE id = $1 AND owner_id = $2 AND sandbox_id = $3
+		RETURNING `+commandRecordCols,
+		current.CommandID, owner, sandboxID, next.Status, next.PID,
+		next.ExitCode, next.Signal, next.StartedAt, next.FinishedAt,
+		next.StdoutBytes, next.StderrBytes, next.OutputTruncated,
+		next.LogPath, next.ErrLogPath, next.Cwd, next.OutputCompleteAt))
+	if err != nil {
+		return CommandRecord{}, fmtError("update command record", err)
+	}
+	return rec, nil
+}
+
+// observeCommand is the one implementation behind ObserveCommand and
+// FinalizeCommand.
+func (s *Store) observeCommand(ctx context.Context, owner uuid.UUID, sandboxID string, sel commandSelector, obs CommandObservation) (CommandRecord, error) {
+	if owner == uuid.Nil() {
+		return CommandRecord{}, ErrNoOwner
+	}
+	if err := obs.validate(); err != nil {
+		return CommandRecord{}, err
 	}
 	var rec CommandRecord
 	err := s.runTx(ctx, "observe command", func(ctx context.Context, tx pgx.Tx) error {
@@ -285,34 +532,19 @@ func (s *Store) ObserveCommand(ctx context.Context, owner uuid.UUID, sandboxID s
 		if err != nil {
 			return fmtError("lock command sandbox", err)
 		}
+		cond, arg := sel.where()
 		current, err := scanCommandRecord(tx.QueryRow(ctx, `
 			SELECT `+commandRecordCols+` FROM command_records
-			WHERE owner_id = $1 AND sandbox_id = $2 AND process_id = $3
-			FOR UPDATE`, owner, sandboxID, processID))
+			WHERE owner_id = $1 AND sandbox_id = $2 AND `+cond+`
+			FOR UPDATE`, owner, sandboxID, arg))
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
 		if err != nil {
 			return fmtError("lock command record", err)
 		}
-		next := mergeCommandObservation(current, obs, time.Now())
-		rec, err = scanCommandRecord(tx.QueryRow(ctx, `
-			UPDATE command_records SET
-				status = $4, pid = $5, exit_code = $6, signal = $7,
-				started_at = $8, finished_at = $9, cwd = $15,
-				stdout_bytes = $10, stderr_bytes = $11,
-				output_truncated = $12, log_path = $13,
-				err_log_path = $14, updated_at = now()
-			WHERE id = $1 AND owner_id = $2 AND sandbox_id = $3
-			RETURNING `+commandRecordCols,
-			current.CommandID, owner, sandboxID, next.Status, next.PID,
-			next.ExitCode, next.Signal, next.StartedAt, next.FinishedAt,
-			next.StdoutBytes, next.StderrBytes, next.OutputTruncated,
-			next.LogPath, next.ErrLogPath, next.Cwd))
-		if err != nil {
-			return fmtError("update command record", err)
-		}
-		return nil
+		rec, err = updateCommandObservedTx(ctx, tx, owner, sandboxID, current, obs)
+		return err
 	})
 	if err != nil {
 		return CommandRecord{}, err
@@ -361,8 +593,9 @@ func (c CommandStatus) observable() bool {
 // while cur is open; terminal state (status, pid, exit, signal, start and
 // finish times, cwd) is sticky. Counts, truncation and log paths merge on
 // every observation so a late or out-of-order read cannot lose the node's
-// final metadata.
+// final metadata. obs is cleaned first ([CommandObservation.Cleaned]).
 func mergeCommandObservation(cur CommandRecord, obs CommandObservation, now time.Time) CommandRecord {
+	obs = obs.Cleaned()
 	next := cur
 	next.StdoutBytes = max(cur.StdoutBytes, obs.StdoutBytes)
 	next.StderrBytes = max(cur.StderrBytes, obs.StderrBytes)
@@ -411,9 +644,14 @@ func mergeCommandObservation(cur CommandRecord, obs CommandObservation, now time
 		return next
 	}
 	if obs.Status == CommandFailed {
-		// A definite start failure has no exit result to report.
+		// A definite start failure has no exit result to report, and no
+		// output to wait for.
 		next.ExitCode = nil
 		next.Signal = nil
+		if next.Captured && next.OutputCompleteAt == nil &&
+			max(next.StoredStdout, next.StoredStderr, next.StdoutBytes, next.StderrBytes) == 0 {
+			next.OutputCompleteAt = &now
+		}
 	}
 	finished := now
 	if obs.FinishedAt != nil {
@@ -440,10 +678,39 @@ func commandTextForRecord(command string) (string, error) {
 	return command[:cut], nil
 }
 
+// CommandRecordedText is what a command record keeps of command, the stored
+// form (cut to 64 KiB on a rune boundary), and false when the text can't be
+// recorded at all. The API compares a text a node reports with the record by it.
+func CommandRecordedText(command string) (string, bool) {
+	recorded, err := commandTextForRecord(command)
+	return recorded, err == nil
+}
+
+// MaxCommandPathBytes is the longest working directory or log path a command
+// record holds (and the API accepts a cwd of). Linux has no longer path
+// (PATH_MAX is 4096).
+const MaxCommandPathBytes = 4096
+
+// CommandPathStorable reports whether a working directory or log path can be
+// kept in a command record: valid UTF-8 without a NUL, at most
+// [MaxCommandPathBytes] bytes. The API checks a request's cwd with it, and
+// every path a node reports (cwd, log path, error log path) that fails it is
+// dropped.
+func CommandPathStorable(path string) bool {
+	return len(path) <= MaxCommandPathBytes && storableText(path)
+}
+
 // storableText reports whether s can be stored in a PostgreSQL text column
 // and is valid UTF-8. NUL is valid UTF-8 but text cannot hold it; leaving it
 // to the insert would surface as an internal error instead of a rejected
 // request.
 func storableText(s string) bool {
 	return utf8.ValidString(s) && strings.IndexByte(s, 0) < 0
+}
+
+// storableTime reports whether t is in the years 1970 to 9999. PostgreSQL
+// refuses some later times, and others wrap around in the driver's
+// microseconds and would be stored as a wrong time.
+func storableTime(t time.Time) bool {
+	return !t.Before(time.Unix(0, 0)) && t.UTC().Year() <= 9999
 }

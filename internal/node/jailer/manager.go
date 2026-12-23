@@ -36,6 +36,31 @@ type Manager struct {
 	// when their run returned ErrToolRetained.
 	pendingTools map[string]*pendingTool
 	hooks        managerHooks
+	// machine is the versioned machine type guest launches must carry; empty
+	// until SetMachine (the q35 alias is accepted then).
+	machine string
+}
+
+// Machine returns the machine type set by SetMachine, empty before it.
+func (m *Manager) Machine() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.machine
+}
+
+// SetMachine sets the versioned machine type ("pc-q35-10.0") that every guest
+// launch must use from now on: its argv is accepted only with
+// "-machine <machine>,accel=kvm", and the q35 alias is refused. Maintenance
+// launches keep the alias. The node calls it once the startup probe has
+// resolved the type, before the first guest boot.
+func (m *Manager) SetMachine(machine string) error {
+	if !ValidMachine(machine) {
+		return fmt.Errorf("jailer: invalid machine type %q", machine)
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.machine = machine
+	return nil
 }
 
 // launchStage names a Start boundary for fault injection and witnesses.
@@ -73,6 +98,8 @@ type managerHooks struct {
 	pidfdOpen func(pid int) (int, error)
 	// chown replaces fchown of the caller's control dir, log and overlay.
 	chown func(f *os.File, uid int) error
+	// chownLazy replaces the chown of the verified lazy.sock descriptor.
+	chownLazy func(sock *LazySocket, uid int) error
 	// devices replaces the /dev/kvm, /dev/urandom and /dev/null rdev lookup.
 	devices func() (privateDevices, error)
 	// deviceRdev replaces the stat of a role's host device node
@@ -229,6 +256,14 @@ func (m *Manager) chownFile(f *os.File, uid uint32) error {
 		return m.hooks.chown(f, int(uid))
 	}
 	return f.Chown(int(uid), int(uid))
+}
+
+// chownLazy gives the verified lazy.sock inode to uid (both ids).
+func (m *Manager) chownLazy(sock *LazySocket, uid uint32) error {
+	if m.hooks.chownLazy != nil {
+		return m.hooks.chownLazy(sock, int(uid))
+	}
+	return sock.Chown(int(uid), int(uid))
 }
 
 // privateDevices are the host rdevs of the package-fixed device nodes the

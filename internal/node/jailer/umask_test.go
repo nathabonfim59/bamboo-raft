@@ -54,7 +54,7 @@ func TestJailBuilderModesUnderUmask(t *testing.T) {
 		return
 	}
 	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestJailBuilderModesUnderUmask$", "-test.v", "-test.count=1")
-	cmd.Env = append(os.Environ(), jailerUmaskChildEnv+"=1")
+	cmd.Env = append(os.Environ(), jailerUmaskChildEnv+"=1", jailerRaceEnv)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("umask 0077 child: %v\n%s", err, out)

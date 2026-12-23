@@ -160,6 +160,11 @@ func (s *Service) Freeze(ctx context.Context, req *guestv1.FreezeRequest) (*gues
 	if st.frozen {
 		now := time.Now()
 		if now.Before(st.leaseEnd) {
+			// A suspend preparation's token must not reach a disk-snapshot
+			// caller, whose Thaw would undo the preparation.
+			if st.prepared {
+				return nil, status.Error(codes.FailedPrecondition, "the guest is prepared for a memory snapshot")
+			}
 			return st.leaseResponse(now), nil
 		}
 		// The watchdog may be queued behind this mutex, but an expired token
@@ -187,6 +192,7 @@ func (s *Service) Freeze(ctx context.Context, req *guestv1.FreezeRequest) (*gues
 	}
 	st.gen++
 	st.frozen = true
+	st.fsThawed = false
 	st.leaseToken = token
 	st.leaseEnd = time.Now().Add(lease)
 	st.thawFails = 0
@@ -236,14 +242,28 @@ func (st *freezerState) leaseResponse(now time.Time) *guestv1.FreezeResponse {
 	}
 }
 
-// thawLocked performs one thaw attempt and, on success, clears the lease.
-// Callers hold mu.
+// thawLocked undoes everything the lease holds, in reverse: the file system
+// freeze, then the cgroups PrepareSuspend froze. On success it clears the
+// lease. A failure leaves what is still frozen recorded, so a retry (Thaw or
+// the watchdog) picks up where this one stopped. Callers hold mu.
 func (st *freezerState) thawLocked() error {
-	if err := st.freezer.Thaw(); err != nil {
-		return err
+	if !st.fsThawed {
+		if err := st.freezer.Thaw(); err != nil {
+			return err
+		}
+		st.fsThawed = true
+	}
+	if len(st.cgFrozen) > 0 {
+		if err := st.cgroups.Thaw(st.cgFrozen); err != nil {
+			return err
+		}
+		st.cgFrozen = nil
 	}
 	st.gen++ // invalidate any watchdog callback still waiting on mu
 	st.frozen = false
+	st.fsThawed = false
+	st.prepared = false
+	st.kvmInUse = false
 	st.leaseToken = ""
 	st.thawFails = 0
 	st.stopWatchdogLocked()
@@ -279,19 +299,14 @@ func (st *freezerState) watchdogFire(gen uint64) {
 	if gen != st.gen || !st.frozen {
 		return
 	}
-	if err := st.freezer.Thaw(); err != nil {
+	fails := st.thawFails
+	if err := st.thawLocked(); err != nil {
 		st.thawFails++
 		st.armWatchdogLocked(st.watchdogRetry)
 		return
 	}
-	st.gen++
-	st.frozen = false
-	st.leaseToken = ""
-	fails := st.thawFails
-	st.thawFails = 0
-	st.stopWatchdogLocked()
 	// The filesystem is writable again, so logging cannot block on it.
-	st.log.Warn("freeze lease expired; watchdog thawed the guest filesystem", "failed_attempts", fails)
+	st.log.Warn("freeze lease expired; watchdog thawed the guest", "failed_attempts", fails)
 }
 
 // shutdown thaws the guest if frozen, retrying failed thaws on the
@@ -312,12 +327,7 @@ func (st *freezerState) shutdown(ctx context.Context) error {
 		return st.closeLocked()
 	}
 	for {
-		if err := st.freezer.Thaw(); err == nil {
-			st.gen++
-			st.frozen = false
-			st.leaseToken = ""
-			st.thawFails = 0
-			st.stopWatchdogLocked()
+		if err := st.thawLocked(); err == nil {
 			return st.closeLocked()
 		}
 		if ctx.Err() != nil {

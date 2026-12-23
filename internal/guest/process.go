@@ -94,6 +94,9 @@ const (
 	procReapBound      = 2 * time.Second
 )
 
+// errProcStateClosed is procStateDir's error once Shutdown closed it.
+var errProcStateClosed = errors.New("process state directory is closed")
+
 // errGroupUnproven reports a kill that sent its signals but cannot prove
 // the group ended; callers must not report success for it.
 var errGroupUnproven = errors.New("still has members after SIGKILL")
@@ -333,10 +336,24 @@ func (s *Service) StartProcess(ctx context.Context, req *guestv1.StartProcessReq
 			s.procMu.Unlock()
 			continue
 		}
+		if s.procStopping {
+			// The agent is stopping: nothing is created, the caller tries
+			// again against the next one.
+			s.procMu.Unlock()
+			return nil, status.Error(codes.Unavailable, "the guest agent is stopping")
+		}
 		s.procs[id] = p
 		s.procMu.Unlock()
 
-		err := s.registerProcess(id, req, p)
+		// A guest that hung serves requests their callers gave up on long
+		// ago: those must not start anything. The check follows the
+		// reservation, so whoever asks for the id meanwhile waits for it.
+		var err error
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			err = status.FromContextError(ctxErr).Err()
+		} else {
+			err = s.registerProcess(id, req, p)
+		}
 		p.startErr = err
 		close(p.ready)
 		p.mu.Lock()
@@ -414,6 +431,9 @@ func (s *Service) registerProcess(id uint32, req *guestv1.StartProcessRequest, p
 	// INTERNAL here rather than misreading its dead roots as a bad cwd.
 	base, err := s.procStateDir()
 	if err != nil {
+		if errors.Is(err, errProcStateClosed) {
+			return status.Error(codes.Unavailable, "the guest agent is stopping")
+		}
 		return status.Errorf(codes.Internal, "process state: %v", err)
 	}
 	wd, canonical, err := s.openWorkdir(req.GetCwd())
@@ -488,11 +508,14 @@ func (s *Service) registerProcess(id uint32, req *guestv1.StartProcessRequest, p
 	// The child chdirs through the pinned working-directory descriptor
 	// before execve (see Exec for why the original fd, never a dup).
 	cmd.Dir = "/proc/self/fd/" + strconv.Itoa(int(wd.Fd()))
-	cmd.Env = s.commandEnvList(req.GetEnv())
+	cmd.Env, err = s.commandEnvList(req.GetEnv())
+	if err != nil {
+		return err
+	}
 	cmd.Stdout, cmd.Stderr = outLog, errLog
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Credential: cred}
+	cmd.SysProcAttr = s.commandAttr(&syscall.SysProcAttr{Setsid: true, Credential: cred})
 	if err := cmd.Start(); err != nil {
-		return status.Errorf(codes.Internal, "start: %v", err)
+		return startError(err)
 	}
 	p.mu.Lock()
 	p.cmd = cmd
@@ -661,15 +684,9 @@ func (s *Service) superviseProc(p *detachedProc, start time.Time) {
 	pgid := p.pgid
 	// The group's last live member ends the process. Emptiness must be
 	// observed repeatedly before it counts: one scan that misses a member
-	// (a /proc read racing an exec, say) must never end ownership early.
-	for empty := 0; empty < procEmptyConfirmations; {
-		if s.scanGroup(pgid, false) {
-			empty = 0
-		} else {
-			empty++
-		}
-		time.Sleep(procGroupPoll)
-	}
+	// (a /proc read racing an exec, say) must never end ownership early. The
+	// scans are shared by every supervisor (groupwatch.go).
+	s.waitGroupEnded(pgid)
 	p.sigMu.Lock()
 	p.cmd.Wait() // reap the leader zombie: ownership ends here
 	exit := procExitRecord(p.cmd, start)
@@ -982,7 +999,7 @@ func (s *Service) procStateDir() (*os.File, error) {
 		return s.procDir, nil
 	}
 	if s.procDirClosed {
-		return nil, errors.New("process state directory is closed")
+		return nil, errProcStateClosed
 	}
 	anchor, err := s.homeRoot.Open(".")
 	if err != nil {

@@ -53,7 +53,7 @@ func (s *generationCompatStore) ListGenerations(ctx context.Context, _ db.Genera
 	return s.rows, nil, nil
 }
 
-func (s *generationCompatStore) LatestGeneration(ctx context.Context, _ uuid.UUID, _ string) (db.Generation, bool, error) {
+func (s *generationCompatStore) LatestVisibleGeneration(ctx context.Context, _ uuid.UUID, _ string) (db.Generation, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return db.Generation{}, false, err
 	}

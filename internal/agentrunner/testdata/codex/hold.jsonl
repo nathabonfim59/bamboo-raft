@@ -1,0 +1,8 @@
+# hand-written: a turn that never ends by itself.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_i","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_i","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_i","turn":{"id":"turn_i","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_i","text":""},"threadId":"thr_i","turnId":"turn_i"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_i","turnId":"turn_i","itemId":"msg_i","delta":"Stuck"}}
+#hold

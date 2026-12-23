@@ -68,24 +68,35 @@ func TestProbeLocalVsockCIDClosesDescriptors(t *testing.T) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	before := openFDCount(t)
+	before := openFDCount(t, path)
 	for range 50 {
 		if _, err := probeLocalVsockCID(t.Context(), path); !errors.Is(err, syscall.ENOTTY) {
 			t.Fatalf("probe error = %v; want ENOTTY", err)
 		}
 	}
-	if after := openFDCount(t); after > before {
+	if after := openFDCount(t, path); after > before {
 		t.Fatalf("probe leaked descriptors: %d -> %d", before, after)
 	}
 }
 
-func openFDCount(t *testing.T) int {
+// openFDCount counts the process's descriptors that refer to target. It does
+// not count the whole process: other tests open and close descriptors at the
+// same time.
+func openFDCount(t *testing.T, target string) int {
 	t.Helper()
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
 		t.Fatalf("read /proc/self/fd: %v", err)
 	}
-	return len(entries)
+	n := 0
+	for _, e := range entries {
+		// A descriptor that closes between the listing and here, or the
+		// directory's own, has no link to read.
+		if link, err := os.Readlink("/proc/self/fd/" + e.Name()); err == nil && link == target {
+			n++
+		}
+	}
+	return n
 }
 
 func TestStartupLocalCID(t *testing.T) {

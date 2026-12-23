@@ -340,7 +340,7 @@ func TestStorePinLaunchCanceledChangesNothing(t *testing.T) {
 		pins.Close()
 		t.Fatalf("PinLaunch = %v, want Canceled", err)
 	}
-	if err := s.WriteJailedLaunchIntent(ctx, storageJailID, uuid.NewV7().String(), strings.Repeat("ab", 32)); !errors.Is(err, context.Canceled) {
+	if err := s.WriteJailedLaunchIntent(ctx, storageJailID, uuid.NewV7().String(), strings.Repeat("ab", 32), ""); !errors.Is(err, context.Canceled) {
 		t.Fatalf("WriteJailedLaunchIntent = %v, want Canceled", err)
 	}
 	if f, err := s.OpenVMEntry(ctx, storageJailID, diskName, os.O_RDONLY); !errors.Is(err, context.Canceled) {
@@ -456,7 +456,7 @@ func TestStoreWriteJailedLaunchIntent(t *testing.T) {
 	s, _ := storageJailFixture(t, nil, nil)
 	attempt := uuid.NewV7().String()
 	sha := strings.Repeat("ab", 32)
-	if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, attempt, sha); err != nil {
+	if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, attempt, sha, ""); err != nil {
 		t.Fatal(err)
 	}
 	meta, err := s.ReadVM(storageJailID)
@@ -467,7 +467,7 @@ func TestStoreWriteJailedLaunchIntent(t *testing.T) {
 		t.Fatalf("intent = %+v", meta.QEMU)
 	}
 	for _, bad := range [][2]string{{"", sha}, {"not-a-uuid", sha}, {strings.ToUpper(attempt), sha}, {attempt, "short"}, {attempt, strings.Repeat("AB", 32)}} {
-		if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, bad[0], bad[1]); err == nil {
+		if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, bad[0], bad[1], ""); err == nil {
 			t.Fatalf("WriteJailedLaunchIntent(%q, %q) accepted", bad[0], bad[1])
 		}
 	}
@@ -489,7 +489,7 @@ func TestStoreWriteJailedLaunchIntentFaults(t *testing.T) {
 	}
 	faults.mu.Unlock()
 	attempt := uuid.NewV7().String()
-	if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, attempt, strings.Repeat("ab", 32)); !errors.Is(err, injected) {
+	if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, attempt, strings.Repeat("ab", 32), ""); !errors.Is(err, injected) {
 		t.Fatalf("intent = %v", err)
 	}
 	if meta, _ := s.ReadVM(storageJailID); meta.QEMU != nil {
@@ -503,7 +503,7 @@ func TestStoreWriteJailedLaunchIntentFaults(t *testing.T) {
 		return nil
 	}
 	faults.mu.Unlock()
-	if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, attempt, strings.Repeat("ab", 32)); !errors.Is(err, ErrManifestDurabilityUnknown) {
+	if err := s.WriteJailedLaunchIntent(t.Context(), storageJailID, attempt, strings.Repeat("ab", 32), ""); !errors.Is(err, ErrManifestDurabilityUnknown) {
 		t.Fatalf("intent after an uncertain sync = %v, want ErrManifestDurabilityUnknown", err)
 	}
 	if meta, _ := s.ReadVM(storageJailID); meta.QEMU == nil || meta.QEMU.JailAttempt != attempt {

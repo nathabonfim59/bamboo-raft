@@ -22,6 +22,7 @@ func TestSpecOperations(t *testing.T) {
 		"update", "stop", "getStop", "resume", "fork",
 		"readFile", "writeFile", "deleteFile", "listFiles", "getFileInfo",
 		"createFolder", "moveFile", "setFilePermissions", "createDownloadUrl",
+		"searchFiles", "findInFiles", "replaceInFiles",
 		"sshKey",
 	} {
 		if _, ok := subset.Operation(operationID); !ok {
@@ -73,8 +74,32 @@ func TestFileDownloadAndSSHRouteConstantsMatchSubset(t *testing.T) {
 		{http.MethodPost, api.FilesFolderPath},
 		{http.MethodPost, api.FilesMovePath},
 		{http.MethodPost, api.FilesPermissionsPath},
+		{http.MethodGet, api.FilesSearchPath},
+		{http.MethodGet, api.FilesFindPath},
+		{http.MethodPost, api.FilesReplacePath},
 		{http.MethodPost, api.DownloadsPath},
 		{http.MethodPost, api.PathSandboxSSHKey},
+	}
+	for _, route := range routes {
+		if !subset.HasOperation(route.method, route.path) {
+			t.Errorf("%s %s is registered but absent from api/bbraft-v1.yaml", route.method, route.path)
+		}
+	}
+}
+
+// TestAPIKeyRouteConstantsMatchSubset keeps the API key route constants
+// identical to the v1 API document.
+func TestAPIKeyRouteConstantsMatchSubset(t *testing.T) {
+	subset := Load(t)
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, api.PathAPIKeys},
+		{http.MethodPost, api.PathAPIKeysScoped},
+		{http.MethodDelete, api.PathAPIKey},
+		{http.MethodPost, api.PathAPIKeyRotate},
+		{http.MethodGet, api.PathAPIKeyUsage},
 	}
 	for _, route := range routes {
 		if !subset.HasOperation(route.method, route.path) {
@@ -117,6 +142,9 @@ func TestSubsetSpecAcceptsOurFixtures(t *testing.T) {
 		{"folder-created.json", "createFolder", http.StatusOK, jsonMediaType},
 		{"file-moved.json", "moveFile", http.StatusOK, jsonMediaType},
 		{"file-permissions-set.json", "setFilePermissions", http.StatusOK, jsonMediaType},
+		{"file-search.json", "searchFiles", http.StatusOK, jsonMediaType},
+		{"file-find.json", "findInFiles", http.StatusOK, jsonMediaType},
+		{"file-replaced.json", "replaceInFiles", http.StatusOK, jsonMediaType},
 		{"error-machine-not-running.json", "readFile", http.StatusConflict, jsonMediaType},
 		{"sandbox-stopping.json", "stop", http.StatusAccepted, jsonMediaType},
 		{"sandbox-stopped.json", "stop", http.StatusOK, jsonMediaType},

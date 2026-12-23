@@ -82,7 +82,7 @@ func prepareVM(t *testing.T, dataDir, imageDir, id string, cid uint32, pid int) 
 	if err := store.CreateVM(t.Context(), meta, img); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.WriteLaunchIntent(id); err != nil {
+	if err := store.WriteLaunchIntent(id, ""); err != nil {
 		t.Fatal(err)
 	}
 	if pid != 0 {

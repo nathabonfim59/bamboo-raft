@@ -1,0 +1,20 @@
+# hand-written: three steers. steer-1 ("again") is never echoed: a user message of the turn repeats its text before it was sent, one of another turn after. steer-2 is echoed by its clientId, steer-3 by text alone (clientId null, as M0 recorded), after steer-1's missing echo.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_e","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_e","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_e","turn":{"id":"turn_e","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_e1","clientId":null,"content":[{"type":"text","text":"first","text_elements":[]}]},"threadId":"thr_e","turnId":"turn_e"}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_e2","clientId":null,"content":[{"type":"text","text":"again","text_elements":[]}]},"threadId":"thr_e","turnId":"turn_e"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_e1","text":""},"threadId":"thr_e","turnId":"turn_e"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_e","turnId":"turn_e","itemId":"msg_e1","delta":"Ready"}}
+{"id":4,"result":{"turnId":"turn_e"}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_e3","clientId":null,"content":[{"type":"text","text":"again","text_elements":[]}]},"threadId":"thr_e","turnId":"turn_other"}}
+{"id":5,"result":{"turnId":"turn_e"}}
+#echo-steer
+{"id":6,"result":{"turnId":"turn_e"}}
+#echo-steer-noid
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_e1","text":"Ready"},"threadId":"thr_e","turnId":"turn_e"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_e2","text":""},"threadId":"thr_e","turnId":"turn_e"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_e","turnId":"turn_e","itemId":"msg_e2","delta":"Done"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_e2","text":"Done"},"threadId":"thr_e","turnId":"turn_e"}}
+{"method":"turn/completed","params":{"threadId":"thr_e","turn":{"id":"turn_e","items":[],"status":"completed","error":null}}}

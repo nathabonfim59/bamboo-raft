@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"maps"
+	"net"
 	"net/netip"
 	"path/filepath"
 	"reflect"
@@ -16,6 +17,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/nathabonfim59/bamboo-raft/internal/node"
 	nodenet "github.com/nathabonfim59/bamboo-raft/internal/node/net"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodelink"
 )
@@ -40,10 +42,20 @@ type fakeNetwork struct {
 	unexpectedOps []string
 }
 
-func (n *fakeNetwork) Setup(context.Context, string) (*nodenet.Lease, error) {
+func (n *fakeNetwork) Setup(context.Context, string, bool) (*nodenet.Lease, error) {
 	n.setupCalls++
 	n.unexpectedOps = append(n.unexpectedOps, "Setup")
 	return nil, errors.New("test: command startup must not call Setup")
+}
+
+func (n *fakeNetwork) IngressHeld(string) bool {
+	n.unexpectedOps = append(n.unexpectedOps, "IngressHeld")
+	return false
+}
+
+func (n *fakeNetwork) OpenIngress(context.Context, string) error {
+	n.unexpectedOps = append(n.unexpectedOps, "OpenIngress")
+	return errors.New("test: command startup must not call OpenIngress")
 }
 
 func (n *fakeNetwork) Release(context.Context, string) error {
@@ -57,6 +69,26 @@ func (n *fakeNetwork) SSHEndpoint(string) (netip.AddrPort, bool) {
 	return netip.AddrPort{}, false
 }
 
+func (n *fakeNetwork) DialGuest(context.Context, string, uint32) (net.Conn, error) {
+	n.unexpectedOps = append(n.unexpectedOps, "DialGuest")
+	return nil, errors.New("test: command startup must not call DialGuest")
+}
+
+func (n *fakeNetwork) RawIngress() (netip.Addr, bool) {
+	n.unexpectedOps = append(n.unexpectedOps, "RawIngress")
+	return netip.Addr{}, false
+}
+
+func (n *fakeNetwork) Publish(context.Context, string, uint16, string) (nodenet.Publication, error) {
+	n.unexpectedOps = append(n.unexpectedOps, "Publish")
+	return nodenet.Publication{}, errors.New("test: command startup must not call Publish")
+}
+
+func (n *fakeNetwork) Unpublish(context.Context, string, uint16, string) error {
+	n.unexpectedOps = append(n.unexpectedOps, "Unpublish")
+	return errors.New("test: command startup must not call Unpublish")
+}
+
 func (n *fakeNetwork) Allocations() []nodenet.Allocation {
 	n.unexpectedOps = append(n.unexpectedOps, "Allocations")
 	return nil
@@ -66,6 +98,11 @@ func (n *fakeNetwork) Reconcile(context.Context, []string) (nodenet.ReconcileRep
 	n.reconcileCall++
 	n.unexpectedOps = append(n.unexpectedOps, "Reconcile")
 	return nodenet.ReconcileReport{}, errors.New("test: command startup must not call Reconcile")
+}
+
+func (n *fakeNetwork) Leftovers(context.Context, string) (int, error) {
+	n.unexpectedOps = append(n.unexpectedOps, "Leftovers")
+	return 0, errors.New("test: command startup must not call Leftovers")
 }
 
 func (n *fakeNetwork) CheckHost(context.Context) error {
@@ -216,6 +253,7 @@ func TestRunTapNetworkWiring(t *testing.T) {
 				IngressIface: "eth0",
 				SSHPorts:     nodenet.PortRange{Min: 22000, Max: 22999},
 				StateDir:     filepath.Join(defaultDataDir, networkStateDirName),
+				PortMark:     node.DefaultPortMark,
 			}
 			if s.networkCalls != 1 {
 				t.Fatalf("factory calls = %d, want 1", s.networkCalls)

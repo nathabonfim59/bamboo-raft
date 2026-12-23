@@ -1,0 +1,75 @@
+# Every refusal comes from this read-only task, before anything changes.
+- name: Check each swap entry
+  bbraft_swap:
+    state: "{{ swap_encrypt | bool | ternary('encrypted', 'plain') }}"
+    priority: "{{ swap_priority }}"
+    reserve_mib: "{{ swap_reserve_mib }}"
+    with_running_vms: "{{ swap_convert_with_running_vms | bool }}"
+    check_only: true
+  register: swap_check
+  changed_when: false
+
+- name: Swap left as it is because VMs run on this host
+  ansible.builtin.debug:
+    msg: >-
+      NOT {{ 'ENCRYPTED' if swap_encrypt | bool else 'TURNED BACK TO PLAIN SWAP' }}:
+      {{ swap_check.todo | join(', ') }}. {{ swap_check.skipped_for_vms }} VMs run on this host, so its swap was
+      left as it is. Run the role again when the node is empty, or now with
+      -e swap_convert_with_running_vms=true (swapoff brings every swapped page back into RAM first).
+  when: swap_check.skipped_for_vms > 0
+
+- name: Look for systemd's crypttab support
+  ansible.builtin.stat:
+    path: /usr/lib/systemd/system-generators/systemd-cryptsetup-generator
+  register: swap_generator
+
+# Debian 13 has it in a package of its own. Its recommended packages would add
+# disk unlocking to the initramfs, which swap doesn't need.
+- name: Install systemd's crypttab support
+  ansible.builtin.apt:
+    name: systemd-cryptsetup
+    state: present
+    install_recommends: false
+    update_cache: true
+    cache_valid_time: 3600
+  when:
+    - swap_encrypt | bool
+    - swap_check.todo | length > 0
+    - swap_check.skipped_for_vms == 0
+    - not swap_generator.stat.exists
+
+- name: "{{ 'Encrypt swap' if swap_encrypt | bool else 'Turn encrypted swap back to plain swap' }}"
+  bbraft_swap:
+    state: "{{ swap_encrypt | bool | ternary('encrypted', 'plain') }}"
+    priority: "{{ swap_priority }}"
+    reserve_mib: "{{ swap_reserve_mib }}"
+    with_running_vms: "{{ swap_convert_with_running_vms | bool }}"
+  register: swap_result
+
+- name: Copies of the old files
+  ansible.builtin.debug:
+    msg: >-
+      fstab and crypttab as they were: {{ swap_result.copies | join(', ') }}. The first run of this role after
+      the host has started with the new swap removes them.
+  when: swap_result.copies | length > 0
+
+# A random key cannot open a hibernation image, and an initramfs that looks for
+# one waits for a swap disk that is missing.
+- name: Look for initramfs-tools
+  ansible.builtin.stat:
+    path: /etc/initramfs-tools/conf.d
+  register: swap_initramfs
+
+- name: No resume from hibernation
+  ansible.builtin.copy:
+    dest: /etc/initramfs-tools/conf.d/resume
+    content: "RESUME=none\n"
+    owner: root
+    group: root
+    mode: "0644"
+  when:
+    - swap_encrypt | bool
+    - swap_result.swaps | length > 0
+    - swap_result.skipped_for_vms == 0
+    - swap_initramfs.stat.exists
+  notify: Rebuild the initramfs

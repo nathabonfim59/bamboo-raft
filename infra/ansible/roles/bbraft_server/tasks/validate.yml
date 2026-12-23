@@ -39,7 +39,7 @@
   ansible.builtin.assert:
     that:
       - bbraft_server_roles is string
-      - bbraft_server_roles is match('^(all|(api|lifecycle|nodehub)(,(api|lifecycle|nodehub))*)$')
+      - bbraft_server_roles is match('^(all|(api|lifecycle|nodehub|edge|webhooks|logs)(,(api|lifecycle|nodehub|edge|webhooks|logs))*)$')
       - (bbraft_server_roles.split(',') | map('trim') | list | unique | length) == (bbraft_server_roles.split(',') | length)
       - bbraft_server_user is match('^[a-z_][a-z0-9_-]*$')
       - bbraft_server_group is match('^[a-z_][a-z0-9_-]*$')
@@ -61,11 +61,20 @@
         (bbraft_server_disk_low_percent | bbraft_nonnegative_int) == 0 or
         ((bbraft_server_disk_low_percent | bbraft_nonnegative_int) >= 1 and
         (bbraft_server_disk_low_percent | bbraft_nonnegative_int) <= 90)
+      - (bbraft_server_lifecycle_rebalance | string | lower) in ['true', 'false']
+      - (bbraft_server_lifecycle_memory_snapshots | string | lower) in ['true', 'false']
+      - bbraft_server_lifecycle_memory_expiry | string is match('^(?=.)([0-9]+h)?([0-9]+m)?([0-9]+s)?$')
+      - bbraft_server_lifecycle_memory_expiry | string is not match('^(0+[hms])+$')
     fail_msg: >-
-      roles must be all or a comma-separated subset of api,lifecycle,nodehub
+      roles must be all or a comma-separated subset of
+      api,lifecycle,nodehub,edge,webhooks,logs
       without duplicates; user/group/service/key prefix must be plain names;
       every interval must be at least 1; node loss is 0 or at least 60
-      seconds; data retention is 0 or more; disk pressure is 0 or 1-90 percent
+      seconds; data retention is 0 or more; disk pressure is 0 or 1-90 percent;
+      bbraft_server_lifecycle_rebalance is true or false;
+      bbraft_server_lifecycle_memory_snapshots is true or false;
+      bbraft_server_lifecycle_memory_expiry is a duration longer than zero
+      such as 72h or 1h30m
     quiet: true
 
 - name: Normalize numeric settings to validated integers
@@ -79,6 +88,16 @@
     bbraft_server_node_lost_seconds_int: "{{ bbraft_server_node_lost_seconds | bbraft_nonnegative_int }}"
     bbraft_server_data_retention_seconds_int: "{{ bbraft_server_data_retention_seconds | bbraft_nonnegative_int }}"
     bbraft_server_disk_low_percent_int: "{{ bbraft_server_disk_low_percent | bbraft_nonnegative_int }}"
+
+# Commands, logs role, setup timeout, telemetry and the memory limits.
+- name: Import the command, logs, telemetry and memory checks
+  ansible.builtin.import_tasks: validate-budget.yml
+
+- name: Import the log sink checks
+  ansible.builtin.import_tasks: validate-logsink.yml
+
+- name: Import the warm pool checks
+  ansible.builtin.import_tasks: validate-pool.yml
 
 - name: Work out which credential files the selected roles need
   ansible.builtin.set_fact:
@@ -269,6 +288,12 @@
     quiet: true
   no_log: true
   when: bbraft_server_node_tokens | length > 0
+
+# Edge, webhooks, quota and rate limit settings. Mirrors
+# internal/server/config: names and addresses are checked whenever set, the
+# certificate source only when this host runs the edge.
+- name: Import the edge, webhooks, quota and rate limit checks
+  ansible.builtin.import_tasks: validate-edge.yml
 
 # The object store is optional. When enabled, every value comes from the
 # inventory and the secret is written alone to its own file. The assertion is

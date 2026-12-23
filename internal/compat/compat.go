@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/getkin/kin-openapi/openapi3"
@@ -64,7 +65,8 @@ type indexedOperation struct {
 	op   *openapi3.Operation
 }
 
-// Validator validates recorded HTTP responses against one OpenAPI document.
+// Validator validates recorded HTTP responses against one OpenAPI document. It
+// is safe for concurrent use: nothing changes it after loading.
 type Validator struct {
 	ctx  context.Context
 	doc  *openapi3.T
@@ -90,10 +92,21 @@ func Load(t testing.TB) *Validator {
 	return LoadFile(t, filepath.Join(Root(t), SpecPath))
 }
 
-// LoadFile opens an OpenAPI document, such as api/bbraft-ext.yaml.
+// validators holds one func() (*Validator, error) per path. Parsing a document
+// takes longer than most tests and a Validator never changes, so a test
+// process does it once.
+var validators sync.Map
+
+// LoadFile opens an OpenAPI document, such as api/bbraft-ext.yaml. The file is
+// read once per process: a later change to it is not seen.
 func LoadFile(t testing.TB, path string) *Validator {
 	t.Helper()
-	validator, err := load(t.Context(), path)
+	once, _ := validators.LoadOrStore(path, sync.OnceValues(func() (*Validator, error) {
+		// The validator outlives the test that happens to come first, so it
+		// must not keep that test's context.
+		return load(context.Background(), path)
+	}))
+	validator, err := once.(func() (*Validator, error))()
 	if err != nil {
 		t.Fatalf("compat: %v", err)
 	}
@@ -192,6 +205,53 @@ type undocumentedError struct {
 	RequireRetryAfterSeconds bool
 }
 
+// forkErrorResponses is the fork's approved error table. The fork from a named
+// snapshot (api/bbraft-ext.yaml, bbraftForkSnapshot) is the same fork behind
+// another path, so both operations name it.
+var forkErrorResponses = map[int]undocumentedError{
+	// The pinned fork table declares 400/401/404/409/503. A fork body
+	// can be malformed or name an unsupported environment (same codes as
+	// create) and the operation takes no query parameters.
+	http.StatusBadRequest: {Codes: []string{
+		"invalid_json",
+		"invalid_env",
+		"invalid_query",
+		"unknown_environment",
+		"ttl_limit_exceeded",
+	}},
+	http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired"}},
+	http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached"}},
+	// A source whose pinned generation vanished between the read and the
+	// admission transaction is a missing snapshot, not a missing
+	// sandbox.
+	http.StatusNotFound: {Codes: []string{
+		"not_found",
+		"snapshot_not_found",
+	}},
+	// Every fork conflict: the source's state and flags, a too-small
+	// type, a vanished snapshot and the two idempotency refusals.
+	http.StatusConflict: {Codes: []string{
+		"conflict",
+		"fork_failed",
+		"idempotency_in_progress",
+		"idempotency_key_reused",
+		"monitoring_off_for_account",
+		"sandbox_resuming",
+		"sandbox_stopping",
+		"snapshot_data_expired",
+		"snapshots_disabled",
+		"snapshots_off_for_account",
+		"type_too_small",
+	}},
+	http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	// A queued fork that finds no room is out of capacity; failFast
+	// answers no_ready_machine. Both carry the retry hint.
+	http.StatusServiceUnavailable: {
+		Codes:                    []string{"no_ready_machine", "out_of_capacity"},
+		RequireRetryAfterSeconds: true,
+	},
+}
+
 // undocumentedErrorResponses is the narrow, explicit error-code matrix for
 // error statuses whose codes the document's generic ErrorEnvelope does not
 // pin down. It is keyed by operationId and HTTP status. When an entry exists
@@ -207,6 +267,9 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	"me": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
+	"limits": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
 	"sandboxes": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
@@ -217,9 +280,17 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 			"invalid_name",
 			"invalid_query",
 			"unknown_environment",
+			"invalid_files",
+			"invalid_setup_script",
 			"count_requires_from",
 			"count_with_fail_fast",
+			"invalid_hosted_ports",
+			"count_with_hosted_ports",
+			"fail_fast_with_hosted_ports",
+			"ttl_limit_exceeded",
 		}},
+		http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired"}},
+		http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached"}},
 		// Approved by the orchestrator: a create-from whose saved snapshot
 		// is missing, foreign, not ready or has an unknown legacy disk.
 		http.StatusNotFound:            {Codes: []string{"snapshot_not_found"}},
@@ -235,6 +306,11 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	},
 	"stop": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		// Other work held the sandbox's lock for too long; nothing changed.
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
 	},
 	"getStop": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
@@ -249,7 +325,10 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 			"invalid_json",
 			"invalid_env",
 			"unknown_environment",
+			"ttl_limit_exceeded",
 		}},
+		http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired"}},
+		http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached"}},
 		// Every resume conflict, snapshots_disabled included (a stopped
 		// sandbox created with snapshots off has no disk).
 		http.StatusConflict: {Codes: []string{
@@ -266,50 +345,41 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 			"resume_failed",
 		}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
-	},
-	"fork": {
-		// The pinned fork table declares 400/401/404/409/503. A fork body
-		// can be malformed or name an unsupported environment (same codes as
-		// create) and the operation takes no query parameters.
-		http.StatusBadRequest: {Codes: []string{
-			"invalid_json",
-			"invalid_env",
-			"invalid_query",
-			"unknown_environment",
-		}},
-		// A source whose pinned generation vanished between the read and the
-		// admission transaction is a missing snapshot, not a missing
-		// sandbox.
-		http.StatusNotFound: {Codes: []string{
-			"not_found",
-			"snapshot_not_found",
-		}},
-		// Every fork conflict: the source's state and flags, a too-small
-		// type, a vanished snapshot and the two idempotency refusals.
-		http.StatusConflict: {Codes: []string{
-			"conflict",
-			"fork_failed",
-			"idempotency_in_progress",
-			"idempotency_key_reused",
-			"sandbox_resuming",
-			"sandbox_stopping",
-			"snapshot_data_expired",
-			"snapshots_disabled",
-			"type_too_small",
-		}},
-		http.StatusInternalServerError: {Codes: []string{"http_500"}},
-		// A queued fork that finds no room is out of capacity; failFast
-		// answers no_ready_machine. Both carry the retry hint.
+		// No room right now, or other work held the sandbox's lock for too
+		// long; nothing changed either way.
 		http.StatusServiceUnavailable: {
-			Codes:                    []string{"no_ready_machine", "out_of_capacity"},
+			Codes:                    []string{"no_ready_machine", "sandbox_busy"},
 			RequireRetryAfterSeconds: true,
 		},
 	},
+	"fork":               forkErrorResponses,
+	"bbraftForkSnapshot": forkErrorResponses,
 	"deleteSandbox": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		// Other work held the sandbox's lock for too long; nothing changed.
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
 	},
 	"getDeletionOperation": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// Snapshot deletions (P18): the header refusal is 409 conflict, as for
+	// deleteSandbox; other work holding the sandbox's lock is the busy 503.
+	"deleteSnapshot": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
+	},
+	"deleteSandboxSnapshots": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
 	},
 	"command": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
@@ -341,6 +411,17 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 		http.StatusBadGateway:          {Codes: []string{"sandbox_direct_failed"}},
 	},
+	// The three command-history operations (Phase 4): a sandbox with
+	// monitoring off answers 409 monitoring_off before anything is read, a
+	// query outside the pin's limits is 400 invalid_query, and a read of the
+	// store that fails is the standing 500.
+	"commandHistory": historyErrorResponses,
+	"getCommand":     historyErrorResponses,
+	"commandLogs":    historyLogsErrorResponses,
+	// The process list: the pin lists 200/401/404; a sandbox with monitoring
+	// off answers 409 monitoring_off before anything is read, and a read of
+	// the store that fails is the standing 500.
+	"processes": processesErrorResponses,
 	// The eight core file operations share one approved response table. The
 	// pinned tables list only 200/400 (plus 413 for reads and writes); the
 	// shared Unauthorized/NotFound/Conflict responses and the standing
@@ -353,6 +434,14 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	"createFolder":       fileErrorResponses,
 	"moveFile":           fileErrorResponses,
 	"setFilePermissions": fileErrorResponses,
+	// Search, find and replace (Phase 7) take the same table. Their 400
+	// codes are invalid_path (a path that is not a directory, or a symlink
+	// at it or on the way), invalid_query (a missing, empty, over-long or
+	// malformed pattern, glob or regex) and, for replace, invalid_json; the
+	// spec declares the 400 itself.
+	"searchFiles":    fileErrorResponses,
+	"findInFiles":    fileErrorResponses,
+	"replaceInFiles": fileErrorResponses,
 	"createDownloadUrl": {
 		// The pinned table declares 400/401/404/409. Issuance never contacts
 		// a node, so it has no approved 502 and never emits 503; only the
@@ -380,12 +469,43 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"saveSavedSnapshot": {
+		// The saved snapshot cap of the account's quota profile.
+		http.StatusTooManyRequests:     {Codes: []string{"limit_reached"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"getSavedSnapshot": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"deleteSavedSnapshot": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The named-snapshot operations are the saved-snapshot ones under another
+	// path and type, so each has its twin's table.
+	"listNamedSnapshots": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"saveNamedSnapshot": {
+		http.StatusTooManyRequests:     {Codes: []string{"limit_reached"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"getNamedSnapshot": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteNamedSnapshot": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"getCallerAddress": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The v1 list and removal of hosted ports. A port outside 1 to 65535 is
+	// 400 invalid_port; a sandbox that is not the caller's is 404 not_found
+	// and a port not hosted is 404 port_not_hosted.
+	"listHostedPorts": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"unhostPort": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_port"}},
+		http.StatusNotFound:            {Codes: []string{"not_found", "port_not_hosted"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"recover": {
@@ -400,6 +520,40 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
+	"hostPort": {
+		http.StatusBadRequest: {Codes: []string{"invalid_json", "invalid_hosted_ports"}},
+		// A server without an edge domain cannot host.
+		http.StatusConflict:            {Codes: []string{"hosting_disabled"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"desktop": {
+		http.StatusBadRequest: {Codes: []string{"invalid_json", "invalid_query"}},
+		// The state gate is sandbox_not_ready; a server without an edge
+		// domain answers hosting_disabled; a node or image without a
+		// desktop answers desktop_unavailable.
+		http.StatusConflict: {Codes: []string{
+			"sandbox_not_ready",
+			"hosting_disabled",
+			"desktop_unavailable",
+		}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		// Info, EnsureDesktop and the client factory are idempotent calls;
+		// their failures are the retryable direct-failure 502.
+		http.StatusBadGateway: {Codes: []string{"sandbox_direct_failed"}},
+	},
+	// The browser-only view extension: the desktop's gates, plus a node
+	// without the view and a profile directory it refuses.
+	"bbraftBrowser": {
+		http.StatusBadRequest: {Codes: []string{"invalid_json", "invalid_query", "invalid_chrome_profile_dir"}},
+		http.StatusConflict: {Codes: []string{
+			"sandbox_not_ready",
+			"hosting_disabled",
+			"desktop_unavailable",
+			"browser_view_unsupported",
+		}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusBadGateway:          {Codes: []string{"sandbox_direct_failed"}},
+	},
 	"listSnapshots": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
@@ -409,6 +563,410 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	"getLatestSandboxSnapshot": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
+	"listWebhooks": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"createWebhook": {
+		http.StatusBadRequest: {Codes: []string{"invalid_json", "invalid_name", "invalid_url", "invalid_events"}},
+		// A URL already registered, or one webhook more than an account
+		// can have.
+		http.StatusConflict:            {Codes: []string{"conflict", "limit_reached"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"getWebhook": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"updateWebhook": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name", "invalid_url", "invalid_events"}},
+		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteWebhook": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"rotateWebhookSigningSecret": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The API keys. 403 is the key's own refusals (an action it lacks, an
+	// expiry or a sandbox or environment past the key making it, an org key);
+	// 409 is a rotate of an expired key.
+	"apiKeys": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusForbidden:           {Codes: []string{"api_key_org_forbidden"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"createScopedApiKey": {
+		http.StatusBadRequest: {Codes: []string{"invalid_json", "invalid_name"}},
+		http.StatusForbidden: {Codes: []string{
+			"api_key_action_forbidden", "api_key_sandbox_forbidden", "api_key_org_forbidden",
+		}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"revokeApiKey": {
+		http.StatusForbidden: {Codes: []string{
+			"api_key_action_forbidden", "api_key_sandbox_forbidden", "api_key_org_forbidden",
+		}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"rotateApiKey": {
+		http.StatusForbidden: {Codes: []string{
+			"api_key_action_forbidden", "api_key_sandbox_forbidden", "api_key_org_forbidden",
+		}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"api_key_expired", "conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"apiKeyUsage": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusForbidden:           {Codes: []string{"api_key_org_forbidden"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"events": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The event stream: a query as GET /events reads it. A stream over the
+	// per-account or per-instance limit is 429 rate_limited; the document
+	// lists the status, and the matrix approves its code.
+	"eventsStream": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusTooManyRequests:     {Codes: []string{"rate_limited"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The agents (Phase 6). A prompt on a stopping sandbox is 409
+	// sandbox_stopping, on a stopped one 400 machine_not_running; new with
+	// conversationId, an unknown provider or a broken limit is 400
+	// invalid_request.
+	"prompt": {
+		http.StatusBadRequest: {Codes: []string{
+			"invalid_json", "invalid_request", "machine_not_running",
+			"invalid_speed", "fast_mode_not_supported", "ultrafast_not_supported",
+		}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"sandbox_stopping", "provider_not_configured"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The model catalog, the agents' activity and the account's agent
+	// defaults (Phase 6). A tier the model's catalog entry lacks is 400
+	// fast_mode_not_supported on a saved fast choice too.
+	"providerModels": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"agentActivity": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"bbraftGetAgentSettings": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"bbraftPutAgentSettings": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_request", "fast_mode_not_supported"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"promptRunStatus": {
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"conversations": {
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// Every steer refusal is 409 no_running_turn with details.reason.
+	"steer": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_request", "invalid_query"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"no_running_turn"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"interrupt": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_query"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The account's OpenTelemetry export. 403 is a call from inside a sandbox.
+	"getTelemetry": {
+		http.StatusForbidden:           {Codes: []string{"forbidden", "api_key_expired"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"setTelemetry": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_url"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden", "api_key_expired"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
+	},
+	"deleteTelemetry": {
+		http.StatusForbidden:           {Codes: []string{"forbidden", "api_key_expired"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
+	},
+	// The account's data retention. 403 is a call from inside a sandbox; 409
+	// conflict is a missing or wrong confirmation phrase; 400 a body that is
+	// not exactly one setting.
+	"getDataRetention": {
+		http.StatusForbidden:           {Codes: []string{"forbidden", "api_key_expired"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"updateDataRetention": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden", "api_key_expired"}},
+		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
+	},
+	// Environments, secrets and repository selection (api/bbraft-v1.yaml).
+	// A request that names a foreign or unknown environment, repository,
+	// variable or file is not_found.
+	"environments": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"createEnvironment": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name"}},
+		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"updateEnvironment": {
+		http.StatusBadRequest: {Codes: []string{
+			"invalid_json", "invalid_name", "invalid_environment", "invalid_access", "ai_proxy_off",
+		}},
+		// credential_profile_not_found: a credentialProfileId that names no
+		// credential profile of the account.
+		http.StatusNotFound:            {Codes: []string{"not_found", "credential_profile_not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// AI credential profiles (api/bbraft-v1.yaml). A profile, an account or a
+	// custom API that is unknown or another account's is not_found; a copyFrom
+	// that is unknown is credential_profile_not_found; invalid_request is a
+	// value that breaks the rules (never quoted) or a credential id that is not
+	// in the enum; not_an_api_key is a sign-in or Bedrock id.
+	"listCredentialProfiles": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"createCredentialProfile": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name", "invalid_request"}},
+		http.StatusForbidden:           {Codes: []string{"not_org_member"}},
+		http.StatusNotFound:            {Codes: []string{"credential_profile_not_found"}},
+		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"updateCredentialProfile": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name", "invalid_access"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteCredentialProfile": {
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"is_default", "in_use"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"setCredentialProfileKey": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_request", "not_an_api_key"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteCredentialProfileKey": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_request"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"listCredentialAccounts": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_request"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"addCredentialAccount": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_request", "not_an_api_key"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"switchCredentialAccount": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_request"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteCredentialAccount": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_request"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"setCredentialProfileCustomApi": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name", "invalid_request", "invalid_url"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteCredentialProfileCustomApi": {
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The AI credentials proxy (api/bbraft-v1.yaml). invalid_query is a days
+	// outside 1 to 365, a repeated or an unknown parameter; a profile the
+	// account does not have is credential_profile_not_found; a sandbox that is
+	// unknown or another account's is not_found.
+	"getAiProxy": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"updateAiProxy": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"getAiUsage": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusNotFound:            {Codes: []string{"credential_profile_not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"getSandboxAiUsage": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"setSandboxAiAccess": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"upgradeEnvironment": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
+	},
+	"deleteEnvironment": {
+		http.StatusNotFound: {Codes: []string{"not_found"}},
+		// The default environment and the last one.
+		http.StatusConflict:            {Codes: []string{"is_default"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"setEnvironmentVar": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteEnvironmentVar": {
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"setEnvironmentSecretFile": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteEnvironmentSecretFile": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"addEnvironmentRepo": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"deleteEnvironmentRepo": {
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"secrets": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"updateSecrets": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"selectRepo": {
+		http.StatusBadRequest: {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusNotFound:   {Codes: []string{"not_found"}},
+		// No git credential is registered.
+		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The credential route of a sandbox's git (Phase 4, P10): the per-sandbox
+	// limit answers 429 rate_limited with Retry-After.
+	"bbraftGitCredential": {
+		http.StatusTooManyRequests: {Codes: []string{"rate_limited"}},
+	},
+	// The agent server's guest calls (Phase 6): a refusal of any caller that
+	// is not the sandbox's own guest call is 404 not_found; a batch of another
+	// boot is 409 conflict.
+	"bbraftAgentHello": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_request"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"bbraftAgentEvents": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_request"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// GET /repos (Phase 4, P10). The pin lists 401 and 409 only. Our 409 codes
+	// are `conflict` (no git credential) and `git_credential_rejected` (GitHub
+	// refused the stored token); a query outside the limits is 400
+	// invalid_query; GitHub's rate limit is a retryable 503 with a retry hint and
+	// GitHub being unreachable the retryable 502 (its own code: this operation
+	// never contacts a node).
+	"repos": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusConflict:            {Codes: []string{"conflict", "git_credential_rejected"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusBadGateway:          {Codes: []string{"github_unavailable"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"github_rate_limited"},
+			RequireRetryAfterSeconds: true,
+		},
+	},
+	// A deletion with its steps (Phase 4, P17): a storage fault is 500.
+	"bbraftGetDeletionSteps": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+}
+
+// everyOperationErrorResponses approves responses the middleware stack can
+// emit on any /api/v1 or /api/bbraft operation regardless of what the
+// operation's response table documents: the per-IP request limiter answers
+// 429 IP_RATE_LIMIT_EXCEEDED before the operation ever runs.
+var everyOperationErrorResponses = map[int]undocumentedError{
+	http.StatusTooManyRequests: {Codes: []string{"IP_RATE_LIMIT_EXCEEDED"}},
+}
+
+// everyOperationForbiddenCodes are the 403 codes the stack in front of the
+// handlers can answer on any authenticated operation, before the handler runs:
+// the route table's refusal of a key that lacks the route's action
+// (api_key_action_forbidden), its refusal of an organization key on an
+// account.admin operation (api_key_org_forbidden), and the key middleware's
+// refusal of an expired key (api_key_expired). Each is approved on every
+// operation as a 403 with exactly that code, the body still checked as the
+// error envelope; no other 403 code is widened.
+var everyOperationForbiddenCodes = []string{
+	"api_key_action_forbidden",
+	"api_key_org_forbidden",
+	"api_key_expired",
+}
+
+// responseCode is the top-level code of an error body, or "".
+func responseCode(body []byte) string {
+	var envelope struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return ""
+	}
+	return envelope.Code
 }
 
 // fileErrorResponses is the approved exception table shared by the eight core
@@ -428,6 +986,37 @@ var fileErrorResponses = map[int]undocumentedError{
 	http.StatusBadGateway:          {Codes: []string{"sandbox_direct_failed"}},
 }
 
+// historyErrorResponses is the approved table of the command-history reads.
+// The pinned tables list only 200/400/401/404; the 409 of a sandbox with
+// monitoring off is ours.
+var historyErrorResponses = map[int]undocumentedError{
+	http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+	http.StatusUnauthorized:        {Codes: []string{"unauthorized"}},
+	http.StatusNotFound:            {Codes: []string{"not_found"}},
+	http.StatusConflict:            {Codes: []string{"monitoring_off"}},
+	http.StatusInternalServerError: {Codes: []string{"http_500"}},
+}
+
+// processesErrorResponses is the approved table of the process list: the
+// history's without invalid_query (the operation has no query).
+var processesErrorResponses = map[int]undocumentedError{
+	http.StatusUnauthorized:        {Codes: []string{"unauthorized"}},
+	http.StatusNotFound:            {Codes: []string{"not_found"}},
+	http.StatusConflict:            {Codes: []string{"monitoring_off"}},
+	http.StatusInternalServerError: {Codes: []string{"http_500"}},
+}
+
+// historyLogsErrorResponses is historyErrorResponses plus the cap on logs reads
+// at once: a read that finds no place within 5 seconds answers 429 rate_limited
+// with Retry-After.
+var historyLogsErrorResponses = func() map[int]undocumentedError {
+	out := map[int]undocumentedError{http.StatusTooManyRequests: {Codes: []string{"rate_limited"}}}
+	for status, e := range historyErrorResponses {
+		out[status] = e
+	}
+	return out
+}()
+
 // Response validates one complete response body against operationID. header
 // must carry the actual Content-Type. Statuses not documented for the
 // operation, wrong media types, missing required members, invalid const, enum
@@ -441,7 +1030,20 @@ func (v *Validator) Response(operationID string, status int, header http.Header,
 	if header == nil {
 		header = http.Header{}
 	}
+	if code := responseCode(body); status == http.StatusForbidden && slices.Contains(everyOperationForbiddenCodes, code) {
+		// Approved for every operation; the body is still checked as an error
+		// envelope with this exact code.
+		if err := v.validateUndocumentedError(status, undocumentedError{Codes: []string{code}}, header, body); err != nil {
+			return fmt.Errorf("compat: %s response %d: %w", operationID, status, err)
+		}
+		return nil
+	}
 	exception, hasException := undocumentedErrorResponses[operationID][status]
+	if global, ok := everyOperationErrorResponses[status]; ok {
+		exception.Codes = slices.Concat(exception.Codes, global.Codes)
+		exception.RequireRetryAfterSeconds = exception.RequireRetryAfterSeconds || global.RequireRetryAfterSeconds
+		hasException = true
+	}
 	if hasException {
 		if err := v.validateUndocumentedError(status, exception, header, body); err != nil {
 			return fmt.Errorf("compat: %s response %d: %w", operationID, status, err)

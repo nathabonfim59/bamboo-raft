@@ -29,6 +29,11 @@ RestartSec=1
 # Unavoidable SIGKILL/crash recovery runs before logging on the next start.
 TimeoutStopSec=infinity
 LimitNOFILE=1048576
+# The agent gets its cgroup subtree: it moves itself into <unit>/agent and
+# starts every command in <unit>/commands, which PrepareSuspend freezes with
+# the user's other services before a memory snapshot. Stopping the unit still
+# ends everything in the subtree, as before.
+Delegate=yes
 
 [Install]
 WantedBy=multi-user.target

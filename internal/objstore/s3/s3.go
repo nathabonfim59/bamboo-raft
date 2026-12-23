@@ -757,7 +757,9 @@ func (s *Store) Get(ctx context.Context, key string, offset, length int64) (rc i
 		}
 		if _, err := io.CopyN(io.Discard, body, offset); err != nil {
 			resp.Body.Close()
-			if errors.Is(err, io.EOF) {
+			// A body that ends after the request's context ended was cut, even
+			// when the read ended cleanly: it says nothing about the object.
+			if errors.Is(err, io.EOF) && ctx.Err() == nil {
 				return nil, fmt.Errorf("s3: get %q: %w", key, objstore.ErrInvalidRange)
 			}
 			return nil, fmt.Errorf("s3: get %q: skip %d bytes: %w", key, offset, err)

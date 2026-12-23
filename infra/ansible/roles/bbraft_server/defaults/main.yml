@@ -100,7 +100,8 @@ bbraft_server_manage_service: true
 
 # --- Exact server flags (internal/server/config defaults) ------------------
 
-# all, or a comma-separated subset of api,lifecycle,nodehub.
+# all, or a comma-separated subset of api,lifecycle,nodehub,edge,webhooks. The
+# binary leaves the edge out of "all" while bbraft_server_edge_domain is empty.
 bbraft_server_roles: all
 bbraft_server_listen: 127.0.0.1:7700
 bbraft_server_node_listen: 127.0.0.1:7701
@@ -158,3 +159,215 @@ bbraft_server_node_lost_seconds: 120
 bbraft_server_data_retention_seconds: 1209600
 # 0 disables disk-pressure eviction; otherwise 1-90.
 bbraft_server_disk_low_percent: 10
+# Opt in to rebalancing: a create refused only for want of disk evicts safe
+# stopped disks on one node and is placed again. Renders -lifecycle.rebalance
+# only when true; the binary ignores it without an object store.
+bbraft_server_lifecycle_rebalance: false
+# How long one setup script of an environment may run (-lifecycle.setup-timeout-seconds,
+# 1 to 7200; config.DefaultSetupTimeoutSeconds, MaxSetupTimeoutSeconds). The
+# logs role's sweeps wait at least this long for a script's command record.
+bbraft_server_setup_timeout_seconds: 3600
+# Opt in to memory snapshots: a stop may keep the guest's memory on its node so
+# the next resume continues where it was. Renders -lifecycle.memory-snapshots
+# and -lifecycle.memory-expiry only when true.
+bbraft_server_lifecycle_memory_snapshots: false
+# How long a kept memory snapshot waits for its resume before it is erased
+# (-lifecycle.memory-expiry, hours, minutes and seconds such as 72h or 1h30m;
+# config.DefaultMemoryExpiry). Must be longer than zero.
+bbraft_server_lifecycle_memory_expiry: 72h
+
+# --- Commands and the logs role (-commands.sync-memory-mib, -logs.*) -----------
+
+# Memory all synchronous command answers may hold together, in MiB
+# (-commands.sync-memory-mib; config.MinSyncMemoryMiB to MaxSyncMemoryMiB,
+# default config.DefaultSyncMemoryMiB). It sizes the memory defaults below.
+bbraft_server_sync_memory_mib: 256
+
+# The command output collector (internal/server/config/logs.go). Rendered
+# always, so that a unit shows what the install keeps.
+# Most encoded output one account may store per hour, in MiB (-logs.hourly-budget-mib):
+# 0 is the collector's default (10, or 2 without an object store), -1 no limit.
+bbraft_server_logs_hourly_budget_mib: 0
+# Most the install keeps in the PostgreSQL spool while the object store can't
+# take output (-logs.spool-max-mib, at least config.MinLogsSpoolMaxMiB = 8).
+bbraft_server_logs_spool_max_mib: 256
+# Days a finished command record is kept (-logs.command-retention-days, at least 1).
+bbraft_server_logs_command_retention_days: 90
+# Days a sandbox has no new agent event before its tool results over 1 KB are
+# deleted from the server's events (-logs.agent-result-retention-days, at least 1).
+bbraft_server_logs_agent_result_retention_days: 7
+# Hours a finished record of a setup script is kept (-logs.process-retention-hours, at least 1).
+bbraft_server_logs_process_retention_hours: 72
+
+# The optional log sink, a Loki-compatible store such as parkana
+# (internal/server/config/logsink.go). Off while the URL is empty; each flag is
+# rendered only when set. Base URL, without user information (parkana has no
+# authentication; a URL with a user is refused) (-logs.loki-url).
+bbraft_server_logs_loki_url: ""
+# X-Scope-OrgID, printable ASCII without spaces; "" sends none (-logs.loki-tenant).
+bbraft_server_logs_loki_tenant: ""
+# Also ship command output (-logs.loki-output). Needs the URL and the retention.
+bbraft_server_logs_loki_output: false
+# The retention set in the store, as a Go duration such as 720h
+# (-logs.loki-retention). Required with the output; set it on every server that
+# accepts deletions, with or without the URL: a deletion of shipped output waits
+# for it to age out.
+bbraft_server_logs_loki_retention: ""
+# Memory bound of the sink's queue in MiB; 0 is the sink's default, 64 (-logs.loki-queue-mib).
+bbraft_server_logs_loki_queue_mib: 0
+
+# --- Warm pool (internal/server/config/pool.go) ------------------------------
+
+# Pool VMs kept booted per machine type, "small=0,default=2,large=0,xlarge=0"
+# (-pool.size). "" is off: no VM is held in advance.
+bbraft_server_pool_size: ""
+# A ready pool VM older than this is replaced, a Go duration (-pool.max-age).
+bbraft_server_pool_max_age: "24h"
+# The pause between two rounds of the pool's loop, a Go duration (-pool.interval).
+bbraft_server_pool_interval: "10s"
+# Agent harnesses installed in every new pool VM before it is ready, a comma
+# list of providers such as "pi,opencode" (-pool.agents; "" installs none).
+# Only rendered while the pool is on. The server refuses to start when its own
+# BBRAFT_AGENTS_DENY names one of them.
+bbraft_server_pool_agents: ""
+# The most all the installs of one pool VM may take, a Go duration
+# (-pool.agents-timeout, 1m to 2h).
+bbraft_server_pool_agents_timeout: "10m"
+
+# --- Memory limits of the unit -----------------------------------------------
+
+# Nodes that may be busy at once. It only sizes the two limits below; see
+# docs/deploy.md "Planning numbers" (measured once, 8 CPUs).
+bbraft_server_nodes: 4
+# GOMEMLIMIT of the process, in MiB, and the unit's MemoryMax above it, so that
+# a leak ends the server and not the VMs on the same host. Empty means computed
+# from bbraft_server_nodes and bbraft_server_sync_memory_mib
+# (bbraft_memory_defaults: roundup64(128 + 40 * nodes + 2.25 * sync budget), and
+# MemoryMax = roundup64(1.25 * GOMEMLIMIT)); 4 nodes and 256 MiB give 896 and 1152.
+bbraft_server_gomemlimit_mib: ""
+bbraft_server_memory_max_mib: ""
+
+# --- PostgreSQL connection budget ------------------------------------------------
+
+# The role counts the connections the enabled roles can hold at once and
+# refuses to run when PostgreSQL can't give them (tasks/connections.yml;
+# docs/server.md "Database connections"). false skips the check (a pooler in
+# front of the database, or a role test).
+bbraft_server_connections_check: true
+# The server's max_connections. Empty reads it with psql on the target (psql
+# must be installed there); set it to say it instead, e.g. for a managed database.
+bbraft_server_postgres_max_connections: ""
+# PostgreSQL's superuser_reserved_connections, read together with
+# max_connections; set it only together with bbraft_server_postgres_max_connections.
+bbraft_server_postgres_reserved_connections: 3
+# Connections of other clients of the same database: more bbraft-server hosts,
+# psql sessions, backups.
+bbraft_server_connections_other: 0
+# CPU count of the target, which sets pgxpool's default pool, max(4, CPUs).
+# Empty reads it with nproc, as Go's runtime.NumCPU sees it.
+bbraft_server_pool_cpus: ""
+
+# --- Edge: public HTTPS names of hosted ports (-edge.*) ----------------------
+#
+# Everything below is off or empty by default and adds nothing to the unit or
+# the configuration directory until set.
+
+# Domain hosted ports are served under (-edge.domain): lowercase, no scheme,
+# port, wildcard or trailing dot. Required when roles names edge; with roles
+# "all" it is what turns the edge on. The api role uses it to build URLs.
+bbraft_server_edge_domain: ""             # on.example.com
+# Port written into hosted URLs (-edge.url-port). Empty keeps 443.
+bbraft_server_edge_url_port: ""
+# Edge listen address (-edge.listen). Empty keeps 127.0.0.1:8443. A port below
+# 1024 gives the service CAP_NET_BIND_SERVICE.
+bbraft_server_edge_listen: ""             # ":443"
+# Name under which the edge also serves the API (-edge.api-host), and the
+# loopback address of the api role's plain HTTP listener it forwards to
+# (-edge.api-upstream, required with the name).
+bbraft_server_edge_api_host: ""           # api.example.com
+bbraft_server_edge_api_upstream: ""       # 127.0.0.1:7700
+
+# "off", "static" or "acme" (-edge.tls-mode); required when the edge runs.
+# Quote "off": YAML reads a bare off as false. Off is plain HTTP for a TLS
+# terminator on the same host and needs a loopback edge listen address.
+bbraft_server_edge_tls_mode: ""
+
+# static: PEM certificate chain and private key, as values from the vault. The
+# role writes them to the files below.
+bbraft_server_edge_tls_cert: ""
+bbraft_server_edge_tls_key: ""
+bbraft_server_edge_tls_cert_file: "{{ bbraft_server_config_dir }}/edge-tls.crt"
+bbraft_server_edge_tls_key_file: "{{ bbraft_server_config_dir }}/edge-tls.key"
+
+# acme (DNS-01): the authority's https directory URL and the account contact.
+bbraft_server_edge_acme_directory: ""
+bbraft_server_edge_acme_email: ""         # admin@example.com
+# Optional path on the controller to a PEM file of extra roots trusted for the
+# ACME server (-edge.acme.ca-file).
+bbraft_server_edge_acme_ca_src: ""
+bbraft_server_edge_acme_ca_file: "{{ bbraft_server_config_dir }}/edge-acme-ca.pem"
+# dnsimple, or challtestsrv (pebble's test DNS server) (-edge.dns-provider).
+bbraft_server_edge_dns_provider: ""
+# DNSimple account API token, from the vault; written to the file below.
+bbraft_server_edge_dnsimple_token: ""
+bbraft_server_edge_dnsimple_token_file: "{{ bbraft_server_config_dir }}/edge-dnsimple-token"
+# Management URL of pebble's test DNS server (-edge.challtestsrv.url).
+bbraft_server_edge_challtestsrv_url: ""
+# Comma-separated host or host:port asked whether a challenge record is
+# visible, instead of the zone's own servers (-edge.dns.nameservers).
+bbraft_server_edge_dns_nameservers: ""
+
+# The edge TLS key and the DNSimple token are 0600 and owned by the service.
+bbraft_server_edge_secret_owner: "{{ bbraft_server_user }}"
+bbraft_server_edge_secret_group: "{{ bbraft_server_group }}"
+bbraft_server_edge_secret_mode: "0600"
+
+# --- Webhooks (-webhooks.*) --------------------------------------------------
+
+# Allow private, loopback and local webhook targets and ports other than 443.
+# For tests and private networks only.
+bbraft_server_webhooks_allow_private_targets: false
+# Optional path on the controller to a PEM file of certificates deliveries
+# trust besides the system roots (-webhooks.ca-file).
+bbraft_server_webhooks_ca_src: ""
+bbraft_server_webhooks_ca_file: "{{ bbraft_server_config_dir }}/webhooks-ca.pem"
+
+# --- Account quotas (-quota.*) -----------------------------------------------
+
+# Optional path on the controller to the JSON profiles file
+# (-quota.profiles-file).
+bbraft_server_quota_profiles_src: ""
+bbraft_server_quota_profiles_file: "{{ bbraft_server_config_dir }}/quota-profiles.json"
+# Profile of accounts without their own (-quota.default-profile). Empty keeps
+# the built-in "unlimited"; any other name must be defined in the file.
+bbraft_server_quota_default_profile: ""
+
+# --- Agent model catalog (-agents.catalog-file) -----------------------------
+
+# Optional path on the controller to the operator's model catalog (JSON, see
+# docs/server.md). Empty keeps the catalog built into the server.
+bbraft_server_agents_catalog_src: ""
+bbraft_server_agents_catalog_file: "{{ bbraft_server_config_dir }}/agents-catalog.json"
+
+# --- Telemetry export (-telemetry.*) -------------------------------------------
+
+# Allow private, loopback and local telemetry destinations and ports other than
+# 443 and 4318 (-telemetry.allow-private-targets). For tests and private
+# networks only.
+bbraft_server_telemetry_allow_private_targets: false
+# Optional path on the controller to a PEM file of certificates that exports
+# trust besides the system roots (-telemetry.ca-file).
+bbraft_server_telemetry_ca_src: ""
+bbraft_server_telemetry_ca_file: "{{ bbraft_server_config_dir }}/telemetry-ca.pem"
+
+# --- Per-address rate limit of the api role (-server.*) ----------------------
+
+# CIDR prefixes of proxies whose X-Forwarded-For is trusted
+# (-server.trusted-proxies), e.g. ["203.0.113.0/24"]. Empty trusts none.
+bbraft_server_trusted_proxies: []
+# Requests one address may make per minute (-server.ip-rate-limit). Empty keeps
+# 10000; 0 disables the limit.
+bbraft_server_ip_rate_limit: ""
+# How many addresses the limiter holds at once
+# (-server.ip-rate-limit-tracked), at least 1. Empty keeps 100000.
+bbraft_server_ip_rate_limit_tracked: ""

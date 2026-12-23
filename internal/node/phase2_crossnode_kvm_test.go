@@ -56,14 +56,16 @@ func newCrossNode(t *testing.T, imageDir, name string, minCID uint32, store objs
 	}
 }
 
-// restore creates a VM from a manifest on this node and returns its id.
+// restore creates a VM from a manifest on this node, eagerly (the 2a
+// restore: hydrated at READY; lazy restores have their own cases), and
+// returns its id.
 func (n *crossNode) restore(t *testing.T, manifestKey string) string {
 	t.Helper()
 	id := ids.Sandbox()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 	defer cancel()
 	vm, err := n.m.CreateVM(ctx, &nodev1.CreateVMRequest{
-		SandboxId: id, FromManifest: manifestKey,
+		SandboxId: id, FromManifest: manifestKey, Eager: true,
 		Resources: &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 10},
 	})
 	if err != nil {

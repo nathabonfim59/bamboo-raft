@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -51,7 +52,19 @@ type fileServer struct {
 	home    *os.Root
 	tmp     *os.Root
 	syncDir func(*os.File) error
-	log     *slog.Logger
+	// syncFile makes a replacement's new file durable before the rename. It
+	// is fsync, set by newFileServer; tests replace it to fail a write.
+	syncFile func(*os.File) error
+	// walkEntries and walkTime replace the walk guard of SearchFiles and
+	// FindInFiles (walkGuardEntries, walkGuardTime). Zero means the defaults,
+	// which is what production always has; only tests set them, small.
+	walkEntries int
+	walkTime    time.Duration
+	// beforeOpen is called with the root-relative path between the lstat or
+	// directory listing that showed a regular file and the open that reads it,
+	// by replace and find. Nil in production; tests swap the file there.
+	beforeOpen func(rel string)
+	log        *slog.Logger
 }
 
 // newFileServer binds the operations to an existing pair of confinement
@@ -63,7 +76,7 @@ func newFileServer(home, tmp *os.Root, syncDir func(*os.File) error, log *slog.L
 	if syncDir == nil {
 		syncDir = func(d *os.File) error { return d.Sync() }
 	}
-	return &fileServer{home: home, tmp: tmp, syncDir: syncDir, log: log}
+	return &fileServer{home: home, tmp: tmp, syncDir: syncDir, syncFile: func(f *os.File) error { return f.Sync() }, log: log}
 }
 
 // openFileServerFDs opens the helper's roots from the pinned directory
@@ -74,7 +87,7 @@ func newFileServer(home, tmp *os.Root, syncDir func(*os.File) error, log *slog.L
 func openFileServerFDs(homeFD, tmpFD int) (*fileServer, error) {
 	home, err := os.OpenRoot("/proc/self/fd/" + strconv.Itoa(homeFD))
 	if err != nil {
-		return nil, logicalRootError(homeSpec, err)
+		return nil, &homeStartupError{logicalRootError(homeSpec, err)}
 	}
 	tmp, err := os.OpenRoot("/proc/self/fd/" + strconv.Itoa(tmpFD))
 	if err != nil {
@@ -83,6 +96,14 @@ func openFileServerFDs(homeFD, tmpFD int) (*fileServer, error) {
 	}
 	return newFileServer(home, tmp, nil, nil), nil
 }
+
+// homeStartupError says that the helper could not open the home directory. The
+// cause is about that directory, unless the process ran out of something.
+type homeStartupError struct{ err error }
+
+func (e *homeStartupError) Error() string { return e.err.Error() }
+
+func (e *homeStartupError) Unwrap() error { return e.err }
 
 // rootPermissionError is a root the sandbox user cannot open for lack of
 // permission (for example a search-only 0111 directory). It is a client

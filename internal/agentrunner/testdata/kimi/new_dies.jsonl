@@ -1,0 +1,4 @@
+# hand-written: the process dies after reading session/new, which it never answers.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}}
+#wait-id 2
+#exit 4

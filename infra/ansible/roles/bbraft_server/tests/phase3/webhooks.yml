@@ -1,0 +1,18 @@
+# A webhooks-only host with a private CA. The edge does not run here, so a
+# low edge port in a shared inventory grants nothing.
+bbraft_server_roles: webhooks
+bbraft_server_edge_domain: on.example.test
+bbraft_server_edge_listen: ":443"
+bbraft_server_webhooks_allow_private_targets: true
+bbraft_server_webhooks_ca_src: "{{ playbook_dir }}/phase3/files/ca.pem"
+
+p3_present:
+  - '-roles "webhooks"'
+  - "    -webhooks.allow-private-targets \\\n"
+  - '-webhooks.ca-file "{{ bbraft_server_config_dir }}/webhooks-ca.pem"'
+p3_absent:
+  - -edge.tls-mode
+  - -quota.
+p3_files:
+  - { name: webhooks-ca.pem, mode: "0640" }
+p3_missing: [quota-profiles.json, edge-dnsimple-token]

@@ -1,0 +1,7 @@
+# hand-written from the documented stream-json format; M0 replaces it with a recording.
+# claude started with --resume of a session that does not exist exits at once; without it, it works.
+#exit-if-resume 1
+#wait-user
+{"type":"system","subtype":"init","session_id":"sess-9","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"assistant","message":{"id":"msg_x1","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"Fresh"}]},"parent_tool_use_id":null,"session_id":"sess-9"}
+{"type":"result","subtype":"success","is_error":false,"result":"Fresh","session_id":"sess-9","modelUsage":{"claude-test-1":{"inputTokens":3,"outputTokens":1}}}

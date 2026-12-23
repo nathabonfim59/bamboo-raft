@@ -63,6 +63,7 @@ or the inventory example.
 | `/usr/local/bin/bbraft-node` | `0755` root:root | caller-built binary |
 | `/etc/bbraft-node-v1` | `0750` root:root | configuration |
 | `/etc/bbraft-node-v1/node.token` | `0600` root:root | raw node token |
+| `/etc/bbraft-node-v1/server-ca.pem` | `0644` root:root | copy of the controller CA bundle (only with TLS and a CA source) |
 | `/var/lib/bbraft-node-v1` | `0700` root:root | lock, jail state, VM disks, QMP sockets, serial logs |
 | `/var/lib/bbraft-node-v1/.bbraft-node-data-v1` | `0600` root:root | v1 data-root marker (`bbraft-node data root v1`) |
 | `/var/lib/bbraft-node-v1/images` | `0555` root:root | published image versions |
@@ -85,9 +86,9 @@ written inside a version.
 
 The role refuses weaker or class-shadowed modes: token `0600`/`0400`, config
 `0750`, data `0700`, image directories `0555`, image files `0444`, the binary
-`0755`, and unit/udev/module files `0644`. The service is not the image owner
-or group, so exact world-readable/traversable masks are required rather than a
-mode whose owner/group class shadows a missing world bit.
+`0755`, and unit/udev/module/TLS-CA files `0644`. The service is not the image
+owner or group, so exact world-readable/traversable masks are required rather
+than a mode whose owner/group class shadows a missing world bit.
 
 ## Fresh v1 data root (Phase 0.5 upgrade)
 
@@ -172,6 +173,123 @@ renders `-node.chunk-cache-bytes` only when the object store is configured;
 `0` disables the local chunk cache under the data dir. Phase 2 off renders
 none of these directives or the flag, keeping Phase 1's unit unchanged.
 
+## Server link TLS (Phase 2b)
+
+D13: the node dials the server over TLS 1.3 (no client certificate; the node
+authenticates with its token) when `bbraft_node_server_tls: true`. The three
+variable names are a contract with the server side.
+
+| Variable | Meaning |
+|---|---|
+| `bbraft_node_server_tls` | boolean, default `false`; on renders `-server.tls` (as one `-server.tls=true` token, so Go's flag parser keeps reading) |
+| `bbraft_node_server_tls_ca_file` | controller path to the PEM CA bundle; empty uses the system roots; must be a regular file of at most 1 MiB holding at least one `-----BEGIN CERTIFICATE-----` |
+| `bbraft_node_server_tls_server_name` | certificate name verified against the server; empty uses the host part of `server.addr` (the binary's default) |
+| `bbraft_node_server_tls_ca_path` | installed copy, default `{{ bbraft_node_config_dir }}/server-ca.pem`, `0644` root:root |
+
+With TLS on, `bbraft_node_server_addr` may name any host the node can resolve:
+DNS names and public IPs are allowed because the certificate authenticates the
+server. The wildcard address is still refused (it names no server), and the
+`host:port` syntax and port range are still checked. With TLS off the phase 2a
+rule stays: `localhost`, a loopback or a private (RFC 1918 / ULA) literal IP
+only, because the link is plaintext. Setting the CA source or the server name
+without TLS is a validation error, and so is a CA source that is missing,
+empty, over 1 MiB or holds no PEM certificate.
+
+The role installs the CA bundle at the fixed config path and renders exactly
+that path in the unit; the controller path never reaches the host. The bundle
+is public material (a certificate, no key), so it is `0644` root:root like the
+unit; the token remains the only credential. An install without TLS renders
+none of the three flags and installs no CA file.
+
+## Self-fence and lazy restore (Phase 2b)
+
+`bbraft_node_self_fence_seconds` is `0` (off) or `30..3600`: after that many
+seconds without a byte read from the server the node hard-stops every
+READY/BOOTING VM at once (boots canceled, QEMU killed through the jailer, no
+final snapshot, disk kept), marks each STOPPED with `fenced_at_unix_ms`,
+persists it and pauses hydration. A check every second bounds the lateness to
+one second; StartVM clears the marker. The flag is always rendered, `0`
+included, so the unit states the setting.
+
+The role default is **60 when an object store is configured** (either S3 mode)
+and `0` otherwise, because only an object store lets a lost node's sandboxes
+move. The timing rule: the server moves a lost node's sandboxes
+`grace − (30 s inventory poll + 15 s)` after the last contact, so with the
+default 120 s grace the fence must fire within 75 s of the last healthy
+contact; 60 s plus the node's 1 s check fits. An idle healthy link is heard
+about every 20 s (the hub's 20 s keepalive plus a 10 s read timeout), which is
+why the node refuses anything below 30 and the role mirrors that bound.
+
+The lazy restore knobs are the binary's defaults, rendered explicitly:
+
+| Variable | Default | Flag | Bounds |
+|---|---|---|---|
+| `bbraft_node_lazy_fetch_parallel` | `8` | `-node.lazy-fetch-parallel` | `1..64` background chunk fetches |
+| `bbraft_node_lazy_fetch_timeout` | `2m` | `-node.lazy-fetch-timeout` | `10s..1h` a guest waits for one chunk |
+| `bbraft_node_read_order_window` | `30s` | `-node.read-order-window` | `0s..10m` how long a lazy restore records the guest's first reads (its read order) before the background copy starts; `0` records nothing |
+| `bbraft_node_lazy_reconnect_seconds` | `60` | `-node.lazy-reconnect-seconds` | `1..3600` QEMU NBD reconnect delay while the node restarts its export |
+
+Durations are validated as Go durations in exact nanoseconds and within those
+bounds, so a malformed or out-of-range value never reaches the unit.
+
+## Memory snapshots (Phase 5, optional)
+
+`bbraft_node_memory_snapshots_max` is the disk budget, in bytes, of the memory
+snapshots the node may hold; `0` (the default) leaves the capability off and
+the unit exactly as before. Above `0` (at most 9223372036854775807, the node's int64 limit) the role:
+
+- renders `-node.memory-snapshots-max <bytes>` (env fallback
+  `BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX`);
+- adds `CAP_IPC_LOCK` to `CapabilityBoundingSet=`. It is **required**: the
+  memory helper (`bbraft-node` re-executed, docs/node.md "Memory helper")
+  calls `mlockall` so neither the snapshot key nor guest RAM can reach swap,
+  and without the capability the kernel checks `mlockall(MCL_CURRENT)` against
+  the helper's whole virtual size, Go's reservations included, so it fails.
+  The node runs as root, so the bound is enough; `AmbientCapabilities=` stays
+  empty;
+- sets `LimitMEMLOCK=167772160` (160 MiB). The helper's ceiling is
+  `max(WriterMemory, ReaderMemory)` of the snapshot format at its 8-worker
+  maximum plus a 64 MiB runtime reserve, about 148 MiB; the limit is that
+  rounded up to the next 10 MiB. The helper only raises its own limit, never
+  past this hard limit;
+- creates `<data dir>/memory` (`bbraft_node_memory_dir`) at `0700`, owned by
+  the data root's owner (root), before the node starts. It holds only the
+  helper's key file (`node-key`); the snapshot files are under
+  `<data dir>/vms/<id>/memory/`, made by the node.
+
+**Swap.** Guest RAM that reaches swap would be on disk in the clear, so the
+helper's locked pages are backed by a second line: encrypted swap (the
+[`swap` role](../swap/README.md)) or none. `bbraft_node_swap` says which the
+host has: `encrypted`, `none` or `plain`. It follows the swap role's own
+`swap_encrypt` when the inventory defines it (`true` is `encrypted`, `false`
+is `plain`), so the two cannot disagree silently; otherwise it is `plain`, and
+a host without any swap sets it to `none` explicitly. A budget above `0` with
+`plain` swap stops the run in `validate.yml` before anything changes, unless
+`bbraft_node_allow_plain_swap: true` accepts the risk. With a budget of `0`
+any swap state passes. The role does not probe the host: this is the state the
+operator declares.
+
+## Output journals (Phase 4)
+
+The node keeps the raw output of captured commands in journals under
+`<data dir>/output` until the server has collected and acknowledged it. Two
+variables bound the disk they use; both are rendered always, with the binary's
+defaults:
+
+| Variable | Default | Flag | Bounds |
+|---|---|---|---|
+| `bbraft_node_output_journal_max` | `4294967296` (4 GiB) | `-node.output-journal-max` | bytes for all journals together: `1..2^60`; at least `524288` (512 KiB) while the per-sandbox bound is `0` |
+| `bbraft_node_output_journal_max_per_sandbox` | `0` | `-node.output-journal-max-per-sandbox` | one sandbox's share: `0` (a quarter of the total), else `131072` (128 KiB) or more and not above the total |
+
+The role refuses what the node refuses (`tasks/validate.yml`), so a bad value
+never reaches the unit. Output over a bound is not kept (the server sees a gap);
+the command is never slowed. See [node.md](../../../../docs/node.md#the-output-journal).
+
+The role creates and checks nothing for the journals: the node makes
+`<data dir>/output` itself (mode `0700`) inside the data dir the role already
+creates, so there is no new directory task. Leave room for the bound beside the
+chunk cache and the VM disks.
+
 ## Unit and flags
 
 `ExecStart` contains only the exact typed flags from
@@ -181,7 +299,10 @@ none of these directives or the flag, keeping Phase 1's unit unchanged.
 
 | Flag | Env fallback | Role default | Meaning |
 |---|---|---|---|
-| `-server.addr` | `BBRAFT_SERVER_ADDR` | `127.0.0.1:7701` | plaintext node port; `localhost`, loopback or private IP only |
+| `-server.addr` | `BBRAFT_SERVER_ADDR` | `127.0.0.1:7701` | server node port; plaintext keeps the host to localhost, a loopback or a private IP, TLS allows any non-wildcard host |
+| `-server.tls` | `BBRAFT_SERVER_TLS` | `false` (rendered only when on, as `-server.tls=true`) | dial the server over TLS 1.3 |
+| `-server.tls-ca-file` | `BBRAFT_SERVER_TLS_CA_FILE` | installed `server-ca.pem` path (omitted; system roots when no CA source) | CA bundle that signed the server certificate |
+| `-server.tls-server-name` | `BBRAFT_SERVER_TLS_SERVER_NAME` | empty (omitted; host of `server.addr`) | certificate name verified against the server |
 | `-node.id` | `BBRAFT_NODE_ID` | empty (omitted; hostname) | node identity |
 | `-node.token-file` | `BBRAFT_NODE_TOKEN_FILE` | `/etc/bbraft/node.token` | raw token file |
 | `-node.data-dir` | `BBRAFT_NODE_DATA_DIR` | `/var/lib/bbraft` | writable state root |
@@ -189,7 +310,7 @@ none of these directives or the flag, keeping Phase 1's unit unchanged.
 | `-node.default-image` | `BBRAFT_NODE_DEFAULT_IMAGE` | empty (omitted) | first verified image when empty |
 | `-node.cpu-model` | `BBRAFT_NODE_CPU_MODEL` | `Haswell-noTSX` | fixed named model; `host`/`max` refused |
 | `-node.cpu-nested` | `BBRAFT_NODE_CPU_NESTED` | `auto` | `auto` adds `+vmx` only on Intel+vmx and is off on AMD (no `+svm` in phase 0.5); `on` on an unsupported host is a startup error; `off` disables it |
-| `-node.boot-timeout` | `BBRAFT_NODE_BOOT_TIMEOUT` | `2m` | bound from create to guest Ping |
+| `-node.boot-timeout` | `BBRAFT_NODE_BOOT_TIMEOUT` | `2m` | bound from create or start to guest Ping, not counting a snapshot copy or restore |
 | `-node.capacity-vcpus` | `BBRAFT_NODE_CAPACITY_VCPUS` | `0` | `0` detects host CPUs scaled by the CPU overcommit ratio minus reserve |
 | `-node.capacity-memory-mib` | `BBRAFT_NODE_CAPACITY_MEMORY_MIB` | `0` | `0` detects `MemTotal` scaled by the memory overcommit ratio minus reserve |
 | `-node.capacity-disk-gib` | `BBRAFT_NODE_CAPACITY_DISK_GIB` | `0` | `0` detects free data-dir space scaled by the disk overcommit ratio minus reserve |
@@ -208,6 +329,11 @@ none of these directives or the flag, keeping Phase 1's unit unchanged.
 | `-node.ssh-ingress-addr` | `BBRAFT_NODE_SSH_INGRESS_ADDR` | required | address SSH ingress ports are published on |
 | `-node.ssh-ingress-iface` | `BBRAFT_NODE_SSH_INGRESS_IFACE` | required | interface SSH ingress is bound to |
 | `-node.ssh-port-range` | `BBRAFT_NODE_SSH_PORT_RANGE` | required | inclusive DNAT port pool `min-max` |
+| `-node.raw-port-range` | `BBRAFT_NODE_RAW_PORT_RANGE` | empty (omitted) | optional PublishPort pool `min-max` on the SSH ingress; the SSH port rules apply and it must not overlap `bbraft_node_ssh_port_range` |
+| `-node.port-streams-per-vm` | `BBRAFT_NODE_PORT_STREAMS_PER_VM` | `256` | open port streams allowed per VM, `1..65535` |
+| `-node.port-streams` | `BBRAFT_NODE_PORT_STREAMS` | `4096` | open port streams allowed per node; at least the per-VM bound, at most `2147483647` |
+| `-node.port-mark` | `BBRAFT_NODE_PORT_MARK` | `0x6262` | non-zero firewall mark (SO_MARK and conntrack mark) of the node's own connections to guests, decimal or `0x` hex text |
+| `-node.health-interval` | `BBRAFT_NODE_HEALTH_INTERVAL` | `15s` | per-VM health probe period, a Go duration `1s`..`5m` |
 | `-node.jail-uid-range` | `BBRAFT_NODE_JAIL_UID_RANGE` | required | jail uid pool |
 | `-node.jail-cgroup` | `BBRAFT_NODE_JAIL_CGROUP` | `/sys/fs/cgroup/system.slice/<service>.service/vms` (derived) | delegated jail cgroup |
 | `-node.jail-qemu-binary` | `BBRAFT_NODE_JAIL_QEMU_BINARY` | `/usr/bin/qemu-system-x86_64` | trusted QEMU |
@@ -217,6 +343,11 @@ none of these directives or the flag, keeping Phase 1's unit unchanged.
 | `-node.jail-io-device` | `BBRAFT_NODE_JAIL_IO_DEVICE` | required | whole disk `MAJ:MIN` |
 | `-node.jail-io-{read,write}-{bps,iops}` | `BBRAFT_NODE_JAIL_IO_*` | `0` (omitted) | per-VM `io.max`; at least one positive |
 | `-node.chunk-cache-bytes` | `BBRAFT_NODE_CHUNK_CACHE_BYTES` | `8589934592` (omitted unless S3 is configured) | local chunk cache cap under the data dir; `0` disables it |
+| `-node.self-fence-seconds` | `BBRAFT_NODE_SELF_FENCE_SECONDS` | `60` with an object store, else `0` (always rendered, `0` included) | stop every READY/BOOTING VM after this much server-link silence; `0` off, `30..3600` |
+| `-node.read-order-window` | `BBRAFT_NODE_READ_ORDER_WINDOW` | `30s` | how long a lazy restore records the guest's first reads before the background copy starts; `0s..10m` |
+| `-node.lazy-fetch-parallel` | `BBRAFT_NODE_LAZY_FETCH_PARALLEL` | `8` | background chunk fetch parallelism; `1..64` |
+| `-node.lazy-fetch-timeout` | `BBRAFT_NODE_LAZY_FETCH_TIMEOUT` | `2m` | bound a guest waits for one chunk; `10s..1h` |
+| `-node.lazy-reconnect-seconds` | `BBRAFT_NODE_LAZY_RECONNECT_SECONDS` | `60` | QEMU NBD reconnect delay; `1..3600` |
 
 `bbraft_node_cpu_features` (default `[]`) renders `-node.cpu-features` as a
 comma-joined list of `+name`/`-name` QEMU feature toggles; `vmx`/`svm` are
@@ -232,12 +363,14 @@ costs some TLB-flush speed.
 Quote `on` and `off` in YAML (`bbraft_node_cpu_nested: "on"`); unquoted YAML
 1.1 booleans are rejected because the binary flag expects the literal strings.
 
-`bbraft_node_server_addr` is validated exactly like `checkServerAddr`: wildcard,
-public, link-local and non-literal hosts are rejected because the phase 0.5
-link is plaintext (TLS is a later phase). Capacities are non-negative integers
-no larger than the binary's resource types; `bbraft_node_boot_timeout` is
-validated as a positive Go duration with int64 nanosecond range and then also
-parsed by the real CLI in the tests.
+`bbraft_node_server_addr` is validated like `checkServerAddr`: on a plaintext
+link wildcard, public, link-local and non-literal hosts are rejected; with
+TLS any non-wildcard host is allowed and the certificate authenticates the
+server. Capacities are non-negative integers no larger than the binary's
+resource types; `bbraft_node_boot_timeout` is validated as a positive Go
+duration with int64 nanosecond range and then also parsed by the real CLI in
+the tests. The Phase 2b self-fence and lazy restore values are checked against
+`cmd/bbraft-node/config.go`'s own bounds.
 
 Each overcommit ratio multiplies the detected host resource before capacity
 is resolved: a capacity of `0` offers `floor(detected * ratio) - reserve`
@@ -254,7 +387,8 @@ The unit runs the root jail supervisor inside an exact boundary:
 - No `User=`: root, with `CapabilityBoundingSet=` exactly `CAP_SYS_ADMIN
   CAP_SYS_CHROOT CAP_MKNOD CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN
   CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SYS_PTRACE CAP_NET_ADMIN` (each
-  tied to jail code; docs/node.md), empty `AmbientCapabilities=`,
+  tied to jail code; docs/node.md) plus `CAP_IPC_LOCK` and `LimitMEMLOCK=` only
+  with a memory snapshot budget above 0 (see above), empty `AmbientCapabilities=`,
   `NoNewPrivileges=true` and `SystemCallArchitectures=native`. QEMU and
   `qemu-img` inherit none of them: each jail drops all five sets.
 - `Delegate=yes` and `DelegateSubgroup=supervisor` (systemd `>= 254`): the
@@ -360,6 +494,18 @@ hardening_vm_bridge_interfaces: ["{{ bbraft_node_network_bridge }}"]
 #   path_style: true
 #   access_key_id: GK<access key id>
 # bbraft_node_s3_secret_access_key: "{{ lookup('file', bbraft_secrets + '/s3-secret') }}"
+# Phase 2b server link TLS (any non-wildcard host is then allowed for
+# bbraft_node_server_addr; the CA bundle comes from the controller):
+# bbraft_node_server_tls: true
+# bbraft_node_server_tls_ca_file: "{{ bbraft_secrets }}/server-ca.pem"
+# bbraft_node_server_tls_server_name: bbraft.example.com   # empty: host of server.addr
+# Phase 2b self-fence: 0 disables it, 30..3600 enables it. The default is 60
+# when an object store is configured and 0 otherwise.
+# bbraft_node_self_fence_seconds: 60
+# Phase 5 memory snapshots: a disk budget in bytes (0 = off). Needs encrypted
+# or no swap (bbraft_node_swap follows the swap role's swap_encrypt).
+# bbraft_node_memory_snapshots_max: 68719476736
+# bbraft_node_swap: none   # a host without swap
 ```
 
 ## Tests
@@ -388,7 +534,11 @@ verify). It also renders the hardening role's real nftables template and loads
 it with the real `nft` inside `unshare -rn` (an unprivileged user and network
 namespace, never the host firewall), then runs the task against that live
 ruleset; that part skips when such a namespace is unavailable unless
-`BBRAFT_TEST_REQUIRE_ALL=1`. With root on a disposable VM the same task can
+`BBRAFT_TEST_REQUIRE_ALL=1`, and the skip or failure names the cause. It
+needs `nft` and unprivileged user and network namespaces (`unshare -rn`); on
+Ubuntu 24.04 and later that means
+`kernel.apparmor_restrict_unprivileged_userns=0`, which the test never sets
+itself. With root on a disposable VM the same task can
 also use the real `sysctl`, whose `net.ipv4.ip_forward` is per network
 namespace:
 
@@ -419,13 +569,17 @@ provisioning flow and its relative-path/version handoff; `run.sh` includes it.
 
 It runs the filter unit tests, `--syntax-check` for the full role and its
 plays, a full render with exact flags/modes/hardening/image-install assertions,
-`systemd-analyze verify`, idempotence and immutability checks, staged and
+`systemd-analyze verify` plus a check that it reports no "ignoring" line (and a
+deliberately bad fixture proving that check is not vacuous), idempotence and
+immutability checks, staged and
 published corruption/checksum-swap regressions, the device policy task with
 synthetic stat fixtures, no-clobber image publication with a concurrent-winner
 fixture, and rejection cases asserting the intended failing stage
 (public/link-local/wildcard addresses, aliased/`..`/`/` paths, conflicting
 destinations, weak/class-shadowed modes, bad durations/capacities/manifests/
-hashes, invalid overcommit ratios (boolean, NaN, infinity, zero, negative,
+hashes, TLS settings without TLS, a CA source with no certificate, self-fence
+`5`/`29`/`3601`/`"60s"`/`true`, out-of-range lazy restore knobs,
+invalid overcommit ratios (boolean, NaN, infinity, zero, negative,
 overflow, underflow, padded and non-numeric forms), token newline/byte
 boundaries and duplicate image ids). Network checks cover a complete TAP
 deployment, every missing required input, an attempted `user`-mode override,

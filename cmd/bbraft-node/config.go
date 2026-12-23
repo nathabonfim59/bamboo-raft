@@ -1,9 +1,12 @@
 // Configuration for bbraft-node: flags with BBRAFT_* environment fallback,
-// token loading, the phase-0.5 plaintext address rule and host capacity
+// token loading, the server address rule (plaintext or TLS) and host capacity
 // detection.
 package main
 
 import (
+	"cmp"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -68,6 +71,10 @@ const (
 	// secret.
 	maxTokenBytes = 8192
 
+	// maxCAFileBytes bounds the TLS CA bundle read from
+	// -server.tls-ca-file; a real bundle is a few KiB.
+	maxCAFileBytes = 1 << 20
+
 	// meminfoPath is the procfs file host memory is read from.
 	meminfoPath = "/proc/meminfo"
 
@@ -86,23 +93,51 @@ const (
 // secret is held only inside s3.Config, whose String and LogValue redact it,
 // so no dump or log line prints it.
 type options struct {
-	serverAddr   string
-	nodeID       string
-	tokenFile    string
-	dataDir      string
-	imageDir     string
-	defaultImage string
-	cpuModel     string
-	cpuNested    string
-	cpuFeatures  []string
-	cpuAllowHost bool
-	bootTimeout  time.Duration
+	serverAddr string
+	nodeID     string
+	tokenFile  string
+	// Link TLS: serverTLS enables it, serverTLSCAFile and
+	// serverTLSServerName refine verification, and tlsConfig is the client
+	// configuration built once at startup (nil: plaintext).
+	serverTLS           bool
+	serverTLSCAFile     string
+	serverTLSServerName string
+	tlsConfig           *tls.Config
+	dataDir             string
+	imageDir            string
+	defaultImage        string
+	cpuModel            string
+	cpuNested           string
+	cpuFeatures         []string
+	cpuAllowHost        bool
+	bootTimeout         time.Duration
 
 	// Phase 2 object store: the resolved -s3.* values (off when
 	// s3Configured is false) and the local chunk cache cap.
 	s3Config        s3.Config
 	s3Configured    bool
 	chunkCacheBytes uint64
+
+	// Phase 4 command output: the disk space the output journals may use, of
+	// all sandboxes and of one (0: a quarter).
+	outputJournalMax           uint64
+	outputJournalMaxPerSandbox uint64
+
+	// Phase 5 memory snapshots: the bytes the snapshot files may hold in all;
+	// 0 keeps the feature off.
+	memorySnapshotsMax uint64
+
+	// Phase 2b lazy restore: background fetch parallelism, the bound on a
+	// chunk the guest waits for, the read-order window and QEMU's NBD
+	// reconnect delay.
+	lazyFetchParallel    int
+	lazyFetchTimeout     time.Duration
+	readOrderWindow      time.Duration
+	lazyReconnectSeconds uint
+
+	// selfFenceSeconds is -node.self-fence-seconds: 0 turns the self-fence
+	// off, otherwise every VM stops after that much server-link silence.
+	selfFenceSeconds uint
 
 	capacityVCPUs     uint64
 	capacityMemoryMiB uint64
@@ -126,6 +161,10 @@ type options struct {
 	sshIngressAddr    string
 	sshIngressIface   string
 	sshPortRange      string
+	rawPortRange      string
+
+	// aiproxy is the relay from guests to the AI proxy (tap mode only).
+	aiproxy aiproxyFlags
 
 	// vsockCIDRange is -node.vsock-cid-range as given; vsockMinCID and
 	// vsockMaxCID are its parsed bounds. Both stay zero when the flag is
@@ -133,6 +172,15 @@ type options struct {
 	vsockCIDRange string
 	vsockMinCID   uint32
 	vsockMaxCID   uint32
+
+	// Phase 3: OpenPort stream caps, the mark of node-originated guest
+	// connections (portMarkText as given, portMark parsed) and the health
+	// probe period.
+	portStreamsPerVM uint64
+	portStreams      uint64
+	portMarkText     string
+	portMark         uint32
+	healthInterval   time.Duration
 
 	// Jailed QEMU (tap mode). jail() turns these into a validated plan.
 	jailUIDRange    string
@@ -175,7 +223,13 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 
 	var o options
 	fs.StringVar(&o.serverAddr, "server.addr", defaultServerAddr,
-		"control-plane node port as host:port; plaintext, so only localhost, a loopback or a private IP (env BBRAFT_SERVER_ADDR)")
+		"control-plane node port as host:port; plaintext keeps the host to localhost, a loopback or a private IP, -server.tls allows any host (env BBRAFT_SERVER_ADDR)")
+	fs.BoolVar(&o.serverTLS, "server.tls", false,
+		"dial the server over TLS 1.3, verified against the system roots or -server.tls-ca-file (env BBRAFT_SERVER_TLS)")
+	fs.StringVar(&o.serverTLSCAFile, "server.tls-ca-file", "",
+		"PEM CA bundle that signed the server certificate, for a private CA; empty uses the system roots (env BBRAFT_SERVER_TLS_CA_FILE)")
+	fs.StringVar(&o.serverTLSServerName, "server.tls-server-name", "",
+		"certificate name verified against the server; empty uses the host part of -server.addr (env BBRAFT_SERVER_TLS_SERVER_NAME)")
 	fs.StringVar(&o.nodeID, "node.id", "",
 		"node id reported to the server; empty uses the hostname (env BBRAFT_NODE_ID)")
 	fs.StringVar(&o.tokenFile, "node.token-file", "",
@@ -196,7 +250,7 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 	fs.BoolVar(&o.cpuAllowHost, "node.cpu-allow-host", false,
 		"dev/test opt-in: permits -node.cpu-model=host exactly (max stays refused); never enable in production (env BBRAFT_NODE_CPU_ALLOW_HOST)")
 	fs.DurationVar(&o.bootTimeout, "node.boot-timeout", defaultBootTimeout,
-		"bound on one VM boot, from create until the guest answers Ping (env BBRAFT_NODE_BOOT_TIMEOUT)")
+		"bound on one VM boot, from create or start until the guest answers Ping, not counting a snapshot copy or restore (env BBRAFT_NODE_BOOT_TIMEOUT)")
 	fs.Uint64Var(&o.capacityVCPUs, "node.capacity-vcpus", 0,
 		"vCPUs offered to sandboxes; 0 detects host CPUs and deducts the reserve (env BBRAFT_NODE_CAPACITY_VCPUS)")
 	fs.Uint64Var(&o.capacityMemoryMiB, "node.capacity-memory-mib", 0,
@@ -233,6 +287,9 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 		"host interface SSH ingress is bound to; optional here, the production role requires it (env BBRAFT_NODE_SSH_INGRESS_IFACE)")
 	fs.StringVar(&o.sshPortRange, "node.ssh-port-range", "",
 		"inclusive SSH ingress port pool as min-max, for example 22000-22999; required in tap mode (env BBRAFT_NODE_SSH_PORT_RANGE)")
+	fs.StringVar(&o.rawPortRange, "node.raw-port-range", "",
+		"inclusive pool of TCP/UDP ports published to guests on the SSH ingress address, as min-max, for example 23000-23999; must not overlap node.ssh-port-range; empty disables raw ports (env BBRAFT_NODE_RAW_PORT_RANGE)")
+	registerAIProxyFlags(fs, &o.aiproxy)
 
 	fs.StringVar(&o.jailUIDRange, "node.jail-uid-range", "",
 		"inclusive host uid range min-max, the jailer's pool: one uid per jailed VM, probe or tool attempt; required in tap mode (env BBRAFT_NODE_JAIL_UID_RANGE)")
@@ -258,8 +315,33 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 	s3Flags := s3.RegisterFlags(fs)
 	fs.Uint64Var(&o.chunkCacheBytes, "node.chunk-cache-bytes", defaultChunkCacheBytes,
 		"local chunk cache cap in bytes under node.data-dir; 0 disables it (env BBRAFT_NODE_CHUNK_CACHE_BYTES)")
+	fs.Uint64Var(&o.outputJournalMax, "node.output-journal-max", node.DefaultOutputJournalMax,
+		"disk space in bytes under node.data-dir for command output the server has not collected yet (env BBRAFT_NODE_OUTPUT_JOURNAL_MAX)")
+	fs.Uint64Var(&o.outputJournalMaxPerSandbox, "node.output-journal-max-per-sandbox", 0,
+		"one sandbox's share of node.output-journal-max in bytes; 0 means a quarter (env BBRAFT_NODE_OUTPUT_JOURNAL_MAX_PER_SANDBOX)")
+	fs.Uint64Var(&o.memorySnapshotsMax, "node.memory-snapshots-max", 0,
+		"disk space in bytes under node.data-dir the memory snapshots of suspended sandboxes may hold in all; 0 turns memory snapshots off (env BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX)")
+	fs.IntVar(&o.lazyFetchParallel, "node.lazy-fetch-parallel", node.DefaultLazyFetchParallel,
+		"background chunk fetches one lazy restore runs at once, 1..64 (env BBRAFT_NODE_LAZY_FETCH_PARALLEL)")
+	fs.DurationVar(&o.lazyFetchTimeout, "node.lazy-fetch-timeout", node.DefaultLazyFetchTimeout,
+		"how long a lazy restore retries a chunk the guest waits for before the VM fails, 10s..1h (env BBRAFT_NODE_LAZY_FETCH_TIMEOUT)")
+	fs.DurationVar(&o.readOrderWindow, "node.read-order-window", node.DefaultReadOrderWindow,
+		"how long a lazy restore records the guest's first reads before the background copy streams; 0 records nothing, at most 10m (env BBRAFT_NODE_READ_ORDER_WINDOW)")
+	fs.UintVar(&o.lazyReconnectSeconds, "node.lazy-reconnect-seconds", node.DefaultLazyReconnectSeconds,
+		"seconds QEMU keeps reconnecting a lost lazy restore export, 1..3600 (env BBRAFT_NODE_LAZY_RECONNECT_SECONDS)")
+	fs.UintVar(&o.selfFenceSeconds, "node.self-fence-seconds", 0,
+		"stop every running VM after this many seconds without a server link, 0 (off) or 30..3600 (env BBRAFT_NODE_SELF_FENCE_SECONDS)")
 	fs.StringVar(&o.vsockCIDRange, "node.vsock-cid-range", "",
 		"guest vsock CIDs are allocated from this inclusive MIN-MAX range, for example 3-999; empty uses the built-in default range, and two node processes on one host use different ranges to avoid allocating the same CID (env BBRAFT_NODE_VSOCK_CID_RANGE)")
+
+	fs.Uint64Var(&o.portStreamsPerVM, "node.port-streams-per-vm", uint64(node.DefaultPortStreamsPerVM),
+		fmt.Sprintf("open port streams allowed per VM, 1..%d (env BBRAFT_NODE_PORT_STREAMS_PER_VM)", node.MaxPortStreamsPerVM))
+	fs.Uint64Var(&o.portStreams, "node.port-streams", uint64(node.DefaultPortStreams),
+		"open port streams allowed per node; at least node.port-streams-per-vm (env BBRAFT_NODE_PORT_STREAMS)")
+	fs.StringVar(&o.portMarkText, "node.port-mark", fmt.Sprintf("%#x", node.DefaultPortMark),
+		"non-zero firewall mark (SO_MARK and conntrack mark) of the node's own connections to guests, decimal or 0x hex (env BBRAFT_NODE_PORT_MARK)")
+	fs.DurationVar(&o.healthInterval, "node.health-interval", node.DefaultHealthInterval,
+		fmt.Sprintf("period of the per-VM health probe, %s..%s (env BBRAFT_NODE_HEALTH_INTERVAL)", node.MinHealthInterval, node.MaxHealthInterval))
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -305,8 +387,20 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 		}
 		o.nodeID = h
 	}
-	if err := checkServerAddr(o.serverAddr); err != nil {
+	if err := checkServerAddr(o.serverAddr, o.serverTLS); err != nil {
 		return nil, err
+	}
+	if !o.serverTLS && (o.serverTLSCAFile != "" || o.serverTLSServerName != "") {
+		return nil, errors.New("-server.tls-ca-file and -server.tls-server-name need -server.tls")
+	}
+	if o.serverTLS {
+		// Built once here so a bad CA stops startup before any manager
+		// state exists, and the dialer never reads the file again.
+		cfg, err := serverTLSConfig(o.serverAddr, o.serverTLSCAFile, o.serverTLSServerName)
+		if err != nil {
+			return nil, err
+		}
+		o.tlsConfig = cfg
 	}
 	if o.dataDir == "" {
 		return nil, errors.New("node.data-dir must not be empty")
@@ -319,6 +413,21 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 	}
 	if o.chunkCacheBytes > math.MaxInt64 {
 		return nil, fmt.Errorf("node.chunk-cache-bytes %d exceeds %d", o.chunkCacheBytes, uint64(math.MaxInt64))
+	}
+	if o.memorySnapshotsMax > math.MaxInt64 {
+		return nil, fmt.Errorf("node.memory-snapshots-max %d exceeds %d", o.memorySnapshotsMax, uint64(math.MaxInt64))
+	}
+	if o.outputJournalMax == 0 {
+		return nil, errors.New("node.output-journal-max must be positive")
+	}
+	if err := node.ValidateOutputJournal(o.outputJournalMax, o.outputJournalMaxPerSandbox); err != nil {
+		return nil, fmt.Errorf("node.output-journal-max, node.output-journal-max-per-sandbox: %w", err)
+	}
+	if err := checkLazyFlags(&o); err != nil {
+		return nil, err
+	}
+	if err := checkSelfFence(o.selfFenceSeconds); err != nil {
+		return nil, err
 	}
 	minCID, maxCID, err := parseVSockCIDRange(o.vsockCIDRange)
 	if err != nil {
@@ -360,7 +469,48 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 	if _, err := parseNetworkValues(&o); err != nil {
 		return nil, err
 	}
+	if err := checkPhase3(&o); err != nil {
+		return nil, err
+	}
+	if err := checkAIProxy(&o); err != nil {
+		return nil, err
+	}
 	return &o, nil
+}
+
+// checkPhase3 validates the Phase 3 flags and parses -node.port-mark.
+func checkPhase3(o *options) error {
+	if o.portStreamsPerVM < 1 || o.portStreamsPerVM > uint64(node.MaxPortStreamsPerVM) {
+		return fmt.Errorf("node.port-streams-per-vm %d is outside 1..%d", o.portStreamsPerVM, node.MaxPortStreamsPerVM)
+	}
+	if o.portStreams < o.portStreamsPerVM || o.portStreams > uint64(node.MaxPortStreams) {
+		return fmt.Errorf("node.port-streams %d is outside node.port-streams-per-vm (%d)..%d", o.portStreams, o.portStreamsPerVM, node.MaxPortStreams)
+	}
+	mark, err := parsePortMark(o.portMarkText)
+	if err != nil {
+		return err
+	}
+	o.portMark = mark
+	if o.healthInterval < node.MinHealthInterval || o.healthInterval > node.MaxHealthInterval {
+		return fmt.Errorf("node.health-interval %s is outside %s..%s", o.healthInterval, node.MinHealthInterval, node.MaxHealthInterval)
+	}
+	return nil
+}
+
+// parsePortMark parses a non-zero 32-bit mark given in decimal or as 0x hex.
+func parsePortMark(value string) (uint32, error) {
+	digits, base := value, 10
+	if rest, ok := strings.CutPrefix(strings.ToLower(value), "0x"); ok {
+		digits, base = rest, 16
+	}
+	mark, err := strconv.ParseUint(digits, base, 32)
+	if err != nil || digits == "" {
+		return 0, fmt.Errorf("node.port-mark %q: want a non-zero 32-bit number, decimal or 0x hex", value)
+	}
+	if mark == 0 {
+		return 0, fmt.Errorf("node.port-mark %q must not be zero", value)
+	}
+	return uint32(mark), nil
 }
 
 // networkValues is the parsed form of the network flags. A zero field means
@@ -374,6 +524,7 @@ type networkValues struct {
 	ingressAddr  netip.Addr
 	ingressIface string
 	sshPorts     nodenet.PortRange
+	rawPorts     nodenet.PortRange
 }
 
 // parseNetworkValues syntax-checks every network flag without deciding
@@ -415,11 +566,18 @@ func parseNetworkValues(o *options) (networkValues, error) {
 	}
 	v.ingressIface = o.sshIngressIface
 	if s := o.sshPortRange; s != "" {
-		ports, err := parsePortRange(s)
+		ports, err := parsePortRange("node.ssh-port-range", s)
 		if err != nil {
 			return networkValues{}, err
 		}
 		v.sshPorts = ports
+	}
+	if s := o.rawPortRange; s != "" {
+		ports, err := parsePortRange("node.raw-port-range", s)
+		if err != nil {
+			return networkValues{}, err
+		}
+		v.rawPorts = ports
 	}
 	return v, nil
 }
@@ -470,24 +628,24 @@ func parsePrefixList(flagName, value string) ([]netip.Prefix, error) {
 	return out, nil
 }
 
-// parsePortRange parses an inclusive "min-max" TCP port range. Only decimal
-// ports 1..65535 with min <= max are accepted; nodenet additionally refuses
-// published ingress ports below 1024.
-func parsePortRange(value string) (nodenet.PortRange, error) {
+// parsePortRange parses an inclusive "min-max" port range given to flagName.
+// Only decimal ports 1..65535 with min <= max are accepted; nodenet
+// additionally refuses published ingress ports below 1024.
+func parsePortRange(flagName, value string) (nodenet.PortRange, error) {
 	lo, hi, ok := strings.Cut(value, "-")
 	if !ok || lo == "" || hi == "" {
-		return nodenet.PortRange{}, fmt.Errorf("-node.ssh-port-range %q is not min-max, for example 22000-22999", value)
+		return nodenet.PortRange{}, fmt.Errorf("-%s %q is not min-max, for example 22000-22999", flagName, value)
 	}
 	minPort, err := strconv.ParseUint(lo, 10, 16)
 	if err != nil || minPort == 0 {
-		return nodenet.PortRange{}, fmt.Errorf("-node.ssh-port-range %q: minimum %q is not a port in 1..65535", value, lo)
+		return nodenet.PortRange{}, fmt.Errorf("-%s %q: minimum %q is not a port in 1..65535", flagName, value, lo)
 	}
 	maxPort, err := strconv.ParseUint(hi, 10, 16)
 	if err != nil || maxPort == 0 {
-		return nodenet.PortRange{}, fmt.Errorf("-node.ssh-port-range %q: maximum %q is not a port in 1..65535", value, hi)
+		return nodenet.PortRange{}, fmt.Errorf("-%s %q: maximum %q is not a port in 1..65535", flagName, value, hi)
 	}
 	if minPort > maxPort {
-		return nodenet.PortRange{}, fmt.Errorf("-node.ssh-port-range %q: minimum %d is above maximum %d", value, minPort, maxPort)
+		return nodenet.PortRange{}, fmt.Errorf("-%s %q: minimum %d is above maximum %d", flagName, value, minPort, maxPort)
 	}
 	return nodenet.PortRange{Min: uint16(minPort), Max: uint16(maxPort)}, nil
 }
@@ -558,10 +716,14 @@ func (o *options) networking() (networkPlan, error) {
 			"node.ssh-ingress-addr",
 			"node.ssh-ingress-iface",
 			"node.ssh-port-range",
+			"node.raw-port-range",
 		} {
 			if o.supplied[name] {
 				return networkPlan{}, fmt.Errorf("-%s cannot be combined with -node.network-mode=%s: the dev/test user fallback never uses TAP or SSH ingress settings", name, networkModeUser)
 			}
+		}
+		if o.aiproxy.forward != "" {
+			return networkPlan{}, errAIProxyUserMode
 		}
 		return networkPlan{Mode: networkModeUser}, nil
 	case networkModeTap:
@@ -598,7 +760,12 @@ func (o *options) networking() (networkPlan, error) {
 		IngressAddr:  values.ingressAddr,
 		IngressIface: values.ingressIface,
 		SSHPorts:     values.sshPorts,
+		RawPorts:     values.rawPorts,
 		StateDir:     filepath.Join(o.dataDir, networkStateDirName),
+		PortMark:     o.portMark,
+	}
+	if o.aiproxy.forward != "" {
+		cfg.ForwardPort = uint16(o.aiproxy.port)
 	}
 	if err := cfg.Validate(); err != nil {
 		return networkPlan{}, fmt.Errorf("node networking: %w", err)
@@ -606,19 +773,38 @@ func (o *options) networking() (networkPlan, error) {
 	return networkPlan{Mode: networkModeTap, Tap: &cfg}, nil
 }
 
-// checkServerAddr enforces the phase-0.5 transport rule: the link is plain
-// TCP, so it must stay on loopback or a private network.
-func checkServerAddr(addr string) error {
+// splitServerAddr splits host:port and checks the port range. The plaintext
+// and TLS address rules differ only in which hosts they allow, so both share
+// this parsing.
+func splitServerAddr(addr string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
-		return fmt.Errorf("server.addr %q: %w", addr, err)
+		return "", fmt.Errorf("server.addr %q: %w", addr, err)
 	}
 	if host == "" {
-		return fmt.Errorf("server.addr %q: a host is required; the wildcard address is not a usable server address", addr)
+		return "", fmt.Errorf("server.addr %q: a host is required; the wildcard address is not a usable server address", addr)
 	}
 	p, err := strconv.ParseUint(port, 10, 16)
 	if err != nil || p == 0 {
-		return fmt.Errorf("server.addr %q: port %q is not a number in 1..65535", addr, port)
+		return "", fmt.Errorf("server.addr %q: port %q is not a number in 1..65535", addr, port)
+	}
+	return host, nil
+}
+
+// checkServerAddr enforces the transport rule for the selected mode. A
+// plaintext link must stay on loopback or a private network; with TLS the
+// certificate authenticates the server, so any resolvable host is allowed.
+// Both modes refuse the wildcard address, which names no server.
+func checkServerAddr(addr string, useTLS bool) error {
+	host, err := splitServerAddr(addr)
+	if err != nil {
+		return err
+	}
+	if useTLS {
+		if ip, err := netip.ParseAddr(host); err == nil && ip.Unmap().IsUnspecified() {
+			return fmt.Errorf("server.addr %q: the wildcard address is not a usable server address", addr)
+		}
+		return nil
 	}
 	if strings.EqualFold(host, "localhost") {
 		return nil
@@ -635,6 +821,89 @@ func checkServerAddr(addr string) error {
 		return fmt.Errorf("server.addr %q: host %s is not loopback or private; plaintext links must stay on loopback or a private network", addr, ip)
 	}
 	return nil
+}
+
+// serverTLSConfig builds the link's client configuration from the
+// -server.tls* flags. It never disables verification and never presents a
+// client certificate: the node authenticates to the server with its token.
+func serverTLSConfig(addr, caFile, serverName string) (*tls.Config, error) {
+	host, err := splitServerAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13,
+		// SplitHostPort already removed the brackets of an IPv6 literal.
+		ServerName: cmp.Or(serverName, host),
+	}
+	if caFile != "" {
+		pool, err := loadCAPool(caFile)
+		if err != nil {
+			return nil, err
+		}
+		cfg.RootCAs = pool
+	}
+	return cfg, nil
+}
+
+// loadCAPool reads a PEM CA bundle and returns it as a verification pool.
+func loadCAPool(path string) (*x509.CertPool, error) {
+	b, err := readCAFile(path)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(b) {
+		return nil, fmt.Errorf("server.tls-ca-file %s holds no PEM CERTIFICATE block", path)
+	}
+	return pool, nil
+}
+
+// readRegularFile reads a bounded file whose descriptor, not its path, is
+// validated: O_NOFOLLOW refuses a symlink swapped in after any check,
+// O_NONBLOCK keeps a FIFO or device from blocking the open, and the read is
+// bounded before and after. what prefixes every error with the operator's
+// name for the file; check, when set, applies the caller's extra rules to the
+// open descriptor.
+func readRegularFile(what, path string, limit int64, check func(fs.FileInfo) error) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("%s %s is a symlink; refusing", what, path)
+		}
+		return nil, fmt.Errorf("%s %s: %w", what, path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", what, path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s %s is not a regular file", what, path)
+	}
+	if check != nil {
+		if err := check(info); err != nil {
+			return nil, err
+		}
+	}
+	if info.Size() > limit {
+		return nil, fmt.Errorf("%s %s is %d bytes; at most %d", what, path, info.Size(), limit)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("%s %s: %w", what, path, err)
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("%s %s exceeds %d bytes", what, path, limit)
+	}
+	return b, nil
+}
+
+// readCAFile reads a CA bundle. The bundle is public, so unlike the token file
+// it has no permission rule.
+func readCAFile(path string) ([]byte, error) {
+	return readRegularFile("server.tls-ca-file", path, maxCAFileBytes, nil)
 }
 
 // checkCPUModel accepts only fixed named models: "host" and "max" track the
@@ -838,42 +1107,53 @@ func loadToken(lookupEnv func(string) (string, bool), tokenFile string) (string,
 }
 
 // readTokenFile reads a token from a regular file with private permissions.
-// The descriptor itself is validated, not the path: O_NOFOLLOW refuses a
-// symlink swapped in after any lstat, O_NONBLOCK keeps a FIFO or device
-// from blocking the open, and the read is bounded.
 func readTokenFile(path string) (string, error) {
-	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
-			return "", fmt.Errorf("token file %s is a symlink; refusing", path)
+	b, err := readRegularFile("token file", path, maxTokenBytes, func(info fs.FileInfo) error {
+		if perm := info.Mode().Perm(); perm&^0o600 != 0 {
+			return fmt.Errorf("token file %s has mode %04o; must be 0600 or stricter", path, perm)
 		}
-		return "", fmt.Errorf("token file %s: %w", path, err)
-	}
-	f := os.NewFile(uintptr(fd), path)
-	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
+		return nil
+	})
 	if err != nil {
-		return "", fmt.Errorf("token file %s: %w", path, err)
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("token file %s is not a regular file", path)
-	}
-	if perm := info.Mode().Perm(); perm&^0o600 != 0 {
-		return "", fmt.Errorf("token file %s has mode %04o; must be 0600 or stricter", path, perm)
-	}
-	if info.Size() > maxTokenBytes {
-		return "", fmt.Errorf("token file %s is %d bytes; at most %d", path, info.Size(), maxTokenBytes)
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxTokenBytes+1))
-	if err != nil {
-		return "", fmt.Errorf("token file %s: %w", path, err)
-	}
-	if len(b) > maxTokenBytes {
-		return "", fmt.Errorf("token file %s exceeds %d bytes", path, maxTokenBytes)
+		return "", err
 	}
 	tok := strings.TrimSpace(string(b))
 	if tok == "" {
 		return "", fmt.Errorf("token file %s is empty", path)
 	}
 	return tok, nil
+}
+
+// checkLazyFlags validates the lazy restore flags' ranges.
+func checkLazyFlags(o *options) error {
+	switch {
+	case o.lazyFetchParallel < 1 || o.lazyFetchParallel > node.MaxLazyFetchParallel:
+		return fmt.Errorf("node.lazy-fetch-parallel %d is outside 1..%d", o.lazyFetchParallel, node.MaxLazyFetchParallel)
+	case o.lazyFetchTimeout < node.MinLazyFetchTimeout || o.lazyFetchTimeout > node.MaxLazyFetchTimeout:
+		return fmt.Errorf("node.lazy-fetch-timeout %s is outside %s..%s", o.lazyFetchTimeout, node.MinLazyFetchTimeout, node.MaxLazyFetchTimeout)
+	case o.readOrderWindow < 0 || o.readOrderWindow > node.MaxReadOrderWindow:
+		return fmt.Errorf("node.read-order-window %s is outside 0..%s", o.readOrderWindow, node.MaxReadOrderWindow)
+	case o.lazyReconnectSeconds < 1 || o.lazyReconnectSeconds > node.MaxLazyReconnectSeconds:
+		return fmt.Errorf("node.lazy-reconnect-seconds %d is outside 1..%d", o.lazyReconnectSeconds, node.MaxLazyReconnectSeconds)
+	}
+	return nil
+}
+
+// Bounds of -node.self-fence-seconds, node.Config's rule: off, or a bound
+// longer than an idle healthy link's silence (node.MinSelfFenceSeconds) and
+// short enough to fire before the server's lost-node grace.
+const (
+	minSelfFenceSeconds = node.MinSelfFenceSeconds
+	maxSelfFenceSeconds = node.MaxSelfFenceSeconds
+)
+
+// checkSelfFence validates -node.self-fence-seconds.
+func checkSelfFence(v uint) error {
+	if v == 0 {
+		return nil
+	}
+	if v < minSelfFenceSeconds || v > maxSelfFenceSeconds {
+		return fmt.Errorf("node.self-fence-seconds %d is outside 0 or %d..%d", v, minSelfFenceSeconds, maxSelfFenceSeconds)
+	}
+	return nil
 }

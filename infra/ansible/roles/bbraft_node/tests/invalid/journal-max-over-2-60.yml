@@ -1,0 +1,2 @@
+# Over 2^60, the largest total the node accepts (node.MaxOutputJournal).
+bbraft_node_output_journal_max: 1152921504606846977

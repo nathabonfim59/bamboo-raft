@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/http/httptest"
@@ -48,6 +49,7 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/compat"
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/db/dbtest"
+	"github.com/nathabonfim59/bamboo-raft/internal/server"
 )
 
 // Proxy capture bounds. The fixture bodies are tiny; the bounds keep a broken
@@ -358,6 +360,10 @@ func e2eOperation(method, p string) (opID string, doc e2eDoc, signed bool, class
 					return "listFiles", e2eDocAPI, false, "api", id
 				case "info":
 					return "getFileInfo", e2eDocAPI, false, "api", id
+				case "search":
+					return "searchFiles", e2eDocAPI, false, "api", id
+				case "find":
+					return "findInFiles", e2eDocAPI, false, "api", id
 				}
 			case len(parts) == 3 && parts[1] == "files" && method == http.MethodPost:
 				switch parts[2] {
@@ -371,6 +377,8 @@ func e2eOperation(method, p string) (opID string, doc e2eDoc, signed bool, class
 					return "moveFile", e2eDocAPI, false, "api", id
 				case "permissions":
 					return "setFilePermissions", e2eDocAPI, false, "api", id
+				case "replace":
+					return "replaceInFiles", e2eDocAPI, false, "api", id
 				}
 			}
 		}
@@ -378,6 +386,12 @@ func e2eOperation(method, p string) (opID string, doc e2eDoc, signed bool, class
 		if method == http.MethodGet {
 			return "getDeletionOperation", e2eDocAPI, false, "api",
 				strings.TrimPrefix(p, "/api/v1/deletion-operations/")
+		}
+	case strings.HasPrefix(p, "/api/bbraft/deletion-operations/"):
+		// The steps of a deletion: what `delete --wait` polls.
+		if method == http.MethodGet {
+			return "bbraftGetDeletionSteps", e2eDocExtension, false, "api",
+				strings.TrimPrefix(p, "/api/bbraft/deletion-operations/")
 		}
 	case p == "/api/v1/saved-snapshots":
 		switch method {
@@ -541,6 +555,9 @@ type e2eCLI struct {
 	env        []string
 	secrets    *daemonProcessSecrets
 	signed     *e2eProxy
+	// daemons, when set, are the server processes whose log tails a failed
+	// call shows.
+	daemons *daemonProcessFixture
 }
 
 // e2eNewCLI builds a CLI runner. The environment carries BBRAFT_API_URL and
@@ -734,12 +751,60 @@ func (c *e2eCLI) checkSecrets(t *testing.T, label string, outputs ...[]byte) {
 	}
 }
 
+// e2eDiagnosticTail is how much of each output a failed call shows.
+const e2eDiagnosticTail = 4 << 10
+
+// e2eTail is the end of data, from a line start when there is one.
+func e2eTail(data []byte) []byte {
+	if len(data) <= e2eDiagnosticTail {
+		return data
+	}
+	data = data[len(data)-e2eDiagnosticTail:]
+	if _, rest, ok := bytes.Cut(data, []byte{'\n'}); ok {
+		return rest
+	}
+	return data
+}
+
+// diagnose logs, for a call that failed, the tails of the CLI's stdout and
+// stderr and of each server process's log. Output that carries a credential
+// or a signed token is withheld, not shown.
+func (c *e2eCLI) diagnose(t *testing.T, label string, stdout, stderr []byte) {
+	t.Helper()
+	show := func(what string, data []byte) {
+		if _, hit := c.secrets.hit(c.secrets.logs, data); hit {
+			t.Logf("%s %s: withheld (carries a secret)", label, what)
+			return
+		}
+		if _, hit := c.secrets.hit(c.secrets.bodies, data); hit {
+			t.Logf("%s %s: withheld (carries a secret)", label, what)
+			return
+		}
+		if c.signed != nil {
+			if _, hit := c.signed.tokenHit(data); hit {
+				t.Logf("%s %s: withheld (carries a signed token)", label, what)
+				return
+			}
+		}
+		t.Logf("%s %s (last %d bytes at most):\n%s", label, what, e2eDiagnosticTail, e2eTail(data))
+	}
+	show("stdout", stdout)
+	show("stderr", stderr)
+	if c.daemons == nil {
+		return
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.daemons.processes)) {
+		show("server "+name+" log", []byte(c.daemons.processes[name].log.String()))
+	}
+}
+
 // runOK requires exit 0.
 func (c *e2eCLI) runOK(t *testing.T, label, dir string, args ...string) []byte {
 	t.Helper()
 	stdout, stderr, code := c.run(t, label, dir, nil, args...)
 	c.checkSecrets(t, label, stdout, stderr)
 	if code != 0 {
+		c.diagnose(t, label, stdout, stderr)
 		t.Fatalf("%s: exit %d", label, code)
 	}
 	return stdout
@@ -751,6 +816,7 @@ func (c *e2eCLI) runExit(t *testing.T, label, dir string, want int, args ...stri
 	stdout, stderr, code := c.run(t, label, dir, nil, args...)
 	c.checkSecrets(t, label, stdout, stderr)
 	if code != want {
+		c.diagnose(t, label, stdout, stderr)
 		t.Fatalf("%s: exit %d, want %d", label, code, want)
 	}
 	return stdout, stderr
@@ -762,6 +828,7 @@ func (c *e2eCLI) login(t *testing.T, key string) {
 	stdout, stderr, code := c.run(t, "login", t.TempDir(), strings.NewReader(key+"\n"), "login", "--key-stdin")
 	c.checkSecrets(t, "login", stdout, stderr)
 	if code != 0 {
+		c.diagnose(t, "login", stdout, stderr)
 		t.Fatalf("login: exit %d", code)
 	}
 	if bytes.Contains(stdout, []byte(key)) || bytes.Contains(stderr, []byte(key)) {
@@ -1046,14 +1113,29 @@ func (c *e2eCLI) execSync(t *testing.T, id, command string) api.CommandResponse 
 // deleteWait deletes a sandbox and requires the completed operation.
 func (c *e2eCLI) deleteWait(t *testing.T, id string) string {
 	t.Helper()
+	// --wait means released: the VM and its disk are erased from every node.
+	// It prints the final deletion.steps answer; the collector's steps may
+	// still be open (they are proved a grace later).
 	raw := c.runOK(t, "delete", t.TempDir(), "delete", id, "--yes", "--wait", "--json")
-	var response api.DeletionOperationResponse
+	var response api.DeletionStepsResponse
 	e2eDecode(t, "delete", raw, &response)
-	if !response.OK || response.Type != api.TypeDeletionOperation ||
-		response.Operation.Status != api.DeletionCompleted ||
+	if !response.OK || response.Type != api.TypeDeletionSteps ||
 		response.Operation.Kind != api.DeletionKindSandbox ||
-		response.Operation.TargetID != id || response.Operation.CompletedAt == nil {
-		t.Fatal("delete did not return its completed operation")
+		response.Operation.TargetID != id || !api.ValidDeletionOperationID(response.Operation.ID) {
+		t.Fatal("delete did not return its released operation")
+	}
+	nodes := 0
+	for _, step := range response.Steps {
+		if step.Step != "node" {
+			continue
+		}
+		nodes++
+		if step.Status != "done" || step.DoneAt == nil {
+			t.Fatal("delete returned before every node step was done")
+		}
+	}
+	if nodes == 0 {
+		t.Fatal("delete returned an operation without a node step")
 	}
 	return response.Operation.ID
 }
@@ -1065,6 +1147,11 @@ func (c *e2eCLI) runJSON(t *testing.T, dir string, extra ...string) ([]api.Comma
 	stdout, stderr, code := c.run(t, "run", dir, nil, args...)
 	c.checkSecrets(t, "run", stdout, stderr)
 	frames, summary, errs := e2eParseRunOutput(t, stdout)
+	if len(errs) != 0 {
+		// Shown only when the test fails (or with -v): some callers want
+		// the error event.
+		c.diagnose(t, "run", stdout, stderr)
+	}
 	return frames, summary, errs, code
 }
 
@@ -1304,6 +1391,8 @@ func e2eParseRunOutput(t *testing.T, data []byte) ([]api.CommandStreamFrame, e2e
 // e2eBuildCLI builds the real CLI once, after the service/spec gate.
 func e2eBuildCLI(t *testing.T, root string) string {
 	t.Helper()
+	daemonProcessBuildMu.Lock()
+	defer daemonProcessBuildMu.Unlock()
 	binary := filepath.Join(t.TempDir(), "bbraft")
 	ctx, cancel := context.WithTimeout(t.Context(), daemonProcessBuildTimeout)
 	defer cancel()
@@ -1495,6 +1584,7 @@ func TestE2ECompiledCLI(t *testing.T) {
 	// Gate before any build: no database means a skip, and REQUIRE_ALL means a
 	// failure. The v1 API document is loaded before any process starts.
 	dbtest.PoolConfig(t)
+	t.Parallel() // mostly waits for its child processes
 	v1, extension := daemonProcessValidators(t)
 	root := compat.Root(t)
 
@@ -1523,7 +1613,9 @@ func TestE2ECompiledCLI(t *testing.T) {
 	f.waitNodeFresh(t, time.Time{})
 
 	cli := e2eNewCLI(t, cliBinary, apiProxy.url(), f.secrets, signedProxy)
+	cli.daemons = f
 	otherCLI := e2eNewCLI(t, cliBinary, apiProxy.url(), f.secrets, signedProxy)
+	otherCLI.daemons = f
 	h := &e2eHarness{
 		fixture:     f,
 		node:        node,
@@ -1598,21 +1690,11 @@ func (h *e2eHarness) loginAndScope(t *testing.T) {
 	if list := h.otherCLI.list(t); len(list.Sandboxes) != 0 {
 		t.Fatalf("other owner list has %d sandboxes", len(list.Sandboxes))
 	}
-	mainDigest := sha256.Sum256([]byte(h.fixture.apiKey))
-	mainKey, err := h.fixture.inspection.APIKeyBySHA256(t.Context(), mainDigest)
-	if err != nil {
-		t.Fatal("main api key row is missing")
-	}
-	otherDigest := sha256.Sum256([]byte(h.fixture.otherKey))
-	otherKey, err := h.fixture.inspection.APIKeyBySHA256(t.Context(), otherDigest)
-	if err != nil {
-		t.Fatal("other api key row is missing")
-	}
+	// Last use is written by the api role's batched flush.
+	mainKey := server.APIKeyUsedEventually(t, h.fixture.inspection, sha256.Sum256([]byte(h.fixture.apiKey)))
+	otherKey := server.APIKeyUsedEventually(t, h.fixture.inspection, sha256.Sum256([]byte(h.fixture.otherKey)))
 	if mainKey.AccountID != h.fixture.ownerID || otherKey.AccountID == mainKey.AccountID {
 		t.Fatal("configured keys are not owner-scoped")
-	}
-	if mainKey.LastUsedAt == nil || otherKey.LastUsedAt == nil {
-		t.Fatal("api key last-used was not persisted")
 	}
 }
 
@@ -2012,7 +2094,8 @@ func (h *e2eHarness) restore(t *testing.T, artifact, wantType string, explicit b
 	return id
 }
 
-// deleteWait deletes a sandbox and checks the durable completed operation.
+// deleteWait deletes a sandbox and checks the durable released operation
+// (completed comes a collector grace later).
 func (h *e2eHarness) deleteWait(t *testing.T, id string) {
 	before := h.node.counts().DeleteVM
 	operationID := h.cli.deleteWait(t, id)
@@ -2026,8 +2109,8 @@ func (h *e2eHarness) deleteWait(t *testing.T, id string) {
 		t.Fatal("deleted sandbox row is still live")
 	}
 	operation, err := h.fixture.inspection.DeletionOperation(t.Context(), h.fixture.ownerID, operationID)
-	if err != nil || operation.Status != db.DeletionCompleted {
-		t.Fatal("deletion operation row is not completed")
+	if err != nil || operation.ReleasedAt == nil {
+		t.Fatal("deletion operation row is not released")
 	}
 	if h.node.counts().DeleteVM <= before {
 		t.Fatal("deletion did not reach the node")
@@ -2192,10 +2275,10 @@ func (h *e2eHarness) runHuman(t *testing.T) {
 func (h *e2eHarness) checkUnsupported(t *testing.T) {
 	beforeVMs := len(h.node.createVMs())
 	beforeCreates := h.apiProxy.count("create")
+	// --environment and --no-env are run's own flags since Phase 4 (the
+	// environment stages cover them); --personal is still refused.
 	cases := [][]string{
 		{"--personal"},
-		{"--environment", "x"},
-		{"--no-env"},
 	}
 	for _, extra := range cases {
 		args := append([]string{"run", "--json"}, extra...)
@@ -2366,7 +2449,9 @@ func (h *e2eHarness) validateWire(t *testing.T) {
 	if got := h.apiProxy.count("sandboxes"); got < 2 {
 		t.Errorf("list requests = %d, want at least 2", got)
 	}
-	if got := h.apiProxy.count("getDeletionOperation"); got < 8 {
+	// A wait for a deletion reads the operation, or its steps (the waits for
+	// released do).
+	if got := h.apiProxy.count("getDeletionOperation") + h.apiProxy.count("bbraftGetDeletionSteps"); got < 8 {
 		t.Errorf("deletion polls = %d, want at least 8", got)
 	}
 	if got := h.apiProxy.count("getSavedSnapshot"); got < 2 {

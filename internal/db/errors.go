@@ -67,6 +67,11 @@ var (
 	// smaller disk before the disk could be grown or compacted.
 	ErrTypeTooSmall = errors.New("db: machine type too small for the retained disk")
 
+	// ErrKeptDiskUnsaved means the sandbox's kept disk holds writes that no
+	// completed generation has, so it can only resume on the node that keeps
+	// the disk, and that node cannot take it now (503 no_ready_machine).
+	ErrKeptDiskUnsaved = errors.New("db: the only copy of the sandbox's disk is on a node that cannot take it")
+
 	// ErrNodeUnavailable means the sandbox's node row is gone, so its
 	// retained disk cannot be resumed on the same node.
 	ErrNodeUnavailable = errors.New("db: sandbox node unavailable")

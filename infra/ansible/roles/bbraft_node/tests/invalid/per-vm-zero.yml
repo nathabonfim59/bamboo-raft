@@ -1,0 +1,2 @@
+# The per-VM open stream bound is an integer in 1..65535; zero is refused.
+bbraft_node_port_streams_per_vm: 0

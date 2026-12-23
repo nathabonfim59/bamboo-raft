@@ -35,6 +35,18 @@ const (
 	TypeFileUploadURL        = "file.upload_url"
 )
 
+// Success discriminators of the named-snapshot routes: the saved-snapshot
+// answers under their own type names.
+const (
+	TypeNamedSnapshotList    = "snapshot.named.list"
+	TypeNamedSnapshotInfo    = "snapshot.named.info"
+	TypeNamedSnapshotSaving  = "snapshot.named.saving"
+	TypeNamedSnapshotDeleted = "snapshot.named.deleted"
+)
+
+// TypeCallerAddress is the success discriminator of GET /api/v1/caller-address.
+const TypeCallerAddress = "caller.address"
+
 // SuccessBase is embedded in every success envelope. Type is the stable
 // discriminator; constructors set it.
 type SuccessBase struct {
@@ -160,9 +172,67 @@ type Sandbox struct {
 	SnapshotAvailable   bool       `json:"snapshotAvailable"`
 	SnapshotCompletedAt *time.Time `json:"snapshotCompletedAt"`
 
-	StoppedAt     *time.Time     `json:"stoppedAt,omitzero"`
-	DataExpiredAt *time.Time     `json:"dataExpiredAt,omitzero"`
-	Stop          *StopOperation `json:"stop,omitzero"`
+	StoppedAt     *time.Time `json:"stoppedAt,omitzero"`
+	DataExpiredAt *time.Time `json:"dataExpiredAt,omitzero"`
+	// Stop is the latest stop operation, and an explicit null for a sandbox
+	// that never had one.
+	Stop *StopOperation `json:"stop"`
+
+	// Hydrated reports whether the whole disk of a restored sandbox is local.
+	// A restore is usable and correct while false; chunks keep copying in the
+	// background. A sandbox that restored nothing is hydrated from the start.
+	Hydrated bool `json:"hydrated"`
+	// HydratedAt is when the last restore finished copying the disk in, null
+	// while a restore is still pending or when the sandbox never restored.
+	HydratedAt *time.Time `json:"hydratedAt"`
+	// Hydration is restore progress. GET sets it from the live VM on a ready
+	// sandbox whose restore is still pending; lists and every other response
+	// carry null.
+	Hydration *Hydration `json:"hydration"`
+
+	// Health is HealthDegraded while the machine is alive but the platform
+	// cannot fully reach its guest agent, and HealthOK otherwise, in every
+	// state. HealthReason says why and DegradedSince since when; both are null
+	// unless degraded.
+	Health        string     `json:"health,omitzero"`
+	HealthReason  *string    `json:"healthReason"`
+	DegradedSince *time.Time `json:"degradedSince"`
+
+	// Environment is the current name of the environment the sandbox is pinned
+	// to and EnvironmentVersion the number of the pinned version. Both are null
+	// for a noEnv sandbox, for one whose environment was deleted, and for one
+	// created before environments existed.
+	Environment        *string `json:"environment"`
+	EnvironmentVersion *int    `json:"environmentVersion"`
+
+	// SetupStatus is the outcome of the create's files and setupScript
+	// (pending, running, done, failed), null when the create gave neither.
+	// SetupError says why it failed, null otherwise (sandbox_setup.go).
+	SetupStatus *string `json:"setupStatus"`
+	SetupError  *string `json:"setupError"`
+}
+
+// The values of Sandbox.Health.
+const (
+	HealthOK       = "ok"
+	HealthDegraded = "degraded"
+)
+
+// HydrationPhaseHydrating is the only restore step bamboo-raft reports.
+const HydrationPhaseHydrating = "hydrating"
+
+// Hydration is the restore progress of a sandbox whose disk is still copying
+// in. Entries are 4 MiB disk chunks, not files.
+type Hydration struct {
+	// Phase is the restore step; only HydrationPhaseHydrating is reported.
+	Phase string `json:"phase"`
+	// EntriesDone is the number of disk chunks copied in so far.
+	EntriesDone uint64 `json:"entriesDone"`
+	// EntriesTotal is the number of disk chunks this restore copies in.
+	EntriesTotal uint64 `json:"entriesTotal"`
+	// Percent is EntriesDone of EntriesTotal, capped at 99 because hydration
+	// is the end signal. It is 0 when EntriesTotal is 0.
+	Percent int `json:"percent"`
 }
 
 // SandboxListResponse is the GET /api/v1/sandboxes envelope.
@@ -243,8 +313,9 @@ func NewCreateSandboxBatchResponse(status CreateStatus, ttl *int, sandboxes []Sa
 	return out
 }
 
-// HostedPortInfo is one entry of the hostedPorts create response field. It is
-// part of the pinned shape but hosting is outside the Phase 0.5 subset.
+// HostedPortInfo is one entry of the hostedPorts create response field:
+// what hosting that port answered, or Error and Message when it could not be
+// hosted. URL carries the access token unless the port is public.
 type HostedPortInfo struct {
 	Port        int    `json:"port"`
 	URL         string `json:"url,omitzero"`

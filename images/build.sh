@@ -298,7 +298,7 @@ umask 022
 need() {
 	command -v "$1" >/dev/null 2>&1 || die "missing host tool '$1'; install the packages listed in docs/guest-image.md"
 }
-for tool in curl sha256sum tar xz python3 mkfs.ext4 e2fsck qemu-img jq git apt-get dpkg chroot; do
+for tool in curl sha256sum tar xz python3 mkfs.ext4 e2fsck qemu-img jq git apt-get dpkg chroot gpg gpgv dpkg-deb; do
 	need "$tool"
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' ||
@@ -401,6 +401,30 @@ printf 'images/build: building bbraft-guest\n' >&2
 		-o "$root/usr/local/bin/bbraft-guest" ./cmd/bbraft-guest
 )
 chmod 0755 "$root/usr/local/bin/bbraft-guest"
+# The in-VM `host` alias: argv0 selects the hosted-port CLI instead of the
+# agent (internal/guest/hostcmd).
+ln -sfn bbraft-guest "$root/usr/local/bin/host"
+
+# Agent harness installers: `bbraft-agents install <provider>` runs
+# <provider>.sh from /usr/local/share/bbraft/agents (images/agents/).
+[ -f "$script_dir/agents/bbraft-agents" ] ||
+	die "images/agents/bbraft-agents is missing"
+install -d -m 0755 "$root/usr/local/share/bbraft/agents"
+install -m 0755 "$script_dir/agents/bbraft-agents" "$root/usr/local/bin/bbraft-agents"
+for agent_script in "$script_dir"/agents/*.sh; do
+	[ -f "$agent_script" ] || die "images/agents has no install scripts"
+	install -m 0755 "$agent_script" "$root/usr/local/share/bbraft/agents/$(basename "$agent_script")"
+done
+# The pins the installers check what they download against: sums/<harness>.txt
+# (sha256sum format), locks/<harness>/ (npm lockfiles, pip requirements with
+# hashes) and lib/common.sh (the shared fetch-and-verify helpers).
+for agent_dir in lib sums locks; do
+	[ -d "$script_dir/agents/$agent_dir" ] || die "images/agents/$agent_dir is missing"
+	rm -rf "${root:?}/usr/local/share/bbraft/agents/${agent_dir:?}"
+	cp -r "$script_dir/agents/$agent_dir" "$root/usr/local/share/bbraft/agents/$agent_dir"
+	find "$root/usr/local/share/bbraft/agents/$agent_dir" -type d -exec chmod 0755 {} +
+	find "$root/usr/local/share/bbraft/agents/$agent_dir" -type f -exec chmod 0644 {} +
+done
 
 # Pinned Go toolchain (version from go.mod).
 go_tar="$cache/go$GO_VERSION.linux-amd64.tar.gz"
@@ -421,19 +445,60 @@ for binary in node npm npx corepack; do
 	ln -sfn "/usr/local/node/bin/$binary" "$root/usr/local/bin/$binary"
 done
 
+# Chromium: the .debs pinned in chromium/sums.txt, checked against the signed
+# archive index and their sha256, unpacked into /opt/chromium (no maintainer
+# script runs). Its library Depends must already be in the image.
+"$script_dir/chromium_fetch.sh" install "$root" "$cache/chromium"
+ln -sfn chromium "$root/usr/local/bin/google-chrome-stable"
+ln -sfn bbraft-record-desktop "$root/usr/local/bin/ascii-record-desktop"
+
 # Installed files that build.sh depends on; catch a broken extra tree early.
 for path in \
 	usr/local/bin/bbraft-guest \
+	usr/local/bin/host \
+	usr/local/bin/bbraft-agents \
+	usr/local/share/bbraft/agents/claude.sh \
+	usr/local/share/bbraft/agents/codex.sh \
+	usr/local/share/bbraft/agents/pi.sh \
+	usr/local/share/bbraft/agents/prime.sh \
+	usr/local/share/bbraft/agents/opencode.sh \
+	usr/local/share/bbraft/agents/mistral.sh \
+	usr/local/share/bbraft/agents/kimi.sh \
+	usr/local/share/bbraft/agents/lib/common.sh \
+	usr/local/share/bbraft/agents/sums/uv.txt \
+	usr/local/share/bbraft/agents/sums/python.txt \
+	usr/local/share/bbraft/agents/locks/codex/package-lock.json \
+	usr/local/share/bbraft/agents/locks/pi/package-lock.json \
+	usr/local/share/bbraft/agents/locks/mistral/requirements-x86_64.txt \
+	usr/local/share/bbraft/agents/locks/mistral/python-downloads-x86_64.json \
+	usr/local/share/bbraft/agents/sums/opencode.txt \
+	usr/local/share/bbraft/agents/sums/kimi.txt \
+	usr/local/share/bbraft/agents/sums/kimi-binary.txt \
+	usr/local/share/bbraft/agents/sums/prime.txt \
 	usr/local/bin/bbraft-toolchain-check \
+	usr/local/bin/chromium \
+	usr/local/bin/google-chrome-stable \
+	usr/local/bin/bbraft-record-desktop \
+	usr/local/bin/ascii-record-desktop \
+	opt/chromium/usr/lib/chromium/chromium \
+	etc/apparmor.d/bbraft-chromium \
+	etc/profile.d/35-bbraft-display.sh \
+	usr/local/libexec/bbraft-desktop \
+	usr/local/libexec/bbraft-browser \
 	usr/local/sbin/bbraft-grow-root \
 	usr/local/sbin/bbraft-network-config \
 	usr/local/sbin/bbraft-ssh-host-key \
+	usr/lib/systemd/system/bbraft-agent-server.service \
+	usr/lib/systemd/system/bbraft-browser.service \
+	usr/lib/systemd/system/bbraft-desktop.service \
 	usr/lib/systemd/system/bbraft-guest.service \
 	usr/lib/systemd/system/bbraft-grow-root.service \
 	usr/lib/systemd/system/bbraft-network-config.service \
 	usr/lib/systemd/system/bbraft-ssh-host-key.service \
 	etc/systemd/system/systemd-networkd.service.d/10-bbraft-network-config.conf \
 	etc/ssh/sshd_config \
+	etc/profile.d/30-bbraft-env.sh \
+	etc/gitconfig \
 	etc/bbraft/guest.env \
 	usr/sbin/sshd \
 	usr/bin/ssh-keygen \
@@ -441,9 +506,20 @@ for path in \
 	[ -e "$root/$path" ] || die "image is missing $path (check images/mkosi.extra and mkosi.conf)"
 done
 chmod 0755 "$root/usr/local/bin/bbraft-toolchain-check" \
+	"$root/usr/local/bin/chromium" \
+	"$root/usr/local/bin/bbraft-record-desktop" \
+	"$root/usr/local/libexec/bbraft-desktop" \
+	"$root/usr/local/libexec/bbraft-browser" \
 	"$root/usr/local/sbin/bbraft-grow-root" \
 	"$root/usr/local/sbin/bbraft-network-config" \
 	"$root/usr/local/sbin/bbraft-ssh-host-key"
+
+# sshd runs its AuthorizedKeysCommand only if root owns the program and every
+# directory above it and nobody else can write there. Otherwise no key works.
+for path in / /usr /usr/local /usr/local/bin /usr/local/bin/bbraft-guest; do
+	[ -z "$(find "$root$path" -maxdepth 0 \( ! -uid 0 -o -perm /022 \))" ] ||
+		die "sshd would not trust $path in the image: $(stat -c 'uid %u, mode %a' "$root$path")"
+done
 
 # Image immutability for SSH identity: no private host key may be baked into
 # the tree. bbraft-ssh-host-key.service generates one in /run/ssh per boot.
@@ -551,6 +627,7 @@ jq -n \
 	'{
 		schemaVersion: 1,
 		id: $id,
+		features: ["desktop"],
 		createdAt: $created_at,
 		sourceDateEpoch: $source_date_epoch,
 		distribution: ({

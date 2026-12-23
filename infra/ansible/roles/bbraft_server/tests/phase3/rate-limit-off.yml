@@ -1,0 +1,9 @@
+# 0 turns the per-address limit off and must reach the binary, whose own
+# default is 10000.
+bbraft_server_ip_rate_limit: 0
+
+p3_present:
+  - '-server.ip-rate-limit "0"'
+p3_absent:
+  - -server.trusted-proxies
+  - -server.ip-rate-limit-tracked

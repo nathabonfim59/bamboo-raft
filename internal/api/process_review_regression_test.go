@@ -351,7 +351,8 @@ func TestCommandStatusRejectsMalformedStoredRecord(t *testing.T) {
 		{"foreign owner", func(r *db.CommandRecord) { r.OwnerID = uuid.MustParse("018f4b1c-7e2d-7a3b-9c4d-000000000002") }},
 		{"foreign sandbox", func(r *db.CommandRecord) { r.SandboxID = "bx_other" }},
 		{"wrong process id", func(r *db.CommandRecord) { r.ProcessID = 99 }},
-		{"wrong mode", func(r *db.CommandRecord) { r.Mode = "sync" }},
+		// A record of another mode is not malformed: it is 404, see
+		// TestProcessRoutesOnlyDetached.
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

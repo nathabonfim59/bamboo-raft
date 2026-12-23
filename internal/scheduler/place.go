@@ -16,6 +16,7 @@ import (
 
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
+	"github.com/nathabonfim59/bamboo-raft/internal/snapformat"
 )
 
 // PlaceRequest describes the node a sandbox needs.
@@ -33,6 +34,31 @@ type PlaceRequest struct {
 	// NeedObjectStore skips nodes marked without a usable object store
 	// ([db.Node.ObjectStoreOK] false); set for manifest restores.
 	NeedObjectStore bool
+	// NeedEnvironment keeps only nodes whose live Info has the environment
+	// feature: the sandbox gets an environment, or its disk must be scrubbed
+	// before anyone gets in.
+	NeedEnvironment bool
+	// Manifest, when not empty, is the exact manifest key the sandbox
+	// restores. Nodes whose live Info lists it in RecentManifests rank above
+	// those that do not (their chunk cache saves the download); the chain it
+	// names is used when Chain is empty.
+	Manifest string
+	// Chain, when not empty, is the snapshot chain id whose generations the
+	// sandbox restores, known when the generation is not (a fork of a running
+	// source cuts its generation later). Nodes listing any manifest of the
+	// chain rank above those that list none, below an exact Manifest match.
+	Chain string
+	// Rebalance lets an [ErrNoCapacity] answer make room first by evicting
+	// safe stopped disks (-lifecycle.rebalance, when the scheduler has it
+	// enabled). Set it only for a single create, fork or resume without
+	// failFast: never for a count batch, a failFast admission or lifecycle
+	// moves.
+	Rebalance bool
+	// PoolRoom lets an [ErrNoCapacity] answer place once more counting each
+	// node's ready pool VMs as room (a create gives them up); candidates
+	// found that way have Yield set. Only for a single create (Admit), and
+	// before rebalancing evicts anything.
+	PoolRoom bool
 }
 
 // Candidate is one node that passed placement: fresh, connected, with room
@@ -41,6 +67,10 @@ type PlaceRequest struct {
 type Candidate struct {
 	Node db.Node
 	Info *nodev1.InfoResponse
+	// Yield: the node has room only once its ready pool VMs give theirs up
+	// (Node.PoolReady); the create must be made with
+	// [db.CreateSandboxParams.YieldPool].
+	Yield bool
 }
 
 // Place lists the nodes that can take req, best first. Candidates are fresh
@@ -49,20 +79,48 @@ type Candidate struct {
 // probed live through the gateway (concurrently, each probe bounded by the
 // probe timeout and all of them by ctx, so a failFast deadline set by the
 // caller holds) and must still fit and, with req.Image, list that image.
-// Under a caller deadline shorter than the probe timeout (failFast), once a
-// node qualifies and every preferred node answered, slower probes get a
-// short grace and are then cut off, so one hung node cannot spend the
-// caller's budget; otherwise Place waits for every probe.
-// Ranking: nodes in req.Prefer first in that order, then the most free
-// memory, then the most free vCPUs, then node id.
+// Under a caller deadline shorter than the probe timeout (failFast), each
+// probe is also bounded to its share of the time left (see [probeShare]), and
+// once a node qualifies and every preferred node answered or ran out of its
+// share, slower probes get a short grace and are then cut off, so one hung
+// node cannot spend the caller's budget; otherwise Place waits for every
+// probe.
+// Ranking: nodes in req.Prefer first in that order, then the cache score
+// (see [cacheScore]: nodes whose live RecentManifests hold req.Manifest, then
+// those holding a manifest of the same chain), then the most free memory,
+// then the most free vCPUs, then node id.
+//
+// With rebalancing enabled ([Options.RebalanceStore]) and req.Rebalance set,
+// an [ErrNoCapacity] answer first makes room by evicting safe stopped disks
+// on one node (see rebalance.go) and places once more; without them Place
+// does no extra work. Before that, with the warm pool on ([Options.Pool]) and
+// req.PoolRoom set, it places once more counting each node's ready pool VMs
+// as room (candidates with Yield set).
 //
 // No fresh node with room answers [ErrNoCapacity]. Nodes with room that none
 // passed the probe, the image or the object-store filter answer [ErrNoNode]
 // (joined with ctx's error when its deadline cut the probes); probed nodes
-// that are all full answer [ErrNoCapacity]. The reservation itself is made
+// that are all full, or lack the environment feature the request needs, answer
+// [ErrNoCapacity]. The reservation itself is made
 // later by the caller's transaction, which re-verifies capacity.
 func (s *Scheduler) Place(ctx context.Context, req PlaceRequest) ([]Candidate, error) {
-	nodes, err := s.store.NodesWithCapacity(ctx, req.Reserve, s.freshWithin)
+	return s.placeOrMakeRoom(ctx, req)
+}
+
+// place is Place without rebalancing or pool room.
+func (s *Scheduler) place(ctx context.Context, req PlaceRequest) ([]Candidate, error) {
+	return s.placeFrom(ctx, req, false)
+}
+
+// placeFrom is place; with yield it lists nodes with the room of their ready
+// pool VMs ([PoolStore]), checks the live Info with that room added back
+// ([withPoolRoom]) and marks the candidates Yield.
+func (s *Scheduler) placeFrom(ctx context.Context, req PlaceRequest, yield bool) ([]Candidate, error) {
+	list := s.store.NodesWithCapacity
+	if yield {
+		list = s.pool.NodesWithPoolRoom
+	}
+	nodes, err := list(ctx, req.Reserve, s.freshWithin)
 	if err != nil {
 		return nil, fmt.Errorf("scheduler: list nodes: %w", err)
 	}
@@ -71,8 +129,9 @@ func (s *Scheduler) Place(ctx context.Context, req PlaceRequest) ([]Candidate, e
 		return nil, ErrNoCapacity
 	}
 
-	infos := s.probeAll(ctx, nodes, req.NeedObjectStore, req.Prefer, func(info *nodev1.InfoResponse) bool {
-		return (req.Image == "" || hasImage(info, req.Image)) && fits(info, req.Reserve)
+	infos := s.probeAll(ctx, nodes, req.NeedObjectStore, req.Prefer, func(i int, info *nodev1.InfoResponse) bool {
+		return (req.Image == "" || hasImage(info, req.Image)) && takesEnvironment(info, req.NeedEnvironment) &&
+			fits(withPoolRoom(info, nodes[i].PoolReady), req.Reserve)
 	})
 
 	var (
@@ -89,14 +148,18 @@ func (s *Scheduler) Place(ctx context.Context, req PlaceRequest) ([]Candidate, e
 			continue
 		}
 		probed++
-		if !fits(info, req.Reserve) {
-			s.logNoRoom("placement", node.ID, capacityShortfalls(info, req.Reserve))
+		if !takesEnvironment(info, req.NeedEnvironment) {
+			s.log.Debug("placement skipped node", "node", node.ID, "reason", "no environment feature")
 			continue
 		}
-		out = append(out, Candidate{Node: node, Info: info})
+		if offer := withPoolRoom(info, node.PoolReady); !fits(offer, req.Reserve) {
+			s.logNoRoom("placement", node.ID, capacityShortfalls(offer, req.Reserve))
+			continue
+		}
+		out = append(out, Candidate{Node: node, Info: info, Yield: yield})
 	}
 	if len(out) > 0 {
-		slices.SortFunc(out, func(a, b Candidate) int { return compareCandidates(req.Prefer, a, b) })
+		rankCandidates(req, out)
 		return out, nil
 	}
 	if probed == 0 {
@@ -124,7 +187,7 @@ const placementRankGrace = 100 * time.Millisecond
 // answered or failed, cancelling and joining the rest, so locality is never
 // lost to the cut.
 func (s *Scheduler) probeAll(ctx context.Context, nodes []db.Node, needObjectStore bool, prefer []string,
-	usable func(*nodev1.InfoResponse) bool,
+	usable func(i int, info *nodev1.InfoResponse) bool,
 ) []*nodev1.InfoResponse {
 	deadline, hasDeadline := ctx.Deadline()
 	mayCut := hasDeadline && time.Until(deadline) < s.probeTimeout
@@ -136,6 +199,12 @@ func (s *Scheduler) probeAll(ctx context.Context, nodes []db.Node, needObjectSto
 		info *nodev1.InfoResponse
 	}
 	answers := make(chan answer, len(nodes))
+	// Under failFast no probe, a preferred node's included, may take more
+	// than its share of what is left.
+	var share time.Duration
+	if mayCut {
+		share = probeShare(time.Until(deadline), len(nodes))
+	}
 	var wg sync.WaitGroup
 	for i, node := range nodes {
 		if needObjectStore && !node.ObjectStoreOK {
@@ -144,7 +213,13 @@ func (s *Scheduler) probeAll(ctx context.Context, nodes []db.Node, needObjectSto
 			continue
 		}
 		wg.Go(func() {
-			info, err := s.probe(pctx, node.ID)
+			probeCtx := pctx
+			if share > 0 {
+				var cancel context.CancelFunc
+				probeCtx, cancel = context.WithTimeout(pctx, share)
+				defer cancel()
+			}
+			info, err := s.probe(probeCtx, node.ID)
 			if err != nil {
 				if pctx.Err() == nil || ctx.Err() != nil {
 					s.log.Warn("placement probe failed", "node", node.ID, "reason", probeReason(err))
@@ -177,7 +252,7 @@ func (s *Scheduler) probeAll(ctx context.Context, nodes []db.Node, needObjectSto
 			if slices.Contains(prefer, nodes[a.i].ID) {
 				pendingPrefer--
 			}
-			haveUsable = haveUsable || (a.info != nil && usable(a.info))
+			haveUsable = haveUsable || (a.info != nil && usable(a.i, a.info))
 			if mayCut && grace == nil && haveUsable && pendingPrefer == 0 {
 				t := time.NewTimer(placementRankGrace)
 				defer t.Stop()
@@ -190,9 +265,63 @@ func (s *Scheduler) probeAll(ctx context.Context, nodes []db.Node, needObjectSto
 	return infos
 }
 
-// compareCandidates orders by preference rank, then free memory and vCPUs
-// (most first), then id.
-func compareCandidates(prefer []string, a, b Candidate) int {
+// Cache scores of [cacheScore].
+const (
+	cacheMiss  = 0 // no listed manifest of the restored chain
+	cacheChain = 1 // a manifest of the same chain
+	cacheExact = 2 // the exact manifest
+)
+
+// cacheScore rates how likely a node's chunk cache already holds the disk req
+// restores, from the manifests the node reported in its live Info: 2 when
+// RecentManifests lists req.Manifest, 1 when it lists any other manifest of
+// the same chain (the one req.Chain names, else the one req.Manifest is in),
+// 0 otherwise. Keys that do not parse never match a chain.
+func cacheScore(req PlaceRequest, info *nodev1.InfoResponse) int {
+	if req.Manifest == "" && req.Chain == "" {
+		return cacheMiss
+	}
+	chain := req.Chain
+	if chain == "" {
+		if c, _, err := snapformat.ParseManifestKey(req.Manifest); err == nil {
+			chain = c
+		}
+	}
+	score := cacheMiss
+	for _, key := range info.GetRecentManifests() {
+		if req.Manifest != "" && key == req.Manifest {
+			return cacheExact
+		}
+		if score < cacheChain && chain != "" {
+			if c, _, err := snapformat.ParseManifestKey(key); err == nil && c == chain {
+				score = cacheChain
+			}
+		}
+	}
+	return score
+}
+
+// rankCandidate is a candidate with its cache score, computed once.
+type rankCandidate struct {
+	Candidate
+	cache int
+}
+
+// rankCandidates sorts out in place, best first: see [compareCandidates].
+func rankCandidates(req PlaceRequest, out []Candidate) {
+	ranked := make([]rankCandidate, len(out))
+	for i, c := range out {
+		ranked[i] = rankCandidate{Candidate: c, cache: cacheScore(req, c.Info)}
+	}
+	slices.SortFunc(ranked, func(a, b rankCandidate) int { return compareCandidates(req.Prefer, a, b) })
+	for i, r := range ranked {
+		out[i] = r.Candidate
+	}
+}
+
+// compareCandidates orders by preference rank, then cache score (highest
+// first), then free memory and vCPUs (most first), then id.
+func compareCandidates(prefer []string, a, b rankCandidate) int {
 	rank := func(id string) int {
 		if i := slices.Index(prefer, id); i >= 0 {
 			return i
@@ -202,6 +331,7 @@ func compareCandidates(prefer []string, a, b Candidate) int {
 	fa, fb := a.Node.Free(), b.Node.Free()
 	return cmp.Or(
 		cmp.Compare(rank(a.Node.ID), rank(b.Node.ID)),
+		cmp.Compare(b.cache, a.cache),
 		cmp.Compare(fb.MemoryMiB, fa.MemoryMiB),
 		cmp.Compare(fb.VCPUs, fa.VCPUs),
 		cmp.Compare(a.Node.ID, b.Node.ID),
@@ -231,6 +361,9 @@ type GenerationSource struct {
 	// Prefer lists node ids to try first (the node that wrote the
 	// generation, the source sandbox's node).
 	Prefer []string
+	// SavedSnapshotID is the saved_snapshots row the source was resolved
+	// from; nil for a fork or any source that is not a saved snapshot.
+	SavedSnapshotID *uuid.UUID
 }
 
 // sourceReserve is req.Reserve with the disk grown to hold the source
@@ -248,6 +381,7 @@ func sourcePlacement(req AdmitRequest) PlaceRequest {
 		Image:           req.Source.Image,
 		Prefer:          req.Source.Prefer,
 		NeedObjectStore: true,
+		Manifest:        req.Source.ManifestKey,
 	}
 }
 
@@ -269,18 +403,24 @@ func createParams(req AdmitRequest, nodeID string) db.CreateSandboxParams {
 		RequestSHA256:    req.RequestSHA256,
 		Restore:          req.Restore,
 		SnapshotsEnabled: req.SnapshotsEnabled,
+		Monitoring:       req.Monitoring,
+		CreatedByKeyID:   req.CreatedByKeyID,
 		ShareID:          req.ShareID,
+		HostedPorts:      req.HostedPorts,
+		Environment:      req.Environment,
+		Setup:            req.Setup,
 	}
 	if req.Source != nil {
 		p.FromManifest = req.Source.ManifestKey
 		p.SourceGenerationID = new(req.Source.GenerationID)
+		p.SavedSnapshotID = req.Source.SavedSnapshotID
 	}
 	return p
 }
 
 // AdmitBatch places and atomically creates a batch of sandboxes from one
 // generation (a create with count): all of them or none. Every request must
-// carry the same owner and the same Source; only reqs[0]'s idempotency key
+// carry the same owner, the same Source and the same Environment; only reqs[0]'s idempotency key
 // and request hash are used, and they key the whole batch: a replay returns
 // every sandbox of it in creation order, checked before any placement like
 // [Scheduler.Admit]. FailFast is refused (the v1 API rejects count with
@@ -304,6 +444,8 @@ func (s *Scheduler) AdmitBatch(ctx context.Context, reqs []AdmitRequest) ([]db.C
 			return nil, errors.New("scheduler: a batch belongs to one owner")
 		case r.Source == nil || r.Source.GenerationID != first.Source.GenerationID:
 			return nil, errors.New("scheduler: a batch creates from one generation")
+		case r.Environment != first.Environment:
+			return nil, errors.New("scheduler: a batch has one environment")
 		case r.FailFast:
 			return nil, errors.New("scheduler: batch admission does not take failFast")
 		case r.Restore != nil || r.From != "":
@@ -327,7 +469,14 @@ func (s *Scheduler) AdmitBatch(ctx context.Context, reqs []AdmitRequest) ([]db.C
 		return res, err
 	}
 
-	cands, err := s.Place(ctx, sourcePlacement(reqs[0]))
+	place := sourcePlacement(reqs[0])
+	var (
+		cands []Candidate
+		err   error
+	)
+	if place.NeedEnvironment, err = s.store.StartNeedsEnvironment(ctx, createStart(reqs[0])); err == nil {
+		cands, err = s.Place(ctx, place)
+	}
 	if err != nil {
 		if res, found, rerr := s.replayBatch(ctx, first); rerr == nil && found {
 			return res, nil

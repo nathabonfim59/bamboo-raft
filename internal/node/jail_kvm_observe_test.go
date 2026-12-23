@@ -142,10 +142,7 @@ func (a *jailKVMAttempt) qemu(t *testing.T, sandbox string) jailKVMQEMU {
 	if err != nil {
 		t.Fatalf("vm manifest of %s: %v", sandbox, err)
 	}
-	boot, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
-	if err != nil {
-		t.Fatal(err)
-	}
+	boot := a.unitBootID(t)
 	pid := strconv.Itoa(rec.PID)
 	statRaw, err := os.ReadFile("/proc/" + pid + "/stat")
 	if err != nil {
@@ -164,7 +161,7 @@ func (a *jailKVMAttempt) qemu(t *testing.T, sandbox string) jailKVMQEMU {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := jailKVMCrossCheckQEMU(rec, meta, strings.TrimSpace(string(boot)), start, string(cg), string(procs), a.rendered.Service, sandbox); err != nil {
+	if err := jailKVMCrossCheckQEMU(rec, meta, boot, start, string(cg), string(procs), a.rendered.Service, sandbox); err != nil {
 		t.Fatal(err)
 	}
 	vmDir := filepath.Join(data, "vms", sandbox)
@@ -191,10 +188,29 @@ func jailKVMNamespaces(pid int) map[string]string {
 	return out
 }
 
+// jailKVMListPasses bounds how often jailKVMListFDs starts over.
+const jailKVMListPasses = 10
+
 // jailKVMProcFDs lists a process's descriptors (bounded) with the readlink
 // and the stat through each.
 func jailKVMProcFDs(pid int, limit int) ([]jailKVMFD, error) {
-	dir := fmt.Sprintf("/proc/%d/fd", pid)
+	return jailKVMListFDs(fmt.Sprintf("/proc/%d/fd", pid), limit, unix.Stat)
+}
+
+// jailKVMListFDs is jailKVMProcFDs on a directory. A live QEMU opens and
+// closes descriptors, so one may be gone by its stat: the whole listing then
+// starts over, and the result is always one complete pass. An entry is never
+// skipped, which would let an exited process pass with no descriptors.
+func jailKVMListFDs(dir string, limit int, stat func(string, *unix.Stat_t) error) ([]jailKVMFD, error) {
+	for pass := 1; ; pass++ {
+		fds, err := jailKVMListFDsOnce(dir, limit, stat)
+		if !errors.Is(err, unix.ENOENT) || pass == jailKVMListPasses {
+			return fds, err
+		}
+	}
+}
+
+func jailKVMListFDsOnce(dir string, limit int, stat func(string, *unix.Stat_t) error) ([]jailKVMFD, error) {
 	d, err := os.Open(dir)
 	if err != nil {
 		return nil, err
@@ -215,7 +231,7 @@ func jailKVMProcFDs(pid int, limit int) ([]jailKVMFD, error) {
 		}
 		link, _ := os.Readlink(filepath.Join(dir, name))
 		var st unix.Stat_t
-		if err := unix.Stat(filepath.Join(dir, name), &st); err != nil {
+		if err := stat(filepath.Join(dir, name), &st); err != nil {
 			return nil, fmt.Errorf("%s/%s (%s): %w", dir, name, link, err)
 		}
 		fds = append(fds, jailKVMFD{Num: n, Link: link, ID: jailKVMIdentity{Dev: st.Dev, Ino: st.Ino}, Mode: st.Mode, Rdev: st.Rdev})

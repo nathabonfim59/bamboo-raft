@@ -1,0 +1,22 @@
+# hand-written: a file change, a failed command with output, a usage limit, a compaction told twice (thread/compacted and its contextCompaction item) then another one (item only), and a turn that fails with an error quoting the prompt.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_x","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_x","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_x","turn":{"id":"turn_x","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"fileChange","id":"fc_1","status":"inProgress","changes":[{"path":"/w/a.txt","kind":{"type":"add"},"diff":"+hello"}]},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/completed","params":{"item":{"type":"fileChange","id":"fc_1","status":"completed","changes":[{"path":"/w/a.txt","kind":{"type":"add"},"diff":"+hello"}]},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_x1","text":""},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_x","turnId":"turn_x","itemId":"msg_x1","delta":"Now the tests."}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_x1","text":"Now the tests."},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/started","params":{"item":{"type":"commandExecution","id":"cmd_1","command":"make test","cwd":"/w","status":"inProgress","commandActions":[],"aggregatedOutput":null,"exitCode":null},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/completed","params":{"item":{"type":"commandExecution","id":"cmd_1","command":"make test","cwd":"/w","status":"failed","commandActions":[],"aggregatedOutput":"FAIL\n","exitCode":2},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","rateLimitReachedType":null}}}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","rateLimitReachedType":"rate_limit_reached"}}}
+{"method":"account/rateLimits/updated","params":{"rateLimits":{"limitId":"codex","rateLimitReachedType":"rate_limit_reached"}}}
+{"method":"thread/compacted","params":{"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/started","params":{"item":{"type":"contextCompaction","id":"cc_1"},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"cc_1"},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"item/completed","params":{"item":{"type":"contextCompaction","id":"cc_2"},"threadId":"thr_x","turnId":"turn_x"}}
+{"method":"error","params":{"threadId":"thr_x","turnId":"turn_x","willRetry":true,"error":{"message":"retrying","codexErrorInfo":"serverOverloaded"}}}
+{"method":"error","params":{"threadId":"thr_x","turnId":"turn_x","willRetry":false,"error":{"message":"usage limit hit","codexErrorInfo":"usageLimitExceeded"}}}
+{"method":"turn/completed","params":{"threadId":"thr_x","turn":{"id":"turn_x","items":[],"status":"failed","error":{"message":"the request failed: PROMPT-CANARY-do-the-secret-thing","codexErrorInfo":"other"}}}}

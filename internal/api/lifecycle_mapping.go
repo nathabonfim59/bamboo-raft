@@ -60,17 +60,21 @@ func sandboxView(ctx context.Context, stops StopReader, owner uuid.UUID, row db.
 }
 
 // coreSandboxView is the core get/list conversion with its safe error
-// mapping. A cancellation writes nothing.
-func (h *coreHandlers) coreSandboxView(ctx context.Context, owner uuid.UUID, row db.Sandbox) (Sandbox, *apierr.Error) {
+// mapping. probe marks the desktop availability the row's node supports; a
+// nil probe leaves it false. A cancellation writes nothing.
+func (h *coreHandlers) coreSandboxView(ctx context.Context, owner uuid.UUID, row db.Sandbox, probe *desktopFeatureProbe) (Sandbox, *apierr.Error) {
 	out, err := sandboxView(ctx, h.stops, owner, row)
-	if err == nil {
-		return out, nil
+	if err != nil {
+		if ctx.Err() != nil {
+			return Sandbox{}, nil
+		}
+		h.logger.ErrorContext(ctx, "api: core stop metadata failed", "error", lifecycleErrorName(err))
+		return Sandbox{}, coreInternal()
 	}
-	if ctx.Err() != nil {
-		return Sandbox{}, nil
+	if probe != nil {
+		probe.mark(ctx, &out, row)
 	}
-	h.logger.ErrorContext(ctx, "api: core stop metadata failed", "error", lifecycleErrorName(err))
-	return Sandbox{}, coreInternal()
+	return out, nil
 }
 
 // updateFailure maps a PATCH persistence failure to the pinned safe error. A
@@ -79,6 +83,9 @@ func (h *coreHandlers) coreSandboxView(ctx context.Context, owner uuid.UUID, row
 func updateFailure(ctx context.Context, logger *slog.Logger, err error) *apierr.Error {
 	if ctx.Err() != nil {
 		return nil
+	}
+	if apiErr := quotaFailure(err); apiErr != nil {
+		return apiErr
 	}
 	switch {
 	case errors.Is(err, db.ErrNotFound):
@@ -93,6 +100,23 @@ func updateFailure(ctx context.Context, logger *slog.Logger, err error) *apierr.
 	return lifecycleInternal(ctx, logger, "update sandbox", err)
 }
 
+// sandboxBusyRetrySeconds is the Retry-After of a sandbox_busy answer: other
+// work on the sandbox usually ends within moments, so clients come back soon.
+const sandboxBusyRetrySeconds = 2
+
+// sandboxBusy is the 503 of an accept (stop, resume or delete) whose wait for
+// the sandbox lock ran out ([db.IsLockTimeout]): nothing was changed and the
+// same request may be sent again after Retry-After. It logs a warning naming
+// the operation only; the error text can hold SQL and is never logged.
+func sandboxBusy(ctx context.Context, logger *slog.Logger, operation string) *apierr.Error {
+	logger.WarnContext(ctx, "api: sandbox busy", "operation", operation)
+	out := apierr.New(http.StatusServiceUnavailable, apierr.CodeSandboxBusy,
+		"other work on the sandbox is still running; try again").
+		Retryable(true).RetryAfterSeconds(sandboxBusyRetrySeconds)
+	out.RetryAfter = sandboxBusyRetrySeconds
+	return out
+}
+
 // stopFailure maps a stop acceptance failure. The pinned stop table has only
 // 400/401/404/500 for local faults; an unsupported state is a documented
 // BadRequest rather than an undocumented 409.
@@ -101,10 +125,18 @@ func stopFailure(ctx context.Context, logger *slog.Logger, err error) *apierr.Er
 		return nil
 	}
 	switch {
+	case db.IsLockTimeout(err):
+		return sandboxBusy(ctx, logger, "stop sandbox")
 	case errors.Is(err, db.ErrNotFound):
 		return coreNotFound()
 	case errors.Is(err, db.ErrInvalidState):
 		return coreInvalidJSON("sandbox cannot be stopped in its current state")
+	case errors.Is(err, db.ErrMemoryDisabled):
+		return apierr.New(http.StatusConflict, apierr.CodeMemorySnapshotsDisabled,
+			"this server keeps no memory snapshots: turn on memory snapshots in the server's settings, or stop the sandbox without --memory").Retryable(false)
+	case errors.Is(err, db.ErrMemoryNotAllowed):
+		return apierr.New(http.StatusConflict, apierr.CodeMemoryNotAllowed,
+			"this sandbox may keep no memory: its account keeps no data (zero data retention) or it was created with snapshots off; stop it without --memory").Retryable(false)
 	}
 	return lifecycleInternal(ctx, logger, "stop sandbox", err)
 }
@@ -144,6 +176,15 @@ func resumeFailure(ctx context.Context, logger *slog.Logger, capacityRetry int, 
 	if apiErr, ok := errors.AsType[*apierr.Error](err); ok {
 		return apiErr
 	}
+	if db.IsLockTimeout(err) {
+		return sandboxBusy(ctx, logger, "resume sandbox")
+	}
+	if apiErr := quotaFailure(err); apiErr != nil {
+		return apiErr
+	}
+	if apiErr := environmentFailure(err); apiErr != nil {
+		return apiErr
+	}
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		return coreNotFound()
@@ -159,6 +200,11 @@ func resumeFailure(ctx context.Context, logger *slog.Logger, capacityRetry int, 
 		// The last generation was purged between the read and the
 		// admission: a retry resolves it from the new latest one.
 		return coreConflict("the sandbox's snapshot changed while the resume was accepted")
+	case errors.Is(err, db.ErrKeptDiskUnsaved):
+		// Before the capacity and node errors it may be joined with.
+		return apierr.New(http.StatusServiceUnavailable, apierr.CodeNoReadyMachine,
+			"the only copy of this sandbox's disk is on a node that is unavailable or full; it resumes when that node can take it").
+			Retryable(true).RetryAfterSeconds(lifecycleRetrySeconds(capacityRetry))
 	case errors.Is(err, db.ErrNoCapacity), errors.Is(err, ErrNoReadyMachine),
 		errors.Is(err, scheduler.ErrNoCapacity), errors.Is(err, scheduler.ErrNoNode):
 		return coreNoReadyMachine(lifecycleRetrySeconds(capacityRetry))
@@ -183,14 +229,14 @@ func resumeFailure(ctx context.Context, logger *slog.Logger, capacityRetry int, 
 }
 
 // resumeStateFailure chooses the pinned 409 code for a state that cannot be
-// resumed. A provisioning sandbox is already resuming; a running sandbox that
+// resumed. A starting sandbox is already resuming; a running sandbox that
 // was asked to change shape, environment or noEnv must be stopped first; every
 // other state is a plain conflict.
 func resumeStateFailure(row db.Sandbox, changes resumeChanges) *apierr.Error {
 	switch row.State {
 	case db.StateError:
 		return sandboxNotReady()
-	case db.StateProvisioning:
+	case db.StateProvisioning, db.StateProvisioned, db.StateCloning:
 		return apierr.New(http.StatusConflict, apierr.CodeSandboxResuming,
 			"the sandbox is already resuming").Retryable(true)
 	case db.StateReady, db.StateIdle, db.StateRunning:

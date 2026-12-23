@@ -198,14 +198,19 @@ func waitNewLink(t *testing.T, hub *nodelink.Hub, id string, old *nodelink.Link)
 func TestConformanceThroughGateway(t *testing.T) {
 	hub, hubAddr := startHub(t)
 	fake := nodefake.New("node-a", t.TempDir())
+	fake.LazyRestore, fake.HydrateDuration = true, 300*time.Millisecond
 	startNode(t, hubAddr, "node-a", nodeSecret, fake)
 	waitLink(t, hub, "node-a")
 	gwAddr := startGateway(t, hub)
 	client := dialGateway(t, gwAddr, "node-a")
-	nodetest.Run(t, client, nodetest.Options{
+	nodetest.Run(t, client, nodetest.FakeHooks(fake, nodetest.Options{
 		Phase1: nodetest.AllPhase1,
-		Phase2: nodetest.Phase2{Snapshots: true, Reset: true, Store: fake.Store},
-	})
+		Phase2: nodetest.Phase2{Snapshots: true, Reset: true, Lazy: true, Store: fake.Store},
+		Phase3: nodetest.AllPhase3,
+		Phase4: nodetest.AllPhase4,
+		Phase5: nodetest.AllPhase5,
+		Phase7: nodetest.AllPhase7(),
+	}))
 }
 
 func TestNewValidation(t *testing.T) {

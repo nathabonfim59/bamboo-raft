@@ -102,6 +102,33 @@ func TestRulesetGolden(t *testing.T) {
 				return nil
 			},
 		},
+		{
+			name: "rawports",
+			config: func(cfg *Config) {
+				cfg.RawPorts = PortRange{Min: 40000, Max: 40009}
+			},
+			allocs: portTestPublishedAllocations,
+		},
+		{
+			name: "rawports-interface",
+			config: func(cfg *Config) {
+				cfg.RawPorts = PortRange{Min: 40000, Max: 40009}
+				cfg.IngressIface = "up0"
+			},
+			allocs: portTestPublishedAllocations,
+		},
+		{
+			name: "portmark",
+			config: func(cfg *Config) {
+				cfg.PortMark = 0x6262
+			},
+			allocs: func(cfg Config) []Allocation {
+				return []Allocation{
+					netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000),
+					netTestAllocation(cfg, "bx_98765432", netip.MustParseAddr("10.42.0.3"), 30001),
+				}
+			},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -440,6 +467,148 @@ func TestRulesetUnboundIngressStaysExplicitlyUnbound(t *testing.T) {
 	}
 }
 
+// TestRulesetPortMarkZeroIsByteIdentical pins the disabled behaviour: a zero
+// PortMark must not change the rendering at all, so it is asserted against the
+// golden written before the mark rules existed.
+func TestRulesetPortMarkZeroIsByteIdentical(t *testing.T) {
+	cfg := netTestConfig(t)
+	if cfg.PortMark != 0 {
+		t.Fatal("the reference config must leave PortMark disabled")
+	}
+	got, err := Ruleset(cfg, []Allocation{
+		netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000),
+		netTestAllocation(cfg, "bx_98765432", netip.MustParseAddr("10.42.0.3"), 30001),
+	})
+	if err != nil {
+		t.Fatalf("Ruleset: %v", err)
+	}
+	netTestGolden(t, "ruleset-ingress.nft", got)
+}
+
+// TestRulesetPortMarkRules pins the node-to-guest mark rules: the input chain
+// admits only the replies of marked node-originated connections, exactly where
+// the bridge drop would catch them, and the output chain copies the socket
+// mark into conntrack.
+func TestRulesetPortMarkRules(t *testing.T) {
+	cfg := netTestConfig(t)
+	cfg.PortMark = 0x6262
+	alloc := netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000)
+	batch, err := Ruleset(cfg, []Allocation{alloc})
+	if err != nil {
+		t.Fatalf("Ruleset: %v", err)
+	}
+	inputAccept := `iifname "bbraft0" ip saddr @vm_addrs ct state established,related ct mark 0x00006262 accept`
+	bridgeDrop := `iifname "bbraft0" drop`
+	// The accept is exactly the line before the bridge drop inside chain
+	// input: a marked reply is admitted, every other guest frame is dropped.
+	if !strings.Contains(batch, "\t\t"+inputAccept+"\n\t\t"+bridgeDrop+"\n") {
+		t.Errorf("the marked-reply accept must be the line immediately before the bridge drop:\n%s", batch)
+	}
+	outputRule := `oifname "bbraft0" ip daddr @vm_addrs meta mark 0x00006262 ct mark set 0x00006262`
+	if !strings.Contains(batch, "\tchain output {\n\t\ttype filter hook output priority filter; policy accept;\n") {
+		t.Error("the output chain with its filter hook is missing")
+	}
+	if n := strings.Count(batch, "ct mark set"); n != 1 {
+		t.Errorf("ct mark set rules = %d, want exactly 1", n)
+	}
+	if !strings.Contains(batch, "\t\t"+outputRule+"\n") {
+		t.Errorf("output chain is missing %q", outputRule)
+	}
+	// A disabled mark renders none of this.
+	plain := netTestConfig(t)
+	plainBatch, err := Ruleset(plain, []Allocation{
+		netTestAllocation(plain, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000),
+	})
+	if err != nil {
+		t.Fatalf("Ruleset without a mark: %v", err)
+	}
+	for _, absent := range []string{"chain output", "ct mark", "meta mark"} {
+		if strings.Contains(plainBatch, absent) {
+			t.Errorf("ruleset without a port mark contains %q", absent)
+		}
+	}
+}
+
+// portTestPublishedAllocations is two sandboxes with TCP and UDP publications.
+// The host ports are deliberately not in rule order.
+func portTestPublishedAllocations(cfg Config) []Allocation {
+	first := netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000)
+	first.Published = []Publication{
+		{GuestPort: 80, Protocol: ProtocolTCP, HostPort: 40002},
+		{GuestPort: 8080, Protocol: ProtocolTCP, HostPort: 40000},
+		{GuestPort: 8080, Protocol: ProtocolUDP, HostPort: 40001},
+	}
+	second := netTestAllocation(cfg, "bx_98765432", netip.MustParseAddr("10.42.0.3"), 30001)
+	second.Published = []Publication{
+		{GuestPort: 5432, Protocol: ProtocolTCP, HostPort: 40003},
+		{GuestPort: 53, Protocol: ProtocolUDP, HostPort: 40004},
+	}
+	// Reversed on purpose: rendering orders by address.
+	return []Allocation{second, first}
+}
+
+// TestRulesetRawPortRules pins, for each protocol, the three rules of one
+// publication: the DNAT, the inbound accept of exactly that tuple and the reply
+// accept, each in its chain and before the drop that would catch it.
+func TestRulesetRawPortRules(t *testing.T) {
+	for _, iface := range []string{"", "up0"} {
+		for _, proto := range []string{ProtocolTCP, ProtocolUDP} {
+			t.Run(proto+"/"+iface, func(t *testing.T) {
+				cfg := netTestConfig(t)
+				cfg.RawPorts = PortRange{Min: 40000, Max: 40009}
+				cfg.IngressIface = iface
+				alloc := netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000)
+				alloc.Published = []Publication{{GuestPort: 8080, Protocol: proto, HostPort: 40000}}
+				batch, err := Ruleset(cfg, []Allocation{alloc})
+				if err != nil {
+					t.Fatalf("Ruleset: %v", err)
+				}
+				in, out := `iifname != "bbraft0"`, `iifname "bbraft0"`
+				if iface != "" {
+					in, out = `iifname "up0"`, `iifname "bbraft0" oifname "up0"`
+				}
+				dnat := in + " ip daddr 203.0.113.10 " + proto + " dport 40000 dnat ip to 10.42.0.2:8080"
+				accept := `oifname "bbraft0" ` + in + " ip daddr 10.42.0.2 " + proto +
+					" dport 8080 ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 40000 accept"
+				reply := out + " ip saddr 10.42.0.2 " + proto +
+					" sport 8080 ct state established ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 40000 accept"
+				for _, want := range []string{dnat, accept, reply} {
+					if !strings.Contains(batch, "\t\t"+want+"\n") {
+						t.Errorf("ruleset is missing %q", want)
+					}
+				}
+				order := []int{
+					strings.Index(batch, "chain forward {\n\t\ttype filter hook forward priority filter; policy accept;\n\t\t# Nothing may traverse"),
+					strings.Index(batch, accept),
+					strings.Index(batch, "\n\t\toifname \"bbraft0\" drop\n"),
+					strings.Index(batch, reply),
+					strings.Index(batch, `ip daddr @vm_addrs drop`),
+					strings.Index(batch, "chain prerouting"),
+					strings.Index(batch, dnat),
+				}
+				if !slices.IsSorted(order) || order[0] < 0 {
+					t.Errorf("raw port rules are out of order: %v", order)
+				}
+			})
+		}
+	}
+}
+
+// TestRulesetRawPortsUnusedIsByteIdentical pins that configuring a raw pool
+// changes nothing until something is published.
+func TestRulesetRawPortsUnusedIsByteIdentical(t *testing.T) {
+	cfg := netTestConfig(t)
+	cfg.RawPorts = PortRange{Min: 40000, Max: 40009}
+	got, err := Ruleset(cfg, []Allocation{
+		netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000),
+		netTestAllocation(cfg, "bx_98765432", netip.MustParseAddr("10.42.0.3"), 30001),
+	})
+	if err != nil {
+		t.Fatalf("Ruleset: %v", err)
+	}
+	netTestGolden(t, "ruleset-ingress.nft", got)
+}
+
 func TestRulesetRejectsForeignAllocations(t *testing.T) {
 	cfg := netTestConfig(t)
 	foreign := netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000)
@@ -460,5 +629,68 @@ func TestRulesetRejectsForeignAllocations(t *testing.T) {
 	wrongIface.IngressIface = "eth0"
 	if _, err := Ruleset(bound, []Allocation{wrongIface}); err == nil {
 		t.Fatal("Ruleset must reject an allocation bound to another ingress interface")
+	}
+}
+
+// TestRulesetForwardPortRule pins the AI proxy relay's one opening: a guest
+// address may reach the gateway address on exactly one TCP port, in the input
+// chain before the bridge drop, and nothing else of the host opens.
+func TestRulesetForwardPortRule(t *testing.T) {
+	cfg := netTestConfig(t)
+	cfg.ForwardPort = 8480
+	alloc := netTestAllocation(cfg, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000)
+	batch, err := Ruleset(cfg, []Allocation{alloc})
+	if err != nil {
+		t.Fatalf("Ruleset: %v", err)
+	}
+	accept := `iifname "bbraft0" ip saddr @vm_addrs ip daddr ` + cfg.Gateway.String() + ` tcp dport 8480 accept`
+	bridgeDrop := `iifname "bbraft0" drop`
+	if !strings.Contains(batch, "\t\t"+accept+"\n\t\t"+bridgeDrop+"\n") {
+		t.Errorf("the forward accept must be the line immediately before the bridge drop:\n%s", batch)
+	}
+	// Exactly one rule mentions the port, and no accept in the input chain is
+	// wider than it: every accept of the chain is that rule.
+	if n := strings.Count(batch, "dport 8480"); n != 1 {
+		t.Errorf("dport 8480 appears %d times, want 1", n)
+	}
+	input := batch[strings.Index(batch, "table inet bbraft_net"):]
+	input = input[strings.Index(input, "chain input {"):]
+	input = input[:strings.Index(input, "\n\t}\n")]
+	for line := range strings.SplitSeq(input, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasSuffix(line, "accept") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if line != accept {
+			t.Errorf("input chain accepts more than the forward port: %q", line)
+		}
+	}
+	// Off renders nothing of it, byte for byte.
+	plain := netTestConfig(t)
+	want, err := Ruleset(plain, []Allocation{netTestAllocation(plain, "bx_abcdefgh", netip.MustParseAddr("10.42.0.2"), 30000)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(want, "ip daddr "+cfg.Gateway.String()) {
+		t.Error("a ruleset without a forward port carries a gateway accept")
+	}
+	if strings.Contains(want, "8480") {
+		t.Error("a ruleset without a forward port mentions the port")
+	}
+}
+
+func TestConfigForwardPortValidation(t *testing.T) {
+	cfg := netTestConfig(t)
+	for _, port := range []uint16{1, 80, 1023} {
+		cfg.ForwardPort = port
+		if err := cfg.Validate(); err == nil {
+			t.Errorf("ForwardPort %d accepted", port)
+		}
+	}
+	for _, port := range []uint16{0, 1024, 8480, 65535} {
+		cfg.ForwardPort = port
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("ForwardPort %d refused: %v", port, err)
+		}
 	}
 }

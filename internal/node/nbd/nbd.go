@@ -17,6 +17,10 @@
 // leaves the Client usable. Any other failure, including a cancelled context,
 // leaves the byte stream out of sync: the Client is then unusable and every
 // later call returns an error wrapping [ErrBroken].
+//
+// The package also contains the server half: [Serve] exports a read-only
+// [Export] to a local QEMU over a unix socket, speaking the fixed newstyle
+// handshake with simple or structured replies.
 package nbd
 
 import (

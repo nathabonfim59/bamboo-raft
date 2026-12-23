@@ -1,0 +1,7 @@
+{"type":"text_delta","conversationId":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0b","promptId":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0c","messageId":"msg_1","offset":0,"text":"Tests "}
+{"type":"text_delta","conversationId":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0b","promptId":null,"messageId":"msg_1","offset":6,"text":"passed."}
+{"type":"event","event":{"id":"msg_1","type":"response","timestamp":1780347065650,"taskId":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0c","conversationId":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0b","data":{"content":"Tests passed.","is_streaming":false}},"cursor":"MTc4MDM0NzA2NTY1MDptc2dfMQ","streamedMessageIds":["msg_1"]}
+{"type":"heartbeat"}
+{"type":"done","promptRun":{"id":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0c","promptId":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0c","sandboxId":"bx_23456789","status":"finished","done":true,"createdAt":"2026-12-17T10:00:00.000Z","model":null,"reasoningEffort":null,"fast":null,"conversationId":"0190a6c8-1c2d-7e3f-8a4b-5c6d7e8f9a0b"}}
+{"type":"reconnect","cursor":"MTc4MDM0NzA2NTY1MDptc2dfMQ"}
+{"type":"error","error":"http_500","message":"internal server error"}

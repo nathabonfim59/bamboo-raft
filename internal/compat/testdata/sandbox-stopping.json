@@ -10,6 +10,15 @@
     "subdomain": null,
     "stoppedAt": null,
     "desktopAvailable": false,
+    "stop": {
+      "id": "stop_0123456789abcdef",
+      "status": "pending",
+      "requestedAt": "2026-11-11T10:00:00Z",
+      "lastAttemptAt": null,
+      "error": null,
+      "endedAt": null,
+      "forced": false
+    },
     "snapshotAvailable": false
   },
   "forced": false,

@@ -1,0 +1,16 @@
+# hand-written: updates that come after the prompt's answer (written at once, with no request to wait for: a tool update, text and a usage_update), then in the next turn an update of a tool call the turn never saw.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}}
+{"jsonrpc":"2.0","id":2,"result":{"sessionId":"session_k1","configOptions":[{"type":"select","id":"model","category":"model","currentValue":"mock","options":[{"value":"mock","name":"mock-model"},{"value":"other","name":"other-model"}]},{"type":"select","id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"One"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}
+#write-now
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"tool_call_update","toolCallId":"late1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"late out"}}]}}}
+#write-now
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LATE"}}}}
+#write-now
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"usage_update","used":120,"size":128000}}}
+#wait-id 4
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"tool_call_update","toolCallId":"ghost","status":"completed","content":[{"type":"content","content":{"type":"text","text":"ghost out"}}]}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"usage_update","used":240,"size":128000}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Two"}}}}
+{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}

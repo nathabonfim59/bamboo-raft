@@ -20,15 +20,31 @@ fail() {
 	failures=$((failures + 1))
 }
 
-# 1. Immutable version bump: v1 is a new directory, never a rebuild of v0.
+# 1. Immutable version bump: v6 (Phase 6: the agent server unit and the
+# harness installers) is a new directory, never a rebuild of the published
+# v1 to v5.
 version=$(tr -d '[:space:]' <"$script_dir/version")
-if [ "$version" = "ubuntu-24.04-v1" ]; then
+if [ "$version" = "ubuntu-24.04-v6" ]; then
 	pass "image version is $version"
 else
-	fail "image version is '$version', want ubuntu-24.04-v1 (never mutate a published version)"
+	fail "image version is '$version', want ubuntu-24.04-v6 (never mutate a published version)"
 fi
 
-# 2. Required packages for sshd and partition growth are in the mkosi config.
+# 1b. The agent's unit delegates its cgroup subtree: the agent moves itself
+# into <unit>/agent and starts every command in <unit>/commands, which
+# PrepareSuspend freezes.
+guest_unit="$script_dir/mkosi.extra/usr/lib/systemd/system/bbraft-guest.service"
+if grep -qx 'Delegate=yes' "$guest_unit"; then
+	pass "bbraft-guest.service has Delegate=yes"
+else
+	fail "bbraft-guest.service lacks Delegate=yes; commands cannot get their own cgroup"
+fi
+
+# 2. Required packages for sshd, partition growth, the Phase-3 desktop stack
+# (Xvfb/openbox/x11vnc/noVNC over websockify, a terminal, nftables) and the
+# node's port tests (socat serves their TCP listeners) are in the mkosi config.
+# Phase 6 adds the browser's libraries, ffmpeg and the computer-use tools
+# (chromium_test.sh and desktop_test.sh check those).
 packages=$(awk '
 	/^\[/ { section = $0; next }
 	section == "[Content]" && /^[[:space:]]+[a-z0-9][a-z0-9+.-]*[[:space:]]*$/ {
@@ -38,7 +54,9 @@ packages=$(awk '
 		print line
 	}
 ' "$script_dir/mkosi.conf")
-for want in openssh-server openssh-client openssh-sftp-server cloud-guest-utils; do
+for want in openssh-server openssh-client openssh-sftp-server cloud-guest-utils \
+	xvfb openbox x11vnc novnc websockify xterm nftables socat \
+	apparmor ffmpeg xdotool xclip wmctrl; do
 	if printf '%s\n' "$packages" | grep -qx "$want"; then
 		pass "mkosi.conf packages $want"
 	else
@@ -46,13 +64,18 @@ for want in openssh-server openssh-client openssh-sftp-server cloud-guest-utils;
 	fi
 done
 
-# 3. build.sh requires the SSH files and refuses baked SSH material. The
-# manifest stays schemaVersion 1 with the fields the node already decodes.
+# 3. build.sh requires the SSH and desktop files and refuses baked SSH
+# material. The manifest stays schemaVersion 1 and gains the optional
+# features list the node decodes.
 for want in \
 	'usr/local/sbin/bbraft-ssh-host-key' \
 	'etc/ssh/sshd_config' \
 	'usr/lib/openssh/sftp-server' \
-	'schemaVersion: 1'; do
+	'usr/local/bin/host' \
+	'usr/local/libexec/bbraft-desktop' \
+	'usr/lib/systemd/system/bbraft-desktop.service' \
+	'schemaVersion: 1' \
+	'features: ["desktop"]'; do
 	if grep -qF -- "$want" "$script_dir/build.sh"; then
 		pass "build.sh mentions $want"
 	else
@@ -105,17 +128,87 @@ for want in 'BBRAFT_SMOKE_BOOT' 'authorized_keys persisted across boot'; do
 	fi
 done
 
+# 4b. The desktop unit ships unenabled as the sandbox user (the guest agent
+# starts it on demand) and the launcher keeps every helper in one process
+# group behind a cleanup trap, with the desktop ports on guest loopback.
+desktop_unit="$script_dir/mkosi.extra/usr/lib/systemd/system/bbraft-desktop.service"
+desktop_script="$script_dir/mkosi.extra/usr/local/libexec/bbraft-desktop"
+for want in \
+	'User=user' \
+	'Group=user' \
+	'ExecStart=/usr/local/libexec/bbraft-desktop' \
+	'Restart=on-failure' \
+	'RestartSec=1'; do
+	if grep -qxF -- "$want" "$desktop_unit"; then
+		pass "desktop unit: $want"
+	else
+		fail "desktop unit is missing '$want'"
+	fi
+done
+if grep -q 'WantedBy' "$desktop_unit" ||
+	grep -q 'systemctl enable.*bbraft-desktop' "$script_dir/mkosi.postinst.chroot"; then
+	fail "desktop unit is enabled at boot"
+else
+	pass "desktop unit is not enabled at boot (started on demand)"
+fi
+for want in \
+	'rm -f /tmp/.X0-lock /tmp/.X11-unix/X0' \
+	'kill -0' \
+	'Xvfb :0 -screen 0 1920x1080x24 -nolisten tcp &' \
+	'/tmp/.X11-unix/X0' \
+	'DISPLAY=:0 openbox &' \
+	'DISPLAY=:0 xterm &' \
+	'x11vnc -display :0 -localhost -rfbport 5901 -forever -shared -nopw -quiet &' \
+	'exec websockify --web /usr/share/novnc 127.0.0.1:6080 127.0.0.1:5901' \
+	'trap cleanup EXIT'; do
+	if grep -qF -- "$want" "$desktop_script"; then
+		pass "desktop script: $want"
+	else
+		fail "desktop script is missing '$want'"
+	fi
+done
+
+# 4c. The desktop video stream ships unenabled as the sandbox user, starts
+# with the desktop (its Wants=) and stops with it (BindsTo=).
+stream_unit="$script_dir/mkosi.extra/usr/lib/systemd/system/bbraft-desktop-stream.service"
+for want in \
+	'User=user' \
+	'Group=user' \
+	'BindsTo=bbraft-desktop.service' \
+	'After=bbraft-desktop.service' \
+	'ExecStart=/usr/local/bin/bbraft-guest desktop stream'; do
+	if grep -qxF -- "$want" "$stream_unit"; then
+		pass "stream unit: $want"
+	else
+		fail "stream unit is missing '$want'"
+	fi
+done
+if grep -qxF 'Wants=bbraft-desktop-stream.service' "$desktop_unit"; then
+	pass "desktop unit starts the stream unit"
+else
+	fail "desktop unit does not want bbraft-desktop-stream.service"
+fi
+if grep -q 'WantedBy' "$stream_unit" ||
+	grep -q 'systemctl enable.*bbraft-desktop-stream' "$script_dir/mkosi.postinst.chroot"; then
+	fail "stream unit is enabled at boot"
+else
+	pass "stream unit is not enabled at boot (started with the desktop)"
+fi
+
 # 5. Documentation records the canonical key paths and per-boot semantics,
 # including the paths guest AddSSHKey consumers use.
 docs="$repo_root/docs/guest-image.md"
 for want in \
-	'ubuntu-24.04-v1' \
+	'ubuntu-24.04-v6' \
 	'ed25519' \
 	'/run/ssh/ssh_host_ed25519_key' \
 	'/run/ssh/ssh_host_ed25519_key.pub' \
 	'per boot' \
 	'growpart' \
-	'AddSSHKey'; do
+	'AddSSHKey' \
+	'Desktop and forwarding' \
+	'bbraft-desktop.service' \
+	'features'; do
 	if grep -qF -- "$want" "$docs"; then
 		pass "docs/guest-image.md documents $want"
 	else

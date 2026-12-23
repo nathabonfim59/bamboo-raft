@@ -102,6 +102,9 @@ func (s *Store) AcceptStoppedRetentionDeletion(ctx context.Context, owner uuid.U
 		if active {
 			return nil
 		}
+		if _, err := s.eraseMemoryTx(ctx, tx, MemoryOfSandbox(owner, sandboxID), MemoryRefusedExpired); err != nil {
+			return err
+		}
 		op, sbx, err = s.acceptSandboxDeletionLockedTx(ctx, tx, sbx, reason)
 		if err != nil {
 			return err
@@ -194,13 +197,16 @@ func (s *Store) AcceptDataExpiry(ctx context.Context, owner uuid.UUID, sandboxID
 			return nil
 		}
 		diskNode := derefString(row.DiskNodeID)
+		if _, err := s.eraseMemoryTx(ctx, tx, MemoryOfSandbox(owner, sandboxID), MemoryRefusedExpired); err != nil {
+			return err
+		}
 		if err := releaseNodeTx(ctx, tx, row.NodeID, row.Reserved); err != nil {
 			return err
 		}
 		sbx, err = scanSandbox(tx.QueryRow(ctx, `
 			UPDATE sandboxes SET
 				data_expired_at = now(),
-				disk_node_id = NULL,
+				disk_node_id = NULL, kept_disk_unsaved = false,
 				node_id = NULL,
 				reserved_vcpus = 0, reserved_memory_mib = 0, reserved_disk_gib = 0,
 				version = version + 1, updated_at = now()

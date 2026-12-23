@@ -96,8 +96,11 @@ func TestResumeBootsRetainedDiskReady(t *testing.T) {
 	if starts[0].GetSandboxId() != res.Sandbox.ID {
 		t.Fatalf("StartVM target: %s", starts[0].GetSandboxId())
 	}
-	if starts[0].GetEnv()["TOKEN"] != secret {
-		t.Fatal("sealed env was not passed to StartVM")
+	if len(starts[0].GetEnv()) != 0 || !starts[0].GetHoldIngress() {
+		t.Fatalf("StartVM with %d variables, hold=%v: the node writes them to its disk", len(starts[0].GetEnv()), starts[0].GetHoldIngress())
+	}
+	if env, _ := n.Environment(res.Sandbox.ID); env.Env["TOKEN"] != secret || env.IngressHeld {
+		t.Fatalf("env in force=%v, ingress held=%v", env.Env["TOKEN"] == secret, env.IngressHeld)
 	}
 	if starts[0].GetResources().GetDiskGib() != desired.DiskGiB {
 		t.Fatalf("StartVM resources: %+v", starts[0].GetResources())

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -79,6 +80,8 @@ type fakeManager struct {
 
 func (m *fakeManager) Register(srv *grpc.Server) { m.s.registeredSrv = srv }
 
+func (m *fakeManager) Fence(context.Context, uint32) { m.s.add("fence") }
+
 func (m *fakeManager) Shutdown(ctx context.Context) error {
 	m.s.add("shutdown")
 	// Capture the context state at call time: run's deferred cancel will
@@ -137,7 +140,7 @@ func fakeDeps(env map[string]string) (deps, *spy) {
 		probeCPU: func(_ context.Context, option qemu.CPUOption, opts qemu.CPUProbeOptions) (qemu.CPUProbeEvidence, error) {
 			s.add("probeCPU")
 			s.probeCPU, s.probeOptions = option, opts
-			return qemu.CPUProbeEvidence{Status: "prelaunch", CPUs: 1, QEMUVersion: "8.2.2", PID: 4242}, nil
+			return qemu.CPUProbeEvidence{Status: "prelaunch", CPUs: 1, QEMUVersion: "8.2.2", PID: 4242, Machine: "pc-q35-8.2"}, nil
 		},
 		newManager: func(_ context.Context, cfg node.Config) (vmManager, error) {
 			s.nodeCfg = cfg
@@ -164,6 +167,7 @@ func fakeDeps(env map[string]string) (deps, *spy) {
 			<-ctx.Done()
 			return nil
 		},
+		watchSwap: func(context.Context, *slog.Logger) {},
 	}
 	return d, s
 }
@@ -273,6 +277,30 @@ func TestRunLifecycle(t *testing.T) {
 	}
 }
 
+// TestRunWatchesSwap checks that a serving node looks at the host's swap, and
+// that the look ends with the node.
+func TestRunWatchesSwap(t *testing.T) {
+	d, s := devDeps(map[string]string{"BBRAFT_NODE_TOKEN": "tok"})
+	started, ended := make(chan struct{}), false
+	d.watchSwap = func(ctx context.Context, log *slog.Logger) {
+		close(started)
+		<-ctx.Done()
+		time.Sleep(20 * time.Millisecond)
+		log.Info("the last look")
+		ended = true
+	}
+	d.serve = func(context.Context, nodelink.DialConfig, *grpc.Server) error {
+		<-started
+		return nil
+	}
+	if err := runWithDeps(t.Context(), nil, io.Discard, d); err != nil {
+		t.Fatal(err)
+	}
+	if !ended {
+		t.Errorf("the node ended before its look at the swap did; events %v", s.snapshot())
+	}
+}
+
 // TestRunOvercommitWiring drives ratios through flags into the effective
 // capacity, Manager HostVCPUs/DiskOvercommit and startup log.
 func TestRunOvercommitWiring(t *testing.T) {
@@ -299,6 +327,42 @@ func TestRunOvercommitWiring(t *testing.T) {
 		if !strings.Contains(logs, want) {
 			t.Errorf("capacity log %q misses %q", logs, want)
 		}
+	}
+}
+
+// TestRunOutputJournalWiring: the journals' bounds reach the manager.
+func TestRunOutputJournalWiring(t *testing.T) {
+	d, s := devDeps(map[string]string{"BBRAFT_NODE_TOKEN": "tok", "BBRAFT_NODE_OUTPUT_JOURNAL_MAX": "8388608"})
+	d.serve = func(context.Context, nodelink.DialConfig, *grpc.Server) error { return nil }
+	if err := runWithDeps(t.Context(), []string{"-node.output-journal-max-per-sandbox=1048576"}, io.Discard, d); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.nodeCfg; got.OutputJournalMax != 8<<20 || got.OutputJournalMaxPerSandbox != 1<<20 {
+		t.Errorf("manager bounds = %d and %d", got.OutputJournalMax, got.OutputJournalMaxPerSandbox)
+	}
+}
+
+// TestRunMemorySnapshotsMaxWiring: the budget reaches the manager, 0 by default.
+func TestRunMemorySnapshotsMaxWiring(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		env  string
+		want uint64
+	}{{"default", "", 0}, {"set", "4294967296", 4 << 30}} {
+		t.Run(tt.name, func(t *testing.T) {
+			env := map[string]string{"BBRAFT_NODE_TOKEN": "tok"}
+			if tt.env != "" {
+				env["BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX"] = tt.env
+			}
+			d, s := devDeps(env)
+			d.serve = func(context.Context, nodelink.DialConfig, *grpc.Server) error { return nil }
+			if err := runWithDeps(t.Context(), nil, io.Discard, d); err != nil {
+				t.Fatal(err)
+			}
+			if got := s.nodeCfg.MemorySnapshotsMax; got != tt.want {
+				t.Errorf("MemorySnapshotsMax = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -759,7 +823,7 @@ func TestRunNestedVMXFallback(t *testing.T) {
 				"qemu-system-x86_64: warning: host doesn't support requested feature: MSR(48DH).vmx-posted-intr [bit 7]\n" +
 				"qemu-system-x86_64: Host doesn't support requested features")
 		}
-		return qemu.CPUProbeEvidence{Status: "prelaunch", CPUs: 1, QEMUVersion: "10.0.0", PID: 4242}, nil
+		return qemu.CPUProbeEvidence{Status: "prelaunch", CPUs: 1, QEMUVersion: "10.0.0", PID: 4242, Machine: "pc-q35-10.0"}, nil
 	}
 	s.serveResult = func(context.Context) error { return nil }
 	var logs strings.Builder
@@ -812,5 +876,32 @@ func TestRunCPUFeaturesFlag(t *testing.T) {
 	d, _ = devDeps(map[string]string{"BBRAFT_NODE_TOKEN": "tok", "BBRAFT_NODE_CPU_FEATURES": "+vmx"})
 	if err := runWithDeps(t.Context(), nil, io.Discard, d); err == nil {
 		t.Fatal("run accepted +vmx in -node.cpu-features")
+	}
+}
+
+// TestRunUnjailedMachine: the probe's machine type reaches the node config; a
+// probe without one fails the start before the manager exists and nothing is
+// served.
+func TestRunUnjailedMachine(t *testing.T) {
+	d, s := devDeps(map[string]string{"BBRAFT_NODE_TOKEN": "tok"})
+	s.serveResult = func(context.Context) error { return nil }
+	if err := runWithDeps(t.Context(), nil, io.Discard, d); err != nil {
+		t.Fatal(err)
+	}
+	if s.nodeCfg.Machine != "pc-q35-8.2" {
+		t.Fatalf("node config machine %q, want pc-q35-8.2", s.nodeCfg.Machine)
+	}
+
+	d, s = devDeps(map[string]string{"BBRAFT_NODE_TOKEN": "tok"})
+	d.probeCPU = func(context.Context, qemu.CPUOption, qemu.CPUProbeOptions) (qemu.CPUProbeEvidence, error) {
+		s.add("probeCPU")
+		return qemu.CPUProbeEvidence{Status: "prelaunch", CPUs: 1, QEMUVersion: "8.2.2", PID: 4242}, nil
+	}
+	err := runWithDeps(t.Context(), nil, io.Discard, d)
+	if err == nil || !strings.Contains(err.Error(), "versioned q35 machine type") {
+		t.Fatalf("run = %v, want a refusal naming the machine type", err)
+	}
+	if slices.Contains(s.snapshot(), "newManager") || slices.Contains(s.snapshot(), "serve") {
+		t.Fatalf("steps %v after the refusal", s.snapshot())
 	}
 }

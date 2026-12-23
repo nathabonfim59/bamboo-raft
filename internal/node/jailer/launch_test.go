@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
@@ -17,6 +18,10 @@ import (
 )
 
 const jailerLaunchID = "bx_cccccccc"
+
+// jailerExitGateCancelled is the exit status of the fixture helper that read
+// EOF on its release gate (see jailerFakeHelper).
+const jailerExitGateCancelled = 93
 
 var errJailerInjected = errors.New("injected boundary failure")
 
@@ -179,13 +184,20 @@ func TestStartFaultAfterSpawn(t *testing.T) {
 	for _, tt := range []struct {
 		stage    launchStage
 		attached bool
+
+		// gateUnwritten: the failure comes before the launcher wrote the
+		// release byte. fail closes the gate first and kills second, so the
+		// fixture helper, blocked reading the gate, may see EOF and exit 93
+		// ("launch cancelled before setup") before the SIGKILL lands. Both
+		// are the helper dying without ever running setup.
+		gateUnwritten bool
 	}{
-		{stageAttach, true},
-		{stagePin, true},
-		{stageCommit, true},
-		{stageRelease, true},
-		{stageStatus, true},
-		{stageExecProof, true},
+		{stageAttach, true, true},
+		{stagePin, true, true},
+		{stageCommit, true, true},
+		{stageRelease, true, true},
+		{stageStatus, true, false},
+		{stageExecProof, true, false},
 	} {
 		t.Run(string(tt.stage), func(t *testing.T) {
 			env := newJailerEnv(t)
@@ -206,8 +218,23 @@ func TestStartFaultAfterSpawn(t *testing.T) {
 				t.Fatalf("attached = %v, want %v", got, tt.attached)
 			}
 			jailerAssertRetained(t, m, jailerLaunchID)
-			// The caller's sole Wait observes the jailer's SIGKILL.
-			owner.waitKilled(t)
+			// The caller's sole Wait observes the jailer's SIGKILL; before
+			// the gate byte the helper may also have exited by itself.
+			if tt.gateUnwritten {
+				err := owner.wait(t)
+				exitErr, ok := errors.AsType[*exec.ExitError](err)
+				if !ok {
+					t.Fatalf("Wait = %v, want a killed or cancelled process", err)
+				}
+				ws, ok := exitErr.Sys().(syscall.WaitStatus)
+				killed := ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
+				cancelled := ok && ws.Exited() && ws.ExitStatus() == jailerExitGateCancelled
+				if !killed && !cancelled {
+					t.Fatalf("child exit = %v, want SIGKILL or exit %d (gate closed)", exitErr, jailerExitGateCancelled)
+				}
+			} else {
+				owner.waitKilled(t)
+			}
 			if err := child.Release(t.Context()); err != nil {
 				t.Fatal(err)
 			}

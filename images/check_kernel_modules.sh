@@ -82,3 +82,12 @@ check_boot virtio_pci VIRTIO_PCI kernel/drivers/virtio/virtio_pci.ko
 check_later virtio_net VIRTIO_NET kernel/drivers/net/virtio_net.ko
 check_later vsock VSOCKETS kernel/net/vmw_vsock/vsock.ko
 check_later vmw_vsock_virtio_transport VIRTIO_VSOCKETS kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko
+check_later virtio_balloon VIRTIO_BALLOON kernel/drivers/virtio/virtio_balloon.ko
+
+# Free page reporting lets virtio_balloon hand freed guest pages back to the
+# host; without CONFIG_PAGE_REPORTING=y the balloon device does nothing useful.
+if [ -f "$config" ] && grep -qx "CONFIG_PAGE_REPORTING=y" "$config"; then
+	printf 'check_kernel_modules: CONFIG_PAGE_REPORTING=y\n' >&2
+else
+	die "kernel $kver lacks CONFIG_PAGE_REPORTING=y in $config (free page reporting for virtio_balloon)"
+fi

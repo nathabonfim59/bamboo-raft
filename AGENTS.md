@@ -17,7 +17,7 @@ Self-hosted persistent Linux VMs (QEMU/KVM) for AI agents. Binaries:
 ## Commands
 
 ```sh
-mise install      # Go 1.27.3 and protoc, pinned in mise.toml
+make configure    # every tool and dependency, pinned (Go, protoc, Ansible, aws CLI); needs only mise
 make check        # gofmt check, go mod tidy check, go vet, staticcheck, go test -race
 make build        # every cmd/* into bin/
 make proto        # regenerate internal/proto/** from proto/** (generated code is committed)
@@ -44,6 +44,10 @@ is nothing else to install.
 | `internal/nodefake/` | in-process `nodev1.Node` without VMs, for control-plane tests |
 | `internal/objstore/` | object store contract (`Store`), `memstore`, conformance suite `objstoretest`, `s3` |
 | `internal/snapformat/` | snapshot chunks, manifests and their object keys, shared by node and server |
+| `internal/outsegment/` | format of a stored piece of command output |
+| `internal/memkey/` | memory snapshot keys sealed to a node (HPKE), shared by the server and the node's helper |
+| `internal/logsink/` | optional best-effort copy of log entries to a Loki-compatible store (parkana) |
+| `internal/outbound/` | HTTPS client and URL rules for addresses users give us (webhook and telemetry targets): no proxy, no redirect, every address checked when dialed |
 | `internal/ids/` | `bx_` sandbox ids |
 | `internal/machinetype/` | sandbox sizes (small/default/large/xlarge) |
 | `internal/version/` | build version |
@@ -136,7 +140,9 @@ And the usual rules:
   - `BBRAFT_TEST_KVM=1` plus `BBRAFT_TEST_IMAGE_DIR=<dir>`: QEMU/KVM tests
     (real VMs from a built image).
   - `BBRAFT_TEST_DATABASE_URL=postgres://...`: Postgres tests. Each test
-    creates its own schema and drops it.
+    gets its own copy of a migrated database (`dbtest.Open`) and drops it; the
+    role needs `CREATEDB`. `dbtest.Open` makes a top-level test parallel; one
+    that measures time, memory or the whole process uses `dbtest.OpenAlone`.
 - Test helpers in a package shared with another area get a prefix naming
   your area (`nodeQMPHelper`, not `helper`) so merges don't collide.
 - Fixing a bug comes with a test that fails before the fix.

@@ -416,6 +416,151 @@ def bbraft_effective_key_ids(keys):
     return [key.get("id") or key.get("owner") for key in keys]
 
 
+# The filters below answer True or False instead of raising, so the assertion
+# that uses them reports its own message, which names the role variable.
+
+_LABEL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-")
+
+
+def bbraft_dns_name_valid(value):
+    """Report whether value is a lowercase DNS name (config.lowercaseDNSName).
+
+    At least two labels of lowercase letters, digits and inner hyphens, short
+    enough to take one more label in front, and not an IP address.
+    """
+    if not isinstance(value, str) or len(value) > 253 - 64 or "." not in value:
+        return False
+    try:
+        ipaddress.ip_address(value)
+    except ValueError:
+        pass
+    else:
+        return False
+    return all(
+        0 < len(label) <= 63
+        and not label.startswith("-")
+        and not label.endswith("-")
+        and set(label) <= _LABEL_CHARS
+        for label in value.split(".")
+    )
+
+
+def bbraft_is_listen(value):
+    """Report whether value is a listen address the binary accepts."""
+    try:
+        return bbraft_listen_valid(value)
+    except ValueError:
+        return False
+
+
+def bbraft_listen_port(addr):
+    """Return the port of a listen address as an integer."""
+    return int(_split_host_port(addr)[1])
+
+
+def bbraft_is_positive_int(value):
+    """Report whether bbraft_positive_int accepts value."""
+    try:
+        bbraft_positive_int(value)
+    except ValueError:
+        return False
+    return True
+
+
+def bbraft_is_http_url(value):
+    """Report whether value is a nonempty URL that config.publicURL accepts."""
+    if not isinstance(value, str) or value == "":
+        return False
+    try:
+        return bbraft_public_url_valid(value)
+    except ValueError:
+        return False
+
+
+def bbraft_acme_directory_valid(value):
+    """Report whether value is an https URL without credentials or a fragment.
+
+    Mirrors the edge.acme.directory check in internal/server/config.
+    """
+    if not isinstance(value, str) or any(
+        ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in value
+    ):
+        return False
+    if not _valid_percent_escapes(value):
+        return False
+    try:
+        parts = urlsplit(value)
+        parts.port  # raises ValueError on a malformed port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and bool(parts.hostname)
+        and "@" not in parts.netloc
+        and parts.fragment == ""
+    )
+
+
+def bbraft_email_valid(value):
+    """Report whether value is one address, as edge.acme.email requires."""
+    if not isinstance(value, str) or any(ch in " \t\r\n\0,<>" for ch in value):
+        return False
+    local, sep, domain = value.partition("@")
+    return bool(sep and local and domain)
+
+
+def _has_host_port_form(text):
+    """Report whether Go's net.SplitHostPort would split text."""
+    if text.startswith("["):
+        end = text.find("]")
+        rest = text[end + 1 :]
+        return end > 0 and rest.startswith(":") and ":" not in rest[1:]
+    return text.count(":") == 1 and "[" not in text and "]" not in text
+
+
+def bbraft_nameservers_valid(value):
+    """Report whether value is a comma-separated list of host or host:port.
+
+    Mirrors the edge.dns.nameservers check in internal/server/config: an entry
+    with a port needs a host and a port in 1-65535, any other entry must not
+    contain blanks or a slash.
+    """
+    if not isinstance(value, str) or any(ch in "\r\n\0" for ch in value):
+        return False
+    for entry in (part.strip() for part in value.split(",")):
+        if not entry:
+            continue
+        if _has_host_port_form(entry):
+            try:
+                host, _ = _split_host_port(entry, "edge.dns.nameservers")
+            except ValueError:
+                return False
+            if not host:
+                return False
+        elif any(ch in " \t/" for ch in entry):
+            return False
+    return True
+
+
+def _is_cidr(text):
+    """Report whether text is an address/bits prefix, as netip.ParsePrefix."""
+    if not isinstance(text, str) or "%" in text:
+        return False
+    address, sep, bits = text.partition("/")
+    if not sep or not _ascii_digits(bits) or (bits != "0" and bits[0] == "0"):
+        return False
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return int(bits) <= ip.max_prefixlen
+
+
+def bbraft_cidr_list_valid(value):
+    """Report whether value is a list of CIDR prefixes (it may be empty)."""
+    return isinstance(value, list) and all(_is_cidr(item) for item in value)
+
+
 # Tailscale's address ranges: IPv4 in the CGNAT block, IPv6 in its ULA prefix.
 _TAILNET_NETWORKS = (
     ipaddress.ip_network("100.64.0.0/10"),
@@ -464,5 +609,14 @@ class FilterModule:
             "bbraft_nonnegative_int": bbraft_nonnegative_int,
             "bbraft_systemd_abs_path": bbraft_systemd_abs_path,
             "bbraft_effective_key_ids": bbraft_effective_key_ids,
+            "bbraft_dns_name_valid": bbraft_dns_name_valid,
+            "bbraft_is_listen": bbraft_is_listen,
+            "bbraft_listen_port": bbraft_listen_port,
+            "bbraft_is_positive_int": bbraft_is_positive_int,
+            "bbraft_is_http_url": bbraft_is_http_url,
+            "bbraft_acme_directory_valid": bbraft_acme_directory_valid,
+            "bbraft_email_valid": bbraft_email_valid,
+            "bbraft_nameservers_valid": bbraft_nameservers_valid,
+            "bbraft_cidr_list_valid": bbraft_cidr_list_valid,
             "bbraft_tailnet_addresses": bbraft_tailnet_addresses,
         }

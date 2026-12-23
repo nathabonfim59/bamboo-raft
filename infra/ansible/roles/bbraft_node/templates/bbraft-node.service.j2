@@ -8,6 +8,15 @@
 # bbraft_node_systemd_unit_quote, which keeps a literal $ and escapes %.
 # The token is a file path here; no secret value appears in this unit.
 #
+# Phase 2b: -server.tls is rendered as one token (-server.tls=true) so the Go
+# flag parser keeps reading the following flags; the CA path and server name
+# appear only under TLS. -node.self-fence-seconds is always stated (0 turns it
+# off), and the lazy restore knobs carry the binary's defaults explicitly.
+#
+{# Phase 4: the two output journal bounds are always stated too, with the
+   binary's defaults (the journals live in <data dir>/output, which the node
+   makes itself). A Jinja comment, so the render differs from Phase 3 by the
+   two flags only. #}
 # bbraft-node is the root jail supervisor (A10): it runs as root with only the
 # capabilities below, and every QEMU and qemu-img attempt it starts runs jailed
 # on its own uid from -node.jail-uid-range with zero groups and capabilities,
@@ -26,6 +35,15 @@ Type=simple
 UMask=0077
 ExecStart={{ bbraft_node_binary_path | bbraft_node_systemd_exec_quote }} \
     -server.addr {{ bbraft_node_server_addr | bbraft_node_systemd_exec_quote }} \
+{% if bbraft_node_server_tls | bool %}
+    {{ ('-server.tls=' ~ bbraft_node_server_tls_flag) | bbraft_node_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_node_server_tls_ca_enabled | bool %}
+    -server.tls-ca-file {{ bbraft_node_server_tls_ca_path | bbraft_node_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_node_server_tls_server_name | length > 0 %}
+    -server.tls-server-name {{ bbraft_node_server_tls_server_name | bbraft_node_systemd_exec_quote }} \
+{% endif %}
 {% if bbraft_node_id | length > 0 %}
     -node.id {{ bbraft_node_id | bbraft_node_systemd_exec_quote }} \
 {% endif %}
@@ -61,6 +79,27 @@ ExecStart={{ bbraft_node_binary_path | bbraft_node_systemd_exec_quote }} \
     -node.ssh-ingress-addr {{ bbraft_node_ssh_ingress_addr | bbraft_node_systemd_exec_quote }} \
     -node.ssh-ingress-iface {{ bbraft_node_ssh_ingress_iface | bbraft_node_systemd_exec_quote }} \
     -node.ssh-port-range {{ bbraft_node_ssh_port_range | bbraft_node_systemd_exec_quote }} \
+{% if bbraft_node_raw_port_range | length > 0 %}
+    -node.raw-port-range {{ bbraft_node_raw_port_range | bbraft_node_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_node_aiproxy_forward | length > 0 %}
+    -node.aiproxy-forward {{ bbraft_node_aiproxy_forward | bbraft_node_systemd_exec_quote }} \
+    -node.aiproxy-port {{ bbraft_node_aiproxy_port | string | bbraft_node_systemd_exec_quote }} \
+{% if bbraft_node_aiproxy_server_name | length > 0 %}
+    -node.aiproxy-server-name {{ bbraft_node_aiproxy_server_name | bbraft_node_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_node_aiproxy_ca_file | length > 0 %}
+    -node.aiproxy-ca-file {{ bbraft_node_aiproxy_ca_file | bbraft_node_systemd_exec_quote }} \
+{% endif %}
+    -node.aiproxy-max-conns {{ bbraft_node_aiproxy_max_conns | string | bbraft_node_systemd_exec_quote }} \
+    -node.aiproxy-max-conns-per-source {{ bbraft_node_aiproxy_max_conns_per_source | string | bbraft_node_systemd_exec_quote }} \
+    -node.aiproxy-idle-timeout {{ bbraft_node_aiproxy_idle_timeout | bbraft_node_systemd_exec_quote }} \
+    -node.aiproxy-dial-timeout {{ bbraft_node_aiproxy_dial_timeout | bbraft_node_systemd_exec_quote }} \
+{% endif %}
+    -node.port-streams-per-vm {{ bbraft_node_port_streams_per_vm_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.port-streams {{ bbraft_node_port_streams_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.port-mark {{ bbraft_node_port_mark | bbraft_node_systemd_exec_quote }} \
+    -node.health-interval {{ bbraft_node_health_interval | bbraft_node_systemd_exec_quote }} \
     -node.jail-uid-range {{ bbraft_node_jail_uid_range | bbraft_node_systemd_exec_quote }} \
     -node.jail-cgroup {{ ('/sys/fs/cgroup/system.slice/' ~ bbraft_node_service ~ '.service/vms') | bbraft_node_systemd_exec_quote }} \
     -node.jail-qemu-binary {{ bbraft_node_jail_qemu_binary | bbraft_node_systemd_exec_quote }} \
@@ -75,6 +114,16 @@ ExecStart={{ bbraft_node_binary_path | bbraft_node_systemd_exec_quote }} \
 {% if bbraft_node_s3_configured | bool %}
     -node.chunk-cache-bytes {{ bbraft_node_chunk_cache_bytes_int | string | bbraft_node_systemd_exec_quote }} \
 {% endif %}
+    -node.self-fence-seconds {{ bbraft_node_self_fence_seconds_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.read-order-window {{ bbraft_node_read_order_window | bbraft_node_systemd_exec_quote }} \
+    -node.lazy-fetch-parallel {{ bbraft_node_lazy_fetch_parallel_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.lazy-fetch-timeout {{ bbraft_node_lazy_fetch_timeout | bbraft_node_systemd_exec_quote }} \
+    -node.lazy-reconnect-seconds {{ bbraft_node_lazy_reconnect_seconds_int | string | bbraft_node_systemd_exec_quote }} \
+{% if bbraft_node_memory_snapshots_max_int | int > 0 %}
+    -node.memory-snapshots-max {{ bbraft_node_memory_snapshots_max_int | string | bbraft_node_systemd_exec_quote }} \
+{% endif %}
+    -node.output-journal-max {{ bbraft_node_output_journal_max_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.output-journal-max-per-sandbox {{ bbraft_node_output_journal_max_per_sandbox_int | string | bbraft_node_systemd_exec_quote }} \
     -node.jail-io-device {{ bbraft_node_jail_io_device | bbraft_node_systemd_exec_quote }}
 
 {% if bbraft_node_s3_configured | bool %}
@@ -96,6 +145,17 @@ TimeoutStopSec=30
 LimitNOFILE=65536
 TasksMax=infinity
 LimitCORE=0
+{% if bbraft_node_memory_snapshots_max_int | int > 0 %}
+# Memory snapshots (docs/node.md "Memory helper"). The helper locks its pages
+# (mlockall) so neither the snapshot key nor guest RAM reaches swap, and only
+# ever raises its own RLIMIT_MEMLOCK, never past this hard limit. It locks at
+# most max(memsnap.WriterMemory, memsnap.ReaderMemory)(MaxWorkers = 8) plus a
+# 64 MiB runtime reserve, about 148 MiB; 160 MiB (167772160) is that rounded up
+# to the next 10 MiB. CAP_IPC_LOCK below is required as well: with
+# MCL_ONFAULT the kernel still checks mlockall(MCL_CURRENT) against the
+# whole virtual size, Go's address reservations included.
+LimitMEMLOCK=167772160
+{% endif %}
 
 # Each capability is tied to jail code (docs/node.md): SYS_ADMIN clone3 and
 # namespaces and detached mounts; SYS_CHROOT the jail chroot; MKNOD the
@@ -104,7 +164,8 @@ LimitCORE=0
 # disks, the control dir and the QMP socket; KILL and SYS_PTRACE signalling
 # and proving a different-uid QEMU; NET_ADMIN bridge, TAP and nftables.
 # QEMU inherits none of them (the jail drops all five sets).
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SYS_PTRACE CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_SYS_CHROOT CAP_MKNOD CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE CAP_KILL CAP_SYS_PTRACE CAP_NET_ADMIN{% if bbraft_node_memory_snapshots_max_int | int > 0 %} CAP_IPC_LOCK{% endif %}
+
 AmbientCapabilities=
 NoNewPrivileges=true
 SystemCallArchitectures=native

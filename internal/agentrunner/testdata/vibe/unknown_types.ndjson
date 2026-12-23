@@ -1,0 +1,10 @@
+# hand-written: what the adapter ignores: lines that are not entries, types it does not know, the user message, a repeated entry; a message of two text blocks and an image block.
+not json at all
+[1,2,3]
+{"type":"banner","id":"b1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239"}
+{"id":"message-u1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-u","generationStatus":"completed","type":"message","role":"user","content":[{"type":"text","text":"hi"}],"source":"turn_start","outcome":null}
+{"id":"effect-u1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-u","generationStatus":"running","type":"effect","detail":{"toolName":"file_system.read","input":{"path":"/x"}},"state":{"status":"running"},"toolCallId":"call_u1"}
+{"id":"effect-u1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-u","generationStatus":"completed","type":"effect","detail":{"toolName":"file_system.read","input":{"path":"/x"}},"state":{"status":"completed","outputText":"file body","output":{"output":"file body"}},"toolCallId":"call_u1"}
+{"id":"effect-u1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-u","generationStatus":"completed","type":"effect","detail":{"toolName":"file_system.read","input":{"path":"/x"}},"state":{"status":"completed","outputText":"file body","output":{"output":"file body"}},"toolCallId":"call_u1"}
+{"id":"assistant-u1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-u","generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"image","x":1},{"type":"text","text":" world"}],"outcome":{"type":"committed"}}
+{"id":"assistant-u1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-u","generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Hello"},{"type":"image","x":1},{"type":"text","text":" world"}],"outcome":{"type":"committed"}}

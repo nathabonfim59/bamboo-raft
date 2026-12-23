@@ -1,0 +1,16 @@
+# Layout (b): a TLS terminator stays in front and the edge serves plain HTTP on
+# loopback, so the service needs no capability.
+bbraft_server_edge_domain: on.example.test
+bbraft_server_edge_listen: 127.0.0.1:8443
+bbraft_server_edge_tls_mode: "off"
+
+p3_present:
+  - '-edge.domain "on.example.test"'
+  - '-edge.listen "127.0.0.1:8443"'
+  - '-edge.tls-mode "off"'
+p3_absent:
+  - -edge.tls-cert-file
+  - -edge.acme.
+  - -edge.dns
+  - -edge.url-port
+p3_missing: [edge-tls.crt, edge-tls.key, edge-dnsimple-token]

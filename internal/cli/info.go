@@ -39,9 +39,20 @@ func (a *App) printSandboxInfo(sandbox api.Sandbox) error {
 		fmt.Sprintf("id:           %s", sandbox.ID),
 		fmt.Sprintf("name:         %s", sandbox.Name),
 		fmt.Sprintf("state:        %s", sandbox.State),
+		fmt.Sprintf("hydrated:     %s", hydratedText(sandbox)),
 	}
 	if sandbox.Type != "" {
 		lines = append(lines, fmt.Sprintf("type:         %s", sandbox.Type))
+	}
+	if sandbox.Environment != nil {
+		text := *sandbox.Environment
+		if sandbox.EnvironmentVersion != nil {
+			text += fmt.Sprintf(" (version %d)", *sandbox.EnvironmentVersion)
+		}
+		lines = append(lines, fmt.Sprintf("environment:  %s", text))
+	}
+	if sandbox.Monitoring != nil {
+		lines = append(lines, fmt.Sprintf("monitoring:   %s", map[bool]string{true: "on", false: "off"}[*sandbox.Monitoring]))
 	}
 	if sandbox.IP != nil {
 		lines = append(lines, fmt.Sprintf("ip:           %s", *sandbox.IP))
@@ -67,6 +78,19 @@ func (a *App) printSandboxInfo(sandbox api.Sandbox) error {
 		}
 	}
 	return nil
+}
+
+// hydratedText renders the three hydrated forms: yes, no with live chunk
+// progress, or no when the API carried no progress.
+func hydratedText(sandbox api.Sandbox) string {
+	if sandbox.Hydrated {
+		return "yes"
+	}
+	if sandbox.Hydration != nil {
+		return fmt.Sprintf("no (%d/%d chunks, %d%%)",
+			sandbox.Hydration.EntriesDone, sandbox.Hydration.EntriesTotal, sandbox.Hydration.Percent)
+	}
+	return "no"
 }
 
 // formatTime prints an API timestamp in the human layout.

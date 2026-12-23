@@ -85,6 +85,10 @@ expect_fail "non-decimal port" -e @"$here/invalid/port-string.yml"
 expect_fail "PostgreSQL 16" -e @"$here/invalid/version-old.yml"
 expect_fail "SQL injection in the user name" -e @"$here/invalid/user-injection.yml"
 expect_fail "quote in listen_addresses" -e @"$here/invalid/listen-quote.yml"
+expect_fail "max_connections 9" -e 'postgres_max_connections=9'
+expect_fail "max_connections above PostgreSQL's limit" -e 'postgres_max_connections=262144'
+expect_fail "float max_connections" -e 'postgres_max_connections=1.5'
+expect_fail "empty max_connections" -e 'postgres_max_connections='
 
 echo "== verbose output credential check =="
 for playbook in validate render; do

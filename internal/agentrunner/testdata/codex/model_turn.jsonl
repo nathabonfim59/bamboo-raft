@@ -1,0 +1,10 @@
+# hand-written: one turn on a new thread.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_m","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_m1","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_m","turn":{"id":"turn_m1","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_m1","clientId":null,"content":[{"type":"text","text":"first","text_elements":[]}]},"threadId":"thr_m","turnId":"turn_m1"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_m1","text":""},"threadId":"thr_m","turnId":"turn_m1"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_m","turnId":"turn_m1","itemId":"msg_m1","delta":"One"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_m1","text":"One"},"threadId":"thr_m","turnId":"turn_m1"}}
+{"method":"turn/completed","params":{"threadId":"thr_m","turn":{"id":"turn_m1","items":[],"status":"completed","error":null}}}

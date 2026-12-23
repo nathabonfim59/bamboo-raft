@@ -36,7 +36,7 @@ The stick has two parts:
    |---|---|---|
    | EFI | 512 MiB | `/boot/efi` |
    | ext4 | 64 GiB | `/` |
-   | swap | 4 GiB | |
+   | swap | 4 GiB | plain until the [`swap` role](../README.md#encrypted-swap) has run |
    | ext4 | the rest | `/var/lib/bbraft` (node data and guest images) |
 
 5. It installs Debian with SSH, sudo and Python, then:

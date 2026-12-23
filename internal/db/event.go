@@ -2,6 +2,9 @@ package db
 
 import (
 	"context"
+	"encoding/json/jsontext"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,6 +14,11 @@ import (
 // EventStatePrefix builds the event type recorded for a state move:
 // "state.ready" for a move to ready.
 const EventStatePrefix = "state."
+
+// EventDataPreviousState is the member of a state event's data that names the
+// state the sandbox left. The events that record a new sandbox have no
+// previous state and omit it.
+const EventDataPreviousState = "previousState"
 
 // EventSandboxHydrated is recorded when a sandbox restored from an
 // object-store manifest has its whole disk local.
@@ -22,7 +30,10 @@ type EventInput struct {
 	Data string // JSON object; "" means {}
 }
 
-// SandboxEvent is one recorded lifecycle event.
+// SandboxEvent is one recorded lifecycle event, a row of sandbox_events.
+// Nothing prunes that table. A retention of events must keep every sandbox's
+// state.* rows: [Store.SandboxWasReady] reads them to decide whether a disk may
+// be deleted.
 type SandboxEvent struct {
 	ID        int64
 	SandboxID string
@@ -68,6 +79,66 @@ func insertEventTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, e EventInput) er
 		return fmtError("insert event", err)
 	}
 	return nil
+}
+
+// insertStateEventTx writes the state event of a move that took sbx, the row
+// as it is after the move, out of previous. An empty e.Type means
+// "state.<sbx.State>". A state event gets [EventDataPreviousState] added to
+// its data; an event of any other type, or an empty previous, is written as
+// given.
+func insertStateEventTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, previous SandboxState, e EventInput) error {
+	if e.Type == "" {
+		e.Type = EventStatePrefix + string(sbx.State)
+	}
+	if previous != "" && strings.HasPrefix(e.Type, EventStatePrefix) {
+		data, err := withPreviousState(e.Data, previous)
+		if err != nil {
+			return err
+		}
+		e.Data = data
+	}
+	return insertEventTx(ctx, tx, sbx, e)
+}
+
+// withPreviousState returns the JSON object data with previousState set.
+func withPreviousState(data string, previous SandboxState) (string, error) {
+	var members map[string]jsontext.Value
+	if data != "" {
+		if err := jsonUnmarshal([]byte(data), &members); err != nil {
+			return "", fmtError("state event data", err)
+		}
+	}
+	if members == nil {
+		members = map[string]jsontext.Value{}
+	}
+	value, err := jsonMarshal(string(previous))
+	if err != nil {
+		return "", err
+	}
+	members[EventDataPreviousState] = value
+	out, err := jsonMarshal(members)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// lockSandboxStateTx locks the owner's sandbox row for the move that follows
+// and returns its state. It takes the same row lock as that UPDATE, so it adds
+// no lock ordering of its own. A missing or foreign row answers "": the move's
+// own guard reports why it cannot happen.
+func lockSandboxStateTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID string) (SandboxState, error) {
+	var state SandboxState
+	err := tx.QueryRow(ctx,
+		`SELECT state FROM sandboxes WHERE id = $1 AND owner_id = $2 FOR NO KEY UPDATE`,
+		sandboxID, owner).Scan(&state)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmtError("lock sandbox state", err)
+	}
+	return state, nil
 }
 
 // SandboxEvents lists a live owner-scoped sandbox's events oldest first, up

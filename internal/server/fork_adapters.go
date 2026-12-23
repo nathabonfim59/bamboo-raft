@@ -5,6 +5,7 @@ package server
 // only bridge between the two, so the API never sees a node, hub or gateway.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 
@@ -27,6 +28,7 @@ type forkStore interface {
 	Node(ctx context.Context, id string) (db.Node, error)
 	ReplayFork(ctx context.Context, owner uuid.UUID, key string, requestSHA256 []byte) (db.CreateSandboxResult, bool, error)
 	AdmitFork(ctx context.Context, p db.ForkAdmitParams) (db.CreateSandboxResult, error)
+	StartNeedsEnvironment(ctx context.Context, r db.StartRequest) (bool, error)
 }
 
 // forkStoreContract keeps the accepted database facade inside the adapter.
@@ -43,8 +45,9 @@ type apiForkAdmission struct {
 // Fork implements [api.ForkAdmission]. Placement prefers the node the source
 // runs on (or that wrote its latest generation), keeps only nodes with the
 // source image and a usable object store, and never shrinks the disk below the
-// source's. A node that loses the reservation race is skipped for the next
-// ranked candidate, like a create.
+// source's. A fork that gets an environment, or whose disk must be scrubbed,
+// goes only to a node that can do it. A node that loses the reservation race is
+// skipped for the next ranked candidate, like a create.
 func (a apiForkAdmission) Fork(ctx context.Context, request api.ForkRequest) (api.ForkResult, error) {
 	callerCtx := ctx
 	if request.FailFast {
@@ -64,15 +67,33 @@ func (a apiForkAdmission) Fork(ctx context.Context, request api.ForkRequest) (ap
 	}
 	image, prefer := forkLocality(ctx, a.store, request)
 	reserve := request.Resources
-	if request.Latest != nil {
-		reserve.DiskGiB = max(reserve.DiskGiB, db.DiskGiBFor(request.Latest.DiskBytes))
+	if known := cmp.Or(request.Pinned, request.Latest); known != nil {
+		reserve.DiskGiB = max(reserve.DiskGiB, db.DiskGiBFor(known.DiskBytes))
 	}
-	cands, err := a.placer.Place(ctx, scheduler.PlaceRequest{
-		Reserve:         reserve,
-		Image:           image,
-		Prefer:          prefer,
-		NeedObjectStore: true,
+	manifest, chain := forkCache(request)
+	var sourceGeneration *uuid.UUID
+	if restore := forkRestoreGeneration(request); restore != nil {
+		// The fork restores exactly the generation the client was answered
+		// for (a stopped source's chain takes no new generation; a named
+		// snapshot is the one asked for).
+		sourceGeneration = new(restore.ID)
+	}
+	var cands []scheduler.Candidate
+	needs, err := a.store.StartNeedsEnvironment(ctx, db.StartRequest{
+		Owner: request.Owner, SandboxID: request.SourceID, GenerationID: sourceGeneration, Environment: request.Environment,
 	})
+	if err == nil {
+		cands, err = a.placer.Place(ctx, scheduler.PlaceRequest{
+			Reserve:         reserve,
+			Image:           image,
+			Prefer:          prefer,
+			NeedObjectStore: true,
+			NeedEnvironment: needs,
+			Manifest:        manifest,
+			Chain:           chain,
+			Rebalance:       !request.FailFast,
+		})
+	}
 	if err != nil {
 		if callerCtx.Err() != nil {
 			return api.ForkResult{}, callerCtx.Err()
@@ -82,12 +103,6 @@ func (a apiForkAdmission) Fork(ctx context.Context, request api.ForkRequest) (ap
 			return result, nil
 		}
 		return forkPlacementResult(err)
-	}
-	var sourceGeneration *uuid.UUID
-	if request.Source.State == db.StateArchived && request.Latest != nil {
-		// The fork restores exactly the generation the client was answered
-		// for: its chain takes no new generation.
-		sourceGeneration = new(request.Latest.ID)
 	}
 	for _, cand := range cands {
 		result, err := a.store.AdmitFork(ctx, db.ForkAdmitParams{
@@ -105,6 +120,9 @@ func (a apiForkAdmission) Fork(ctx context.Context, request api.ForkRequest) (ap
 			IdempotencyKey:     request.IdempotencyKey,
 			RequestSHA256:      request.RequestSHA256[:],
 			SourceGenerationID: sourceGeneration,
+			Environment:        request.Environment,
+			Monitoring:         request.Monitoring,
+			CreatedByKeyID:     request.CreatedByKeyID,
 		})
 		switch {
 		case err == nil:
@@ -121,6 +139,25 @@ func (a apiForkAdmission) Fork(ctx context.Context, request api.ForkRequest) (ap
 		return result, nil
 	}
 	return forkPlacementResult(scheduler.ErrNoCapacity)
+}
+
+// forkRestoreGeneration is the generation the fork is pinned to at admission:
+// the snapshot the client named, else the latest one of a stopped source. A
+// ready source is cut a fresh generation by the fork job, so nothing is pinned.
+func forkRestoreGeneration(request api.ForkRequest) *db.Generation {
+	if request.Pinned != nil {
+		return request.Pinned
+	}
+	if request.Source.State == db.StateArchived {
+		return request.Latest
+	}
+	return nil
+}
+
+// Replay implements [api.ForkReplayer]: the keyed duplicate of an accepted
+// fork, answered before anything about the source or its snapshot is read.
+func (a apiForkAdmission) Replay(ctx context.Context, request api.ForkRequest) (api.ForkResult, bool, error) {
+	return a.replay(ctx, request)
 }
 
 // replay is the keyed fast path; no key means none.
@@ -146,21 +183,21 @@ func forkDisplayName(source db.Sandbox) string {
 }
 
 // forkLocality resolves the placement hint and image filter of one fork. The
-// source node comes first, then the node that wrote the latest generation. The
-// image is the latest generation's; a source with no generation yet falls back
-// to its node's inventory default. A failed inventory read only relaxes the
-// filter: the provision job's manifest restore re-places a node without the
-// image.
+// source node comes first, then the node that wrote the restored generation
+// (the named snapshot, else the latest one). The image is that generation's; a
+// source with no generation yet falls back to its node's inventory default. A
+// failed inventory read only relaxes the filter: the provision job's manifest
+// restore re-places a node without the image.
 func forkLocality(ctx context.Context, store forkStore, request api.ForkRequest) (string, []string) {
 	var prefer []string
 	if sourceNode := derefString(request.Source.NodeID); sourceNode != "" {
 		prefer = append(prefer, sourceNode)
 	}
 	image := ""
-	if request.Latest != nil {
-		image = request.Latest.Image
-		if request.Latest.NodeID != "" && request.Latest.NodeID != derefString(request.Source.NodeID) {
-			prefer = append(prefer, request.Latest.NodeID)
+	if known := cmp.Or(request.Pinned, request.Latest); known != nil {
+		image = known.Image
+		if known.NodeID != "" && known.NodeID != derefString(request.Source.NodeID) {
+			prefer = append(prefer, known.NodeID)
 		}
 	}
 	if image == "" {
@@ -171,6 +208,21 @@ func forkLocality(ctx context.Context, store forkStore, request api.ForkRequest)
 		}
 	}
 	return image, prefer
+}
+
+// forkCache resolves what the fork's placement matches against the nodes'
+// recent manifests. A fork of an archived source restores exactly its Latest
+// generation (the manifest), and so does a fork from a named snapshot. A fork
+// of a live source restores a generation cut after placement, so only the
+// source's chain is known.
+func forkCache(request api.ForkRequest) (manifest, chain string) {
+	if restore := forkRestoreGeneration(request); restore != nil {
+		return restore.ManifestKey, ""
+	}
+	if request.Source.ChainID != uuid.Nil() {
+		return "", request.Source.ChainID.String()
+	}
+	return "", ""
 }
 
 // forkPlacementResult maps a scheduler placement refusal to the API's pinned

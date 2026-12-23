@@ -1,0 +1,13 @@
+# Trusted proxies and the per-address limit of the api role.
+bbraft_server_trusted_proxies:
+  - 203.0.113.0/24
+  - 2001:db8::/32
+bbraft_server_ip_rate_limit: 600
+bbraft_server_ip_rate_limit_tracked: 5000
+
+p3_present:
+  - '-server.trusted-proxies "203.0.113.0/24,2001:db8::/32"'
+  - '-server.ip-rate-limit "600"'
+  - '-server.ip-rate-limit-tracked "5000"'
+p3_absent:
+  - -edge.

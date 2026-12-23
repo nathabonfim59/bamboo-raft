@@ -11,14 +11,18 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
 	"google.golang.org/grpc"
 
+	"github.com/nathabonfim59/bamboo-raft/internal/agents"
 	"github.com/nathabonfim59/bamboo-raft/internal/api"
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
 	"github.com/nathabonfim59/bamboo-raft/internal/auth"
+	"github.com/nathabonfim59/bamboo-raft/internal/authz"
+	"github.com/nathabonfim59/bamboo-raft/internal/envupgrade"
 	"github.com/nathabonfim59/bamboo-raft/internal/gc"
 	"github.com/nathabonfim59/bamboo-raft/internal/lifecycle"
 	snapshotsplugin "github.com/nathabonfim59/bamboo-raft/internal/lifecycle/snapshots"
@@ -27,7 +31,10 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/scheduler"
 	"github.com/nathabonfim59/bamboo-raft/internal/server/config"
 	"github.com/nathabonfim59/bamboo-raft/internal/server/nodegateway"
+	"github.com/nathabonfim59/bamboo-raft/internal/telemetry"
 	"github.com/nathabonfim59/bamboo-raft/internal/version"
+	"github.com/nathabonfim59/bamboo-raft/internal/warmpool"
+	"github.com/nathabonfim59/bamboo-raft/internal/webhooks"
 )
 
 // HTTP server bounds. There is deliberately no ReadTimeout or WriteTimeout:
@@ -43,10 +50,11 @@ const (
 // bootstrap and the bearer stack; it reaches nodes only through the internal
 // gateway client factory.
 //
-// objectStore reports whether an object store is configured; it enables
-// resume on another node and fork (both need a generation), and its absence
-// makes the fork handler answer 409 snapshots_disabled.
-func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, options Options, openStore StoreOpener, shutdownTimeout time.Duration, objectStore bool) error {
+// objects is the object store, nil when none is configured. Its presence
+// enables resume on another node and fork (both need a generation), and its
+// absence makes the fork handler answer 409 snapshots_disabled. The api role
+// also reads stored command output from it (the command history's logs).
+func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, options Options, openStore StoreOpener, shutdownTimeout time.Duration, objects objstore.Store) error {
 	store, err := openStore(ctx, config.RoleAPI)
 	if err != nil {
 		return err
@@ -57,10 +65,19 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	if err != nil {
 		return err
 	}
-	mapping, err := bootstrapAuth(ctx, store, keys, cfg.Auth.KeyPrefix, logger)
+	authn, err := bootstrapAuth(ctx, store, keys, cfg.Auth.KeyPrefix, logger, options.APIKeys)
 	if err != nil {
 		return err
 	}
+	// Key use is counted per request and written every 10 s. The recorder
+	// stops only after the last request returned (this defer runs after
+	// serveHTTP joined every handler) and before the store closes, and its
+	// last flush writes what the final requests counted.
+	usesCtx, stopUses := context.WithCancel(context.WithoutCancel(ctx))
+	var usesWG sync.WaitGroup
+	usesWG.Go(func() { authn.uses.run(usesCtx) })
+	defer usesWG.Wait()
+	defer stopUses()
 	gatewayTLS, err := gatewayClientTLS(ctx, &cfg.Node)
 	if err != nil {
 		return err
@@ -71,21 +88,41 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		Dial:    gatewaySchedulerDial(factory),
 		Log:     logger,
 		Restore: snapshotRestoreResolver{store: store},
+		// The warm pool in admission: whatever -pool.size says here, ready
+		// rows may exist (another role's sizes, or sizes just lowered). A
+		// config not from Load has no max age: Load's default then.
+		Pool:       store,
+		PoolMaxAge: cmp.Or(cfg.Pool.MaxAge, config.DefaultPoolMaxAge),
+		PoolAgents: cfg.Pool.Agents,
+
+		MemorySnapshots: cfg.Lifecycle.MemorySnapshots,
 	}
 	// with an object store, an archived sandbox whose disk node
 	// cannot take it resumes on another node from its last generation.
-	if objectStore {
+	if objects != nil {
 		schedOpts.ResumeElsewhere = store
+		// -lifecycle.rebalance: a create that fits only after giving up safe
+		// stopped disks makes room first (off by default).
+		if cfg.Lifecycle.Rebalance {
+			schedOpts.RebalanceStore = store
+			schedOpts.Evictor = gatewayEvictor{factory: factory}
+		}
 	}
 	placer, err := scheduler.New(schedOpts)
 	if err != nil {
 		return err
 	}
+	hosting, err := newAPIHosting(cfg, store, logger)
+	if err != nil {
+		return err
+	}
 	core, err := api.NewCoreHandlers(api.CoreOptions{
+		Hosting:   hosting,
 		Store:     store,
 		Admission: apiAdmission{placer: placer, batches: placer},
 		Batch:     apiAdmission{placer: placer, batches: placer},
 		Logger:    logger,
+		Clients:   gatewayAPICommands(factory),
 	})
 	if err != nil {
 		return err
@@ -94,11 +131,19 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		Store:  store,
 		Resume: apiResumeAdmission{scheduler: placer},
 		Logger: logger,
+		Memory: memorySettings(cfg.Lifecycle, objects != nil),
 	})
 	if err != nil {
 		return err
 	}
-	saved, err := api.NewSavedSnapshotHandlers(api.SavedSnapshotOptions{Store: store, Logger: logger})
+	// With an object store a save pins a generation instead of a node artifact.
+	saved, err := api.NewSavedSnapshotHandlers(api.SavedSnapshotOptions{Store: store, Logger: logger, ObjectStore: objects != nil})
+	if err != nil {
+		return err
+	}
+	// The named-snapshot routes are the same handlers on the same store; only
+	// the answers' type names differ.
+	named, err := api.NewNamedSnapshotHandlers(api.SavedSnapshotOptions{Store: store, Logger: logger, ObjectStore: objects != nil})
 	if err != nil {
 		return err
 	}
@@ -112,13 +157,7 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	}
 	lookup := commandTargets{store: store}
 	clients := gatewayAPICommands(factory)
-	commandOptions := api.CommandsOptions{
-		Lookup:           lookup,
-		Clients:          clients,
-		Store:            store,
-		Logger:           logger,
-		StreamMaxSeconds: cfg.Commands.StreamMaxSeconds,
-	}
+	commandOptions := commandsOptions(cfg, store, clients, logger)
 	commands, err := api.NewCommandsHandler(commandOptions)
 	if err != nil {
 		return err
@@ -164,7 +203,7 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	forkSandbox, err := api.NewForkHandler(api.ForkOptions{
 		Store:       store,
 		Admission:   apiForkAdmission{placer: placer, store: store},
-		ObjectStore: objectStore,
+		ObjectStore: objects != nil,
 		Logger:      logger,
 	})
 	if err != nil {
@@ -187,12 +226,46 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		return err
 	}
 
-	protected := http.NewServeMux()
+	// Account quotas: the store enforces the profiles, GET /limits reports
+	// them and the routes that start a sandbox carry the rate limit headers.
+	store.SetQuotas(cfg.Quota.Profiles)
+	limits, err := api.NewLimits(api.LimitsOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	core = limits.StartLimitHeaders(core)
+	lifecycleRoutes = limits.StartLimitHeaders(lifecycleRoutes)
+	forkSandbox = limits.StartLimitHeaders(api.Handlers{ForkSandbox: forkSandbox}).ForkSandbox
+
+	// Every route registers through a recorder: before the role serves,
+	// authz.Check proves the route table and the registered routes match.
+	protectedMux := http.NewServeMux()
+	protected := authz.NewRecorder(protectedMux)
+	api.RegisterLimits(protected, limits)
 	api.Register(protected, core)
 	api.Register(protected, lifecycleRoutes)
 	api.Register(protected, api.Handlers{RecoverSandbox: recoverSandbox})
 	api.Register(protected, api.Handlers{ForkSandbox: forkSandbox})
+	// Fork from a named snapshot: the v1 fork's handler, a second way to find
+	// its source. It shares the fork's limits and rate limit headers.
+	snapshotFork, err := api.NewSnapshotForkHandler(api.ForkOptions{
+		Store:       store,
+		Admission:   apiForkAdmission{placer: placer, store: store},
+		ObjectStore: objects != nil,
+		Logger:      logger,
+	}, store)
+	if err != nil {
+		return err
+	}
+	snapshotFork = limits.StartLimitHeaders(api.Handlers{ForkSandbox: snapshotFork}).ForkSandbox
+	protected.HandleFunc("POST "+api.PathSnapshotFork, snapshotFork)
 	api.RegisterSavedSnapshots(protected, saved)
+	api.RegisterNamedSnapshots(protected, named)
+	// The caller's address uses the rule of the per-IP limit: the peer, or the
+	// client a trusted proxy forwarded.
+	api.RegisterCallerAddress(protected, api.NewCallerAddressHandler(api.CallerAddressOptions{
+		TrustedProxies: cfg.Server.TrustedProxies,
+	}))
 	api.RegisterSnapshotShares(protected, snapshotShares)
 	api.Register(protected, snapshotListings)
 	protected.HandleFunc("POST "+api.CommandsPath, commands.ServeHTTP)
@@ -200,18 +273,250 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	protected.HandleFunc("GET "+api.CommandAttachPath, attach.ServeHTTP)
 	protected.HandleFunc("DELETE "+api.ProcessStatusPath, stop.ServeHTTP)
 	api.RegisterFiles(protected, files)
+	// Command history: the logs read stored output, objects included.
+	history, err := api.NewHistoryHandlers(api.HistoryOptions{Store: store, Objects: objects, Clients: clients, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterHistory(protected, history)
+	processList, err := api.NewProcessesHandler(api.ProcessesOptions{Store: store, Lookup: lookup, Clients: clients, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterProcesses(protected, processList)
 	protected.Handle("POST "+api.PathSandboxSSHKey, ssh)
 
-	bearer := func(next http.Handler) http.Handler {
-		return keys.Middleware(mapping.Middleware(next))
-	}
+	bearer := authn.Middleware
 
-	root := http.NewServeMux()
-	root.HandleFunc("GET "+HealthPath, health)
-	root.Handle("/api/v1/", bearer(safeDefaults(protected)))
-	root.Handle("GET "+api.PathInfo, bearer(info))
+	rootMux := http.NewServeMux()
+	root := authz.NewRecorder(rootMux)
+	routes := api.AuthzRoutes()
+	// protectedStack serves every root mount of the protected mux; guarded
+	// wraps each bearer route registered on root itself.
+	protectedStack, guarded := authzStacks(bearer, routes, protectedMux, rootMux)
+	// The warning for nodes whose output nobody collects comes from a value
+	// the api role refreshes in the background; /healthz never queries.
+	collectorWarn := &collectorWarning{}
+	root.HandleFunc("GET "+HealthPath, healthWithWarning(collectorWarn))
+	root.Mount("/api/v1/", protectedStack)
+	root.Handle("GET "+api.PathInfo, guarded(info))
+	// Hosted ports: the v1 host route and the list/hide extensions live on
+	// the protected mux; the extension paths need their own root entries to
+	// get the same bearer stack.
+	api.RegisterHosting(protected, hosting)
+	// The v1 list and removal of hosted ports are under /api/v1, so the shared
+	// bearer mount covers them.
+	api.RegisterHostedPorts(protected, hosting)
+	root.Mount(api.PathSandboxHosts, protectedStack)
+	root.Mount(api.PathSandboxHostPort, protectedStack)
+	// The desktop route lives on the protected mux under /api/v1, so the
+	// shared bearer mount already covers it.
+	desktop, err := newAPIDesktop(cfg, store, clients, logger)
+	if err != nil {
+		return err
+	}
+	api.RegisterDesktop(protected, desktop)
+	// The browser-only view is an extension: its path needs its own root
+	// entry to get the same bearer stack.
+	api.RegisterBrowser(protected, api.NewBrowser(desktop))
+	root.Mount("POST "+api.PathSandboxBrowser, protectedStack)
+	// Raw ports, extension paths with the same bearer stack.
+	rawPorts, err := api.NewRawPortHandlers(api.RawPortOptions{Store: store, Clients: clients, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterRawPorts(protected, rawPorts)
+	root.Mount(api.PathSandboxPorts, protectedStack)
+	root.Mount(api.PathSandboxPort, protectedStack)
+	root.Mount("POST "+api.PathSnapshotFork, protectedStack)
+	// Memory snapshots: the suspend, and the read and erase of a sandbox's memory.
+	root.Mount(api.PathSandboxSuspend, protectedStack)
+	root.Mount(api.PathSandboxMemory, protectedStack)
+	// Webhooks live under /api/v1, so the shared bearer mount covers them.
+	webhookRoutes, err := api.NewWebhookHandlers(api.WebhookOptions{
+		Store:               store,
+		AllowPrivateTargets: cfg.Webhooks.AllowPrivateTargets,
+		Logger:              logger,
+	})
+	if err != nil {
+		return err
+	}
+	api.RegisterWebhooks(protected, webhookRoutes)
+	// API keys: /api/v1/api-keys, under the same bearer mount.
+	apiKeyRoutes, err := api.NewAPIKeyHandlers(api.APIKeyOptions{
+		Store:  store,
+		Prefix: cfg.Auth.KeyPrefix,
+		Logger: logger,
+	})
+	if err != nil {
+		return err
+	}
+	api.RegisterAPIKeys(protected, apiKeyRoutes)
+	// The account's OpenTelemetry export: /api/v1/telemetry, with its test export.
+	telemetryRoots, err := webhooks.LoadRootCAs(cfg.Telemetry.CAFile)
+	if err != nil {
+		return err
+	}
+	telemetryRoutes, err := api.NewTelemetryHandlers(api.TelemetryOptions{
+		Store: store,
+		Tester: telemetry.NewTester(store, telemetry.NewExporter(telemetry.ExporterOptions{
+			AllowPrivate: cfg.Telemetry.AllowPrivateTargets, RootCAs: telemetryRoots,
+		}), version.Version, 0),
+		AllowPrivateTargets: cfg.Telemetry.AllowPrivateTargets,
+		Logger:              logger,
+	})
+	if err != nil {
+		return err
+	}
+	api.RegisterTelemetry(protected, telemetryRoutes)
+	// Environments, /secrets and POST /repos live under /api/v1 too. The upgrade
+	// route and the hot push of /secrets share one runner.
+	upgrades, err := envupgrade.New(envupgrade.Options{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	store.SetAllowPrivateCustomAPIs(cfg.AIProxy.AllowPrivateCustomAPIs)
+	environmentRoutes, err := api.NewEnvironmentHandlers(api.EnvironmentOptions{
+		Store: store, Usage: store, Profiles: store, Logger: logger,
+		Upgrader: upgrades, Pusher: environmentPusher{runner: upgrades, counter: store, log: logger},
+		ProxyMode: store.AIProxyMode,
+	})
+	if err != nil {
+		return err
+	}
+	api.RegisterEnvironments(protected, environmentRoutes)
+	// The AI credential profiles live under /api/v1 too.
+	credentialProfiles, err := api.NewCredentialProfileHandlers(api.CredentialProfileOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterCredentialProfiles(protected, credentialProfiles)
+	// The AI proxy switch, usage and per-sandbox access live under /api/v1 too.
+	aiUsage, err := api.NewAIUsageHandlers(api.AIUsageOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterAIUsage(protected, aiUsage)
+	// The events listing lives under /api/v1 too.
+	events, err := api.NewEventsHandler(api.EventsOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterEvents(protected, events)
+	// The event stream: one LISTEN connection for the instance (the hub) and a
+	// small pool of its own for the streams' reads, so that open streams never
+	// take a connection the other routes wait for. Both are held only while
+	// streams are open: the pool gives back the connection that opened it and
+	// closes a connection idle for a minute (poolIdle), and the hub dials while
+	// it has subscriptions. The hub stops and is joined before its store
+	// closes.
+	streamStore, err := openStore(ctx, roleAgentStream)
+	if err != nil {
+		return err
+	}
+	defer streamStore.Close()
+	streamStore.CloseIdle()
+	streamHub, err := agents.NewStreamHub(agents.StreamHubOptions{Store: streamStore, Logger: logger})
+	if err != nil {
+		return err
+	}
+	hubCtx, stopHub := context.WithCancel(ctx)
+	var hubWG sync.WaitGroup
+	hubWG.Go(func() { _ = streamHub.Run(hubCtx) })
+	defer hubWG.Wait()
+	defer stopHub()
+	eventStream, err := api.NewEventStreamHandler(api.EventStreamOptions{
+		Store: streamStore, Hub: streamHub, Logger: logger,
+		PerAccount: cfg.Server.EventStreamsPerAccount, PerInstance: cfg.Server.EventStreamsMax,
+	})
+	if err != nil {
+		return err
+	}
+	api.RegisterEventStream(protected, eventStream)
+	// The setup of a sandbox's latest start (P12).
+	setupRoutes, err := api.NewSetupHandlers(api.SetupOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterSetup(protected, setupRoutes)
+	root.Mount(api.PathSandboxSetup, protectedStack)
+	// Git credentials, registered repositories and GET /repos (P10). The
+	// extension paths need their own root entries for the bearer stack; GET
+	// /repos is under /api/v1/. The repository sync runs under the role's context
+	// and is joined before the store closes.
+	gitCredentials, err := api.NewGitCredentialHandlers(api.GitCredentialOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterGitCredentials(protected, gitCredentials)
+	root.Mount(api.PathGitCredentials, protectedStack)
+	root.Mount(api.PathGitCredential, protectedStack)
+	root.Mount(api.PathRepositories, protectedStack)
+	// A deletion with its steps and their evidence (P17).
+	deletionSteps, err := api.NewDeletionStepsHandler(api.DeletionStepsOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterDeletionSteps(protected, deletionSteps)
+	root.Mount(api.PathDeletionSteps, protectedStack)
+	// The account's data retention (P19): /api/v1/account/data-retention and the
+	// two extension routes under /api/bbraft/data-retention.
+	dataRetention, err := api.NewDataRetentionHandlers(api.DataRetentionOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterDataRetention(protected, dataRetention)
+	root.Mount(api.PathDataRetentionImpact, protectedStack)
+	root.Mount(api.PathDataRetentionOperations, protectedStack)
+	// Snapshot deletions (P18): DELETE /snapshots/{id} and
+	// DELETE /sandboxes/{id}/snapshots, under the /api/v1/ mount.
+	snapshotDeletions, err := api.NewSnapshotDeletionHandlers(api.SnapshotDeletionOptions{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterSnapshotDeletions(protected, snapshotDeletions)
+	// The syncs run under a context of their own, cancelled before they are
+	// joined: when the role ends by an error ctx is still alive, and a running
+	// sync would hold the exit until its own timeout.
+	syncCtx, stopSyncs := context.WithCancel(ctx)
+	repoListing, err := api.NewRepoListing(api.RepoListingOptions{Store: store, BaseContext: syncCtx, Logger: logger})
+	if err != nil {
+		stopSyncs()
+		return err
+	}
+	defer repoListing.Wait()
+	defer stopSyncs()
+	api.RegisterRepoListing(protected, repoListing)
+	// The credential route of a sandbox's git is reached only through the guest
+	// calls (the pump runs on `protected`; no bearer entry in root).
+	gitCredentialRoute, err := api.NewGitCredentialRoute(api.GitCredentialRouteOptions{Pins: store, Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterGitCredentialRoute(protected, gitCredentialRoute)
+	// The agents: the v1 routes live under /api/v1 (the shared bearer mount);
+	// the agent server's hello and event batches are reached only through the
+	// guest calls, like the git credential route. Commands are delivered by
+	// the lifecycle role's dispatcher: nothing here reaches a node.
+	agentRoutes, err := api.NewAgentHandlers(api.AgentOptions{Store: store, Logger: logger, Catalog: cfg.Agents.Catalog})
+	if err != nil {
+		return err
+	}
+	api.RegisterAgents(protected, agentRoutes)
+	// The account's agent settings are an extension path (/api/bbraft): it needs
+	// its own root entry for the bearer stack.
+	root.Mount(api.PathAgentSettings, protectedStack)
+	agentService, err := agents.New(agents.Options{Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	agentGuest, err := api.NewAgentGuestHandlers(api.AgentGuestOptions{Service: agentService, Store: store, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterAgentGuest(protected, agentGuest)
 	if options.APIHooks.RegisterUploads != nil {
-		if err := options.APIHooks.RegisterUploads(root, bearer, UploadDeps{
+		if err := options.APIHooks.RegisterUploads(root, guarded, UploadDeps{
 			Lookup:     lookup,
 			Clients:    clients,
 			SigningKey: uploadKey[:],
@@ -231,7 +536,7 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		if err != nil {
 			return err
 		}
-		root.Handle("POST "+api.UploadsPath, bearer(uploads.Issue))
+		root.Handle("POST "+api.UploadsPath, guarded(uploads.Issue))
 		root.Handle("PUT "+api.UploadReceiverPath, uploads.Receive)
 	}
 	downloads, err := api.NewDownloadsHandlers(api.DownloadsOptions{
@@ -244,11 +549,57 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	if err != nil {
 		return err
 	}
-	root.Handle("POST "+api.DownloadsPath, bearer(downloads.Issue))
+	root.Handle("POST "+api.DownloadsPath, guarded(downloads.Issue))
 	root.Handle("GET "+api.DownloadReceiverPath, downloads.Receive)
+	// Every route is registered: a route without a rule, or a rule without
+	// a route, stops the role here. The error names only route patterns.
+	if err := authz.Check(routes, slices.Concat(protected.Patterns(), root.Patterns())); err != nil {
+		logger.ErrorContext(ctx, "api: route table does not match the registered routes", "error", err)
+		return err
+	}
+
+	// Guest calls (D3, D4): in-VM tools reach the allowlisted protected
+	// routes as the stamped sandbox's owner, without the bearer stack (and
+	// without authz.Enforce: their allowlist decides). The pump stops and is
+	// joined before the store closes.
+	guestPump, err := newGuestCallPump(store, factory, safeDefaults(protectedMux), logger)
+	if err != nil {
+		return err
+	}
+	guestCtx, stopGuestCalls := context.WithCancel(ctx)
+	var guestCalls sync.WaitGroup
+	guestCalls.Go(func() {
+		if err := guestPump.Run(guestCtx); err != nil {
+			logger.ErrorContext(guestCtx, "guest calls: pump stopped", "error", err)
+		}
+	})
+	defer guestCalls.Wait()
+	defer stopGuestCalls()
+	// The health warning for uncollected output: refreshed every 30 s, joined
+	// before the store closes.
+	warnCtx, stopWarn := context.WithCancel(ctx)
+	var warnWG sync.WaitGroup
+	warnWG.Go(func() {
+		collectorWarn.run(warnCtx, newCollectorWatch(store, nil, options.CollectorWarning), cmp.Or(options.CollectorWarning.HealthEvery, healthRefreshEvery))
+	})
+	defer warnWG.Wait()
+	defer stopWarn()
+
+	// Per-IP request limit: covers /api/v1 and /api/bbraft only (the health
+	// endpoint and the in-process guest-call path stay uncounted). It runs
+	// before authentication — a flood of bad tokens is limited too.
+	ipLimiter, err := api.NewIPLimiter(api.IPLimiterOptions{
+		Limit:          cfg.Server.IPRateLimit,
+		Tracked:        cfg.Server.IPRateLimitTracked,
+		TrustedProxies: cfg.Server.TrustedProxies,
+		Logger:         logger,
+	})
+	if err != nil {
+		return err
+	}
 
 	tracker := newRequestTracker()
-	handler := tracker.wrap(apierr.RequestID(api.NoStore(safeDefaults(root))))
+	handler := tracker.wrap(apierr.RequestID(api.NoStore(ipLimiter.Wrap(safeDefaults(rootMux)))))
 	requestCtx, cancelRequests := context.WithCancel(ctx)
 	defer cancelRequests()
 	listener, err := roleListener(ctx, options.Listeners.API, cfg.Server.Listen)
@@ -271,11 +622,19 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	}, listener, tracker, cancelRequests, shutdownTimeout)
 }
 
+// roleAgentDispatch names the lifecycle role's second store handle, the
+// agents' command dispatcher's ([agents.DispatchConns] connections).
+const roleAgentDispatch config.Role = "agent-dispatch"
+
+// roleAgentStream names the api role's second store handle, the event
+// streams' ([agents.StreamHubConns] connections).
+const roleAgentStream config.Role = "agent-stream"
+
 // runLifecycle starts the durable job workers with a private store and a
 // gateway dialer. Handlers are fixed at construction: the saved-snapshot
 // plugin supplies its map and the snapshot reconciler runs beside the workers
 // under the same role context.
-func runLifecycle(ctx context.Context, cfg *config.Config, logger *slog.Logger, openStore StoreOpener, objects objstore.Store) error {
+func runLifecycle(ctx context.Context, cfg *config.Config, logger *slog.Logger, options Options, openStore StoreOpener, objects objstore.Store) error {
 	store, err := openStore(ctx, config.RoleLifecycle)
 	if err != nil {
 		return err
@@ -315,9 +674,12 @@ func runLifecycle(ctx context.Context, cfg *config.Config, logger *slog.Logger, 
 	// the provision job re-places a manifest restore refused by a
 	// node without an object store, through the same gateway factory.
 	placer, err := scheduler.New(scheduler.Options{
-		Store: store,
-		Dial:  gatewaySchedulerDial(factory),
-		Log:   logger,
+		Store:      store,
+		Dial:       gatewaySchedulerDial(factory),
+		Log:        logger,
+		Pool:       store,
+		PoolMaxAge: cmp.Or(cfg.Pool.MaxAge, config.DefaultPoolMaxAge),
+		PoolAgents: cfg.Pool.Agents,
 	})
 	if err != nil {
 		return err
@@ -338,6 +700,15 @@ func runLifecycle(ctx context.Context, cfg *config.Config, logger *slog.Logger, 
 		Placer:           placer,
 		NodeLostAfter:    seconds(cfg.Lifecycle.NodeLostSeconds),
 		DiskLowPercent:   cfg.Lifecycle.DiskLowPercent,
+		HydrationPoll:    seconds(cfg.Lifecycle.HydrationPollSeconds),
+		SetupTimeout:     seconds(cfg.Lifecycle.SetupTimeoutSeconds),
+
+		EnvironmentWorkers:    lifecycle.DefaultEnvironmentWorkers,
+		EnvironmentAccountMax: lifecycle.DefaultEnvironmentAccountMax,
+
+		DeletionQuiet: options.DeletionQuiet,
+
+		MemorySnapshots: cfg.Lifecycle.MemorySnapshots,
 	})
 	if err != nil {
 		return err
@@ -346,7 +717,7 @@ func runLifecycle(ctx context.Context, cfg *config.Config, logger *slog.Logger, 
 
 	// The chunk collector runs only with an object store: without one no
 	// generation exists to collect.
-	runners := 2
+	runners := 3
 	var collector *gc.Collector
 	if objects != nil {
 		collector, err = gc.New(gc.Options{
@@ -365,14 +736,64 @@ func runLifecycle(ctx context.Context, cfg *config.Config, logger *slog.Logger, 
 		runners++
 	}
 
+	// The warm pool always runs: with every size 0 a round only recovers and
+	// deletes what rows are left (an operator who turned the pool off), and
+	// calls neither placement nor a node's Info.
+	warm, err := warmpool.New(warmpool.Options{
+		Store:          store,
+		Placer:         placer,
+		Dial:           gatewayPoolDial(factory),
+		Logger:         logger,
+		Size:           cfg.Pool.Size,
+		MaxAge:         cfg.Pool.MaxAge,
+		Interval:       cfg.Pool.Interval,
+		DiskLowPercent: cfg.Lifecycle.DiskLowPercent,
+		Agents:         cfg.Pool.AgentList(),
+		AgentsTimeout:  cfg.Pool.AgentsTimeout,
+		AgentsDeny:     cfg.Pool.AgentsDeny,
+	})
+	if err != nil {
+		return err
+	}
+	runners++
+
+	// The agents' command dispatcher: the one way commands reach the agent
+	// server in a sandbox, over the node gateway's port streams. It has a
+	// pool of its own: its workers hold a lock connection for a whole send
+	// loop, and must never take the connections the lifecycle's jobs need.
+	dispatchStore, err := openStore(ctx, roleAgentDispatch)
+	if err != nil {
+		return err
+	}
+	defer dispatchStore.Close()
+	agentPorts, err := newEdgePortDialer(factory, logger)
+	if err != nil {
+		return err
+	}
+	defer agentPorts.Close()
+	dispatcher, err := agents.NewDispatcher(agents.DispatcherOptions{Store: dispatchStore, Dial: agentPorts, Logger: logger})
+	if err != nil {
+		return err
+	}
+	runners++
+
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	errCh := make(chan error, runners)
 	go func() { errCh <- worker.Run(runCtx) }()
+	go func() { errCh <- dispatcher.Run(runCtx) }()
 	go func() { errCh <- reconciler.Run(runCtx) }()
+	// The warning for nodes whose command output nobody collects (a split
+	// install without the logs role); it only logs.
+	watch := newCollectorWatch(store, logger, options.CollectorWarning)
+	go func() {
+		runCollectorWatch(runCtx, watch, cmp.Or(options.CollectorWarning.LifecycleEvery, collectorWatchEvery))
+		errCh <- nil
+	}()
 	if collector != nil {
 		go func() { errCh <- collector.Run(runCtx) }()
 	}
+	go func() { errCh <- warm.Run(runCtx) }()
 	var first error
 	for range runners {
 		if err := <-errCh; err != nil && first == nil {
@@ -396,7 +817,7 @@ func runNodeHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, op
 	if err != nil {
 		return err
 	}
-	hub := nodelink.NewHub(tokens.Authenticator(), logger)
+	hub := nodelink.NewHub(refuseForgottenNodes(store, tokens.Authenticator()), logger)
 	gateway, err := nodegateway.New(hub, cfg.Node.GatewayToken)
 	if err != nil {
 		return err
@@ -611,6 +1032,19 @@ func serveHTTP(ctx context.Context, logger *slog.Logger, srv *http.Server, ln ne
 
 // seconds converts a positive configured interval to a duration.
 func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
+
+// authzStacks builds the api role's bearer stacks with the route table's
+// action check inside them, after the key lookup bearer ends with.
+// protectedStack serves every root mount of the protected mux, checked
+// against the protected pattern a request matches; guarded wraps one bearer
+// route registered on root itself, checked against root's pattern.
+func authzStacks(bearer func(http.Handler) http.Handler, routes authz.Table, protected, root *http.ServeMux) (protectedStack http.Handler, guarded func(http.Handler) http.Handler) {
+	protectedStack = bearer(authz.Enforce(protected, routes, safeDefaults(protected)))
+	guarded = func(next http.Handler) http.Handler {
+		return bearer(authz.Enforce(root, routes, next))
+	}
+	return protectedStack, guarded
+}
 
 // safeDefaults converts the ServeMux's unmatched-path and wrong-method
 // answers into the API error envelope. Matched routes pass through

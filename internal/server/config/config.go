@@ -42,6 +42,27 @@ type Config struct {
 	// and BBRAFT_S3_* variables), or nil when no bucket is configured: Phase
 	// 1 mode, with no snapshot uploads and no fork or cross-node resume.
 	ObjectStore *s3.Config
+	// Edge holds the public names of hosted ports (the -edge.* flags).
+	Edge Edge
+	// Webhooks holds the webhook settings (the -webhooks.* flags).
+	Webhooks Webhooks
+	// Telemetry holds the OpenTelemetry export settings (the -telemetry.* flags).
+	Telemetry Telemetry
+	// EdgeSkipped reports that -roles all left the edge role out because no
+	// -edge.domain is configured.
+	EdgeSkipped bool
+	// Quota holds the account quota profiles (the -quota.* flags).
+	Quota Quota
+	// Logs holds the logs role's settings (the -logs.* flags).
+	Logs Logs
+	// LogSink holds the optional log sink's settings (the -logs.loki-* flags).
+	LogSink LogSink
+	// Pool holds the warm pool's settings (the -pool.* flags).
+	Pool Pool
+	// Agents holds the agent settings (the -agents.* flags).
+	Agents Agents
+	// AIProxy holds the AI credentials proxy settings (the -aiproxy.* flags).
+	AIProxy AIProxy
 }
 
 // Server holds the public HTTP API listener.
@@ -58,6 +79,23 @@ type Server struct {
 	// Server.Listen binds a wildcard address; otherwise empty resolves to
 	// the scheme implied by the TLS pair and the listen host:port.
 	PublicURL string
+
+	// TrustedProxies is the parsed -server.trusted-proxies CIDR list: the
+	// proxy hops whose X-Forwarded-For entries the api honors when naming
+	// the client. Empty trusts no peer.
+	TrustedProxies []netip.Prefix
+	// IPRateLimit is the -server.ip-rate-limit value: requests one client
+	// address may make in the 60-second sliding window; 0 disables.
+	IPRateLimit int
+	// IPRateLimitTracked is the -server.ip-rate-limit-tracked cap on how
+	// many client addresses the limiter holds at once.
+	IPRateLimitTracked int
+	// EventStreamsPerAccount (-server.event-streams-per-account) and
+	// EventStreamsMax (-server.event-streams-max) limit the open event streams
+	// of an account and of the api instance; a stream over a limit answers
+	// 429 rate_limited.
+	EventStreamsPerAccount int
+	EventStreamsMax        int
 }
 
 // Database holds the PostgreSQL connection. URL is a secret: it never goes
@@ -125,6 +163,10 @@ type Commands struct {
 	// Phase 0.5 difference: default 7200 instead of the API's 600
 	// (-commands.stream-max-seconds).
 	StreamMaxSeconds int
+	// SyncMemoryMiB is the memory all synchronous command answers may hold
+	// together (-commands.sync-memory-mib), from MinSyncMemoryMiB to
+	// MaxSyncMemoryMiB.
+	SyncMemoryMiB int
 }
 
 // Lifecycle holds the worker intervals.
@@ -169,6 +211,35 @@ type Lifecycle struct {
 	// disk-pressure eviction; otherwise it is 1..90. It applies only when
 	// an object store is configured.
 	DiskLowPercent int
+
+	// HydrationPollSeconds is the hydration watcher's period: how often the
+	// lifecycle role asks nodes whether pending lazy restores are fully
+	// local (-lifecycle.hydration-poll-seconds, default 5, at least 1).
+	HydrationPollSeconds int
+
+	// Rebalance lets the API role make room for a create, fork or resume that
+	// answers out_of_capacity only for want of disk by giving up stopped
+	// sandboxes' safe disks on one node (-lifecycle.rebalance, env
+	// BBRAFT_LIFECYCLE_REBALANCE, default false). A moved sandbox later
+	// resumes from the object store instead of booting its kept disk, so it
+	// applies only when an object store is configured.
+	Rebalance bool
+
+	// SetupTimeoutSeconds is how long one setup script of an environment may
+	// run before it is killed (-lifecycle.setup-timeout-seconds, default 3600,
+	// 1 to 7200). The logs role's sweeps wait at least as long for a script's
+	// command record.
+	SetupTimeoutSeconds int
+
+	// MemorySnapshots lets a stop keep the guest's memory on its node so the
+	// next resume continues where the sandbox was
+	// (-lifecycle.memory-snapshots, env BBRAFT_LIFECYCLE_MEMORY_SNAPSHOTS,
+	// default false).
+	MemorySnapshots bool
+	// MemoryExpiry is how long a kept memory snapshot may wait for its resume
+	// before it is erased (-lifecycle.memory-expiry, a Go duration, default
+	// 72h, always positive).
+	MemoryExpiry time.Duration
 }
 
 // GC holds the chunk collector's settings; it runs in the lifecycle role and
@@ -186,6 +257,14 @@ type GC struct {
 	Batch int
 }
 
+// The setup scripts' limit: default and largest.
+const (
+	DefaultSetupTimeoutSeconds = 3600
+	// DefaultMemoryExpiry is how long a kept memory snapshot waits: 72 hours.
+	DefaultMemoryExpiry    = 72 * time.Hour
+	MaxSetupTimeoutSeconds = 7200
+)
+
 // Defaults, overridable by flags and BBRAFT_* environment.
 const (
 	DefaultRoles            = RolesAll
@@ -194,6 +273,9 @@ const (
 	DefaultNodeListen       = "127.0.0.1:7701"
 	DefaultGatewayListen    = "127.0.0.1:7702"
 	DefaultStreamMaxSeconds = 7200
+	DefaultSyncMemoryMiB    = 256
+	MinSyncMemoryMiB        = 16
+	MaxSyncMemoryMiB        = 1 << 20
 	DefaultRetrySeconds     = 5
 	DefaultReaperSeconds    = 60
 	DefaultJobPollSeconds   = 15
@@ -221,6 +303,9 @@ const (
 	// never configured above 90.
 	DefaultDiskLowPercent = 10
 	MaxDiskLowPercent     = 90
+
+	// DefaultHydrationPollSeconds is the hydration watcher's period.
+	DefaultHydrationPollSeconds = 5
 	// The chunk collector's defaults: a round every six hours, objects must
 	// be a day old before deletion, a day of history, 1000 objects a batch.
 	DefaultGCIntervalSeconds = 21600
@@ -296,6 +381,11 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	serverCert := str("server.tls-cert-file", "")
 	serverKey := str("server.tls-key-file", "")
 	serverPublicURL := str("server.public-url", "")
+	serverTrustedProxies := str("server.trusted-proxies", "")
+	serverIPRateLimit := num("server.ip-rate-limit", DefaultIPRateLimit)
+	serverIPRateLimitTracked := num("server.ip-rate-limit-tracked", DefaultIPRateLimitTracked)
+	serverEventStreamsPerAccount := num("server.event-streams-per-account", DefaultEventStreamsPerAccount)
+	serverEventStreamsMax := num("server.event-streams-max", DefaultEventStreamsMax)
 	dbURLFile := str("database.url-file", "")
 	keysFile := str("auth.keys-file", "")
 	keyPrefix := str("auth.key-prefix", DefaultKeyPrefix)
@@ -311,6 +401,7 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	gwServerName := str("node.gateway-server-name", "")
 	gwTokenFile := str("node.gateway-token-file", "")
 	streamMax := num("commands.stream-max-seconds", DefaultStreamMaxSeconds)
+	syncMemory := num("commands.sync-memory-mib", DefaultSyncMemoryMiB)
 	retry := num("lifecycle.retry-seconds", DefaultRetrySeconds)
 	reaper := num("lifecycle.reaper-seconds", DefaultReaperSeconds)
 	jobPoll := num("lifecycle.job-poll-seconds", DefaultJobPollSeconds)
@@ -320,12 +411,26 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	snapshotTimeout := num("lifecycle.snapshot-timeout-seconds", DefaultSnapshotTimeoutSeconds)
 	nodeLost := num("lifecycle.node-lost-seconds", DefaultNodeLostSeconds)
 	diskLow := num("lifecycle.disk-low-percent", DefaultDiskLowPercent)
+	hydrationPoll := num("lifecycle.hydration-poll-seconds", DefaultHydrationPollSeconds)
+	rebalance := boolean("lifecycle.rebalance", false)
+	setupTimeout := num("lifecycle.setup-timeout-seconds", DefaultSetupTimeoutSeconds)
+	memorySnapshots := boolean("lifecycle.memory-snapshots", false)
+	memoryExpiry := str("lifecycle.memory-expiry", DefaultMemoryExpiry.String())
 	gcInterval := num("gc.interval-seconds", DefaultGCIntervalSeconds)
 	gcGrace := num("gc.grace-seconds", DefaultGCGraceSeconds)
 	gcHistory := num("gc.history-seconds", DefaultGCHistorySeconds)
 	gcBatch := num("gc.batch", DefaultGCBatch)
 	masterKeyFile := str("secrets.master-key-file", "")
 	allowEphemeral := boolean("secrets.allow-ephemeral", false)
+	edge := edgeFlags(str, num)
+	webhooks := webhookFlags(boolean, str)
+	telemetry := telemetryFlags(boolean, str)
+	quotas := quotaFlags(str)
+	pool := poolFlags(str, env)
+	agents := agentsFlags(str)
+	aiProxy := aiProxyFlags(str, boolean)
+	logs := logsFlags(num)
+	logSink := logSinkFlags(boolean, str, num)
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -358,13 +463,22 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	if err != nil {
 		return nil, err
 	}
+	memoryExpiryValue, err := time.ParseDuration(*memoryExpiry)
+	if err != nil {
+		return nil, fmt.Errorf("config: lifecycle.memory-expiry: %q is not a duration", *memoryExpiry)
+	}
 	c := &Config{
 		Roles: parsed,
 		Server: Server{
-			Listen:      *serverListen,
-			TLSCertFile: *serverCert,
-			TLSKeyFile:  *serverKey,
-			PublicURL:   *serverPublicURL,
+			Listen:             *serverListen,
+			TLSCertFile:        *serverCert,
+			TLSKeyFile:         *serverKey,
+			PublicURL:          *serverPublicURL,
+			IPRateLimit:        *serverIPRateLimit,
+			IPRateLimitTracked: *serverIPRateLimitTracked,
+
+			EventStreamsPerAccount: *serverEventStreamsPerAccount,
+			EventStreamsMax:        *serverEventStreamsMax,
 		},
 		Database: Database{URLFile: *dbURLFile},
 		Auth: Auth{
@@ -384,7 +498,7 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 			GatewayServerName:  *gwServerName,
 			GatewayTokenFile:   *gwTokenFile,
 		},
-		Commands: Commands{StreamMaxSeconds: *streamMax},
+		Commands: Commands{StreamMaxSeconds: *streamMax, SyncMemoryMiB: *syncMemory},
 		Lifecycle: Lifecycle{
 			RetrySeconds:            *retry,
 			ReaperSeconds:           *reaper,
@@ -395,6 +509,11 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 			SnapshotTimeoutSeconds:  *snapshotTimeout,
 			NodeLostSeconds:         *nodeLost,
 			DiskLowPercent:          *diskLow,
+			HydrationPollSeconds:    *hydrationPoll,
+			Rebalance:               *rebalance,
+			SetupTimeoutSeconds:     *setupTimeout,
+			MemorySnapshots:         *memorySnapshots,
+			MemoryExpiry:            memoryExpiryValue,
 		},
 		GC: GC{
 			IntervalSeconds: *gcInterval,
@@ -409,6 +528,30 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	}
 	if objectsConfigured {
 		c.ObjectStore = &objects
+	}
+	c.Edge = edge()
+	c.Webhooks = webhooks()
+	c.Telemetry = telemetry()
+	c.Logs = logs()
+	if c.LogSink, err = logSink(); err != nil {
+		return nil, err
+	}
+	c.skipUnconfiguredEdge(*roles)
+	if c.Quota, err = quotas(); err != nil {
+		return nil, err
+	}
+	if c.Pool, err = pool(parsed.Has(RoleAPI) || parsed.Has(RoleLifecycle)); err != nil {
+		return nil, err
+	}
+	if c.Agents, err = agents(); err != nil {
+		return nil, err
+	}
+	if c.AIProxy, err = aiProxy(ctx); err != nil {
+		return nil, err
+	}
+	c.addConfiguredAIProxy(*roles)
+	if c.Server.TrustedProxies, err = parseTrustedProxies(*serverTrustedProxies); err != nil {
+		return nil, err
 	}
 	if err := c.resolve(ctx, env); err != nil {
 		return nil, err
@@ -642,6 +785,21 @@ func (c *Config) Validate() error {
 	if c.Commands.StreamMaxSeconds < 1 {
 		return errors.New("config: commands.stream-max-seconds must be at least 1")
 	}
+	if c.Commands.SyncMemoryMiB < MinSyncMemoryMiB || c.Commands.SyncMemoryMiB > MaxSyncMemoryMiB {
+		return fmt.Errorf("config: commands.sync-memory-mib must be from %d to %d", MinSyncMemoryMiB, MaxSyncMemoryMiB)
+	}
+	if c.Server.IPRateLimit < 0 {
+		return errors.New("config: server.ip-rate-limit must not be negative")
+	}
+	if c.Server.IPRateLimitTracked < 1 {
+		return errors.New("config: server.ip-rate-limit-tracked must be at least 1")
+	}
+	if c.Server.EventStreamsPerAccount < 1 {
+		return errors.New("config: server.event-streams-per-account must be at least 1")
+	}
+	if c.Server.EventStreamsMax < 1 {
+		return errors.New("config: server.event-streams-max must be at least 1")
+	}
 	for _, iv := range []struct {
 		name string
 		n    int
@@ -666,13 +824,15 @@ func (c *Config) Validate() error {
 	if c.Lifecycle.DataRetentionSeconds > maxRetentionSeconds {
 		return errors.New("config: lifecycle.data-retention-seconds is too large")
 	}
-	// The snapshot interval and timeout are at least 1 s and fit a duration.
+	// The snapshot interval and timeout and the hydration poll are at least
+	// 1 s and fit a duration.
 	for _, iv := range []struct {
 		name string
 		n    int
 	}{
 		{"lifecycle.snapshot-interval-seconds", c.Lifecycle.SnapshotIntervalSeconds},
 		{"lifecycle.snapshot-timeout-seconds", c.Lifecycle.SnapshotTimeoutSeconds},
+		{"lifecycle.hydration-poll-seconds", c.Lifecycle.HydrationPollSeconds},
 	} {
 		if iv.n < 1 {
 			return fmt.Errorf("config: %s must be at least 1", iv.name)
@@ -688,6 +848,14 @@ func (c *Config) Validate() error {
 	// Disk pressure: off, or a percentage between 1 and 90.
 	if n := c.Lifecycle.DiskLowPercent; n != 0 && (n < 1 || n > MaxDiskLowPercent) {
 		return fmt.Errorf("config: lifecycle.disk-low-percent must be 0 or between 1 and %d", MaxDiskLowPercent)
+	}
+	// Setup scripts: from a second to two hours.
+	if n := c.Lifecycle.SetupTimeoutSeconds; n < 1 || n > MaxSetupTimeoutSeconds {
+		return fmt.Errorf("config: lifecycle.setup-timeout-seconds must be between 1 and %d", MaxSetupTimeoutSeconds)
+	}
+	// A memory snapshot that never expires would keep guest memory forever.
+	if c.Lifecycle.MemoryExpiry <= 0 {
+		return errors.New("config: lifecycle.memory-expiry must be positive")
 	}
 	// The chunk collector: every setting is positive. A grace of zero would
 	// delete a chunk an attempt has just uploaded and not yet committed.
@@ -709,7 +877,19 @@ func (c *Config) Validate() error {
 	if c.GC.Batch < 1 {
 		return errors.New("config: gc.batch must be at least 1")
 	}
-	return nil
+	if err := c.Edge.validate(); err != nil {
+		return err
+	}
+	if err := c.validateEdgeRole(); err != nil {
+		return err
+	}
+	if err := c.validateAIProxyRole(); err != nil {
+		return err
+	}
+	if err := c.Logs.validate(); err != nil {
+		return err
+	}
+	return c.Pool.Validate()
 }
 
 // maxRetentionSeconds is the largest stopped-retention that fits a

@@ -18,26 +18,44 @@ const (
 	flagNoZeroes        uint16 = 1 << 1
 	flagCFixedNewstyle  uint32 = 1 << 0
 	flagCNoZeroes       uint32 = 1 << 1
-	optStructuredReply  uint32 = 8
+	optExportName       uint32 = 1
+	optAbort            uint32 = 2
+	optList             uint32 = 3
+	optStartTLS         uint32 = 5
+	optInfo             uint32 = 6
 	optGo               uint32 = 7
+	optStructuredReply  uint32 = 8
 	optSetMetaContext   uint32 = 10
 	repAck              uint32 = 1
+	repServer           uint32 = 2
 	repInfo             uint32 = 3
 	repMetaContext      uint32 = 4
 	repErrBit           uint32 = 1 << 31
+	repErrUnsup         uint32 = repErrBit | 1
+	repErrInvalid       uint32 = repErrBit | 3
+	repErrUnknown       uint32 = repErrBit | 6
+	repErrTooBig        uint32 = repErrBit | 9
 	infoExport          uint16 = 0
 	infoBlockSize       uint16 = 3
 	tflagHasFlags       uint16 = 1 << 0
 	tflagReadOnly       uint16 = 1 << 1
 	tflagSendFlush      uint16 = 1 << 2
 	tflagSendWriteZeros uint16 = 1 << 6
+	tflagCanMultiConn   uint16 = 1 << 8
 
 	cmdRead        uint16 = 0
 	cmdWrite       uint16 = 1
 	cmdDisc        uint16 = 2
 	cmdFlush       uint16 = 3
+	cmdTrim        uint16 = 4
+	cmdCache       uint16 = 5
 	cmdWriteZeroes uint16 = 6
 	cmdBlockStatus uint16 = 7
+
+	// cmdFlagDF is NBD_CMD_FLAG_DF, "do not fragment": the server must send
+	// the read as one structured reply chunk. Only valid on READ with
+	// structured replies negotiated.
+	cmdFlagDF uint16 = 1 << 2
 
 	replyFlagDone       uint16 = 1 << 0
 	replyNone           uint16 = 0
@@ -50,7 +68,8 @@ const (
 	requestHeaderLength        = 28
 )
 
-// Client-side bounds. Nothing the server sends is allocated or trusted beyond these.
+// Bounds on what the client and server allocate or trust; nothing beyond
+// these is allocated.
 const (
 	// maxStringLen is the protocol's limit on export and meta context names.
 	maxStringLen = 4096
@@ -76,6 +95,19 @@ const (
 	maxWriteZeroesLen = 1 << 30
 	// maxMinBlock is the protocol's limit on the minimum block size.
 	maxMinBlock = 64 << 10
+	// maxServerOptions bounds the options one connection may send in its
+	// handshake.
+	maxServerOptions = 32
+	// maxServerOptionData bounds the data of one option the server keeps.
+	maxServerOptionData = 4096
+	// maxServerOptionDiscard bounds the data of one option the server
+	// consumes before refusing it; a larger option ends the connection.
+	maxServerOptionDiscard = 64 << 10
+	// defaultServerInFlight is the default number of concurrent requests per
+	// connection.
+	defaultServerInFlight = 16
+	// maxServerInFlight bounds ServerOptions.MaxInFlight.
+	maxServerInFlight = 1024
 )
 
 // Errno values the protocol defines for NBD_CMD replies.
@@ -114,6 +146,16 @@ func errnoName(errno uint32) string {
 
 func optionName(opt uint32) string {
 	switch opt {
+	case optExportName:
+		return "NBD_OPT_EXPORT_NAME"
+	case optAbort:
+		return "NBD_OPT_ABORT"
+	case optList:
+		return "NBD_OPT_LIST"
+	case optStartTLS:
+		return "NBD_OPT_STARTTLS"
+	case optInfo:
+		return "NBD_OPT_INFO"
 	case optGo:
 		return "NBD_OPT_GO"
 	case optStructuredReply:
@@ -164,6 +206,10 @@ func cmdName(cmd uint16) string {
 		return "write"
 	case cmdFlush:
 		return "flush"
+	case cmdTrim:
+		return "trim"
+	case cmdCache:
+		return "cache"
 	case cmdWriteZeroes:
 		return "write zeroes"
 	case cmdBlockStatus:

@@ -92,14 +92,23 @@ func (s *Store) AcceptRecover(ctx context.Context, owner uuid.UUID, sandboxID st
 // and writes nothing; a missing, foreign or deleted sandbox answers
 // [ErrNotFound].
 func (s *Store) RecordRecoverEvent(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, owner uuid.UUID, sandboxID string, e EventInput) error {
+	return s.recordJobEvent(ctx, "record recover event", JobRecover, jobID, worker, token, owner, sandboxID, e)
+}
+
+// recordJobEvent appends one event for a live owner-scoped sandbox only while
+// jobID is still running under worker and token with a live lease of kind.
+// A lost claim answers [ErrJobNotLeased] and writes nothing; a missing,
+// foreign or deleted sandbox answers [ErrNotFound]. op names the operation
+// in errors.
+func (s *Store) recordJobEvent(ctx context.Context, op string, kind JobKind, jobID uuid.UUID, worker string, token uuid.UUID, owner uuid.UUID, sandboxID string, e EventInput) error {
 	if owner == uuid.Nil() {
 		return ErrNoOwner
 	}
 	if e.Data == "" {
 		e.Data = "{}"
 	}
-	return s.runTx(ctx, "record recover event", func(ctx context.Context, tx pgx.Tx) error {
-		if _, err := lockJobKindFenceTx(ctx, tx, jobID, worker, token, owner, sandboxID, JobRecover); err != nil {
+	return s.runTx(ctx, op, func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := lockJobKindFenceTx(ctx, tx, jobID, worker, token, owner, sandboxID, kind); err != nil {
 			return err
 		}
 		tag, err := tx.Exec(ctx, `
@@ -109,7 +118,7 @@ func (s *Store) RecordRecoverEvent(ctx context.Context, jobID uuid.UUID, worker 
 			WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL`,
 			sandboxID, owner, e.Type, e.Data)
 		if err != nil {
-			return fmtError("record recover event", err)
+			return fmtError(op, err)
 		}
 		if tag.RowsAffected() == 0 {
 			return ErrNotFound

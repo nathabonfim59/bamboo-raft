@@ -136,6 +136,7 @@ type snapvmDisk struct {
 	content   map[uint64]byte
 	dirty     []uint64
 	allocated []uint64
+	unchanged []uint64
 	readErr   error
 	// block, when set, makes ReadChunk report on entered (once) and wait
 	// for its context: a slow read.
@@ -160,6 +161,8 @@ func (d *snapvmDisk) seq(list []uint64) iter.Seq2[uint64, error] {
 
 func (d *snapvmDisk) Dirty(context.Context) iter.Seq2[uint64, error]     { return d.seq(d.dirty) }
 func (d *snapvmDisk) Allocated(context.Context) iter.Seq2[uint64, error] { return d.seq(d.allocated) }
+
+func (d *snapvmDisk) Unchanged(context.Context) iter.Seq2[uint64, error] { return d.seq(d.unchanged) }
 
 func (d *snapvmDisk) ReadChunk(ctx context.Context, i uint64, buf []byte) ([]byte, error) {
 	d.reads.Add(1)
@@ -263,7 +266,7 @@ func snapvmSetup(t *testing.T, configure func(*Config)) *snapvmEnv {
 	}
 	env.h.mg.openCutDisk = func(_ context.Context, opts cutDiskOptions) (cutDisk, error) {
 		env.opens.Add(1)
-		if opts.MaxDepth != liveSandboxDepth || opts.PeerPID != os.Getpid() || opts.Conns <= 0 {
+		if opts.MaxDepth != 2 || opts.LazyDepth != 0 || opts.PeerPID != os.Getpid() || opts.Conns <= 0 {
 			return nil, errors.New("unexpected cut disk options")
 		}
 		return env.disk, nil
@@ -832,8 +835,8 @@ func TestSnapshotVMStopped(t *testing.T) {
 	env.optMu.Lock()
 	last := env.opts[len(env.opts)-1]
 	env.optMu.Unlock()
-	if last.MaxDepth != stoppedSandboxDepth || last.PeerPID != proc.PID() {
-		t.Fatalf("cut disk options %+v, want depth %d and the maintenance pid %d", last, stoppedSandboxDepth, proc.PID())
+	if last.MaxDepth != 1 || last.LazyDepth != 0 || last.PeerPID != proc.PID() {
+		t.Fatalf("cut disk options %+v, want depth 1 and the maintenance pid %d", last, proc.PID())
 	}
 	if got := env.dirtyCount(); got != 0 {
 		t.Fatalf("bbraft-dirty counts %d after a successful cut, want 0", got)

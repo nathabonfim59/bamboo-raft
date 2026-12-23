@@ -1,0 +1,159 @@
+# Does PostgreSQL have room for the roles this host runs? Imported by main.yml
+# after the inputs are validated and before anything is created, and by the
+# role-local test on its own. The numbers are counted by the
+# bbraft_connection_budget filter, each from the code that opens the
+# connection (see filter_plugins/bbraft_server_budget_filters.py and
+# docs/server.md, "Database connections").
+#
+# The database URL is a secret: psql never gets it as an argument. A libpq
+# service file with mode 0600 in a private directory carries it, PGSERVICEFILE
+# names it, and every task that touches it is no_log.
+- name: Check the connection budget
+  when: bbraft_server_connections_check | bool
+  block:
+    - name: Work out the roles that run here
+      ansible.builtin.set_fact:
+        bbraft_server_conn_roles: >-
+          {{ (['api', 'lifecycle', 'nodehub', 'webhooks', 'logs']
+              + (['edge'] if bbraft_server_edge_domain | length > 0 else []))
+             if bbraft_server_roles == 'all'
+             else (bbraft_server_roles.split(',') | map('trim') | list) }}
+        bbraft_server_conn_pool_max: "{{ bbraft_server_database_url | bbraft_url_pool_max_conns | default('', true) }}"
+      no_log: true
+
+    # What runtime.NumCPU sees: nproc honors the process's CPU affinity too.
+    - name: Read the CPU count of the target
+      ansible.builtin.command:
+        argv: [nproc]
+      register: bbraft_server_conn_nproc
+      changed_when: false
+      check_mode: false
+      when: bbraft_server_pool_cpus | string | length == 0
+
+    - name: Name the CPU count
+      ansible.builtin.set_fact:
+        bbraft_server_conn_cpus: >-
+          {{ bbraft_server_pool_cpus | bbraft_int_in(1, 1048576)
+             if bbraft_server_pool_cpus | string | length > 0
+             else bbraft_server_conn_nproc.stdout | trim | bbraft_int_in(1, 1048576, 'nproc') }}
+
+    - name: Count the connections
+      ansible.builtin.set_fact:
+        bbraft_server_conn_budget: >-
+          {{ bbraft_server_conn_roles
+             | bbraft_connection_budget(bbraft_server_conn_cpus,
+                                        bbraft_server_conn_pool_max,
+                                        bbraft_server_edge_tls_mode == 'acme') }}
+
+    - name: Say what the database allows
+      ansible.builtin.set_fact:
+        bbraft_server_conn_max: "{{ bbraft_server_postgres_max_connections }}"
+        bbraft_server_conn_reserved: "{{ bbraft_server_postgres_reserved_connections }}"
+      when: bbraft_server_postgres_max_connections | string | length > 0
+
+    - name: Read max_connections from PostgreSQL
+      when: bbraft_server_postgres_max_connections | string | length == 0
+      block:
+        - name: Find psql
+          ansible.builtin.command:
+            argv: [sh, -c, "command -v psql"]
+          register: bbraft_server_conn_psql
+          changed_when: false
+          failed_when: false
+          check_mode: false
+
+        # Never a silent pass: without psql the role can't know the number.
+        - name: psql is installed
+          ansible.builtin.assert:
+            that: bbraft_server_conn_psql.rc == 0
+            fail_msg: >-
+              the connection check needs psql on the target to read
+              PostgreSQL's max_connections and found none. Install the
+              PostgreSQL client (the postgresql-client package), or set
+              bbraft_server_postgres_max_connections (and
+              bbraft_server_postgres_reserved_connections) to the database's
+              values, or set bbraft_server_connections_check to false to skip
+              the check
+            quiet: true
+
+        - name: Make a private directory for the service file
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: bbraft-server-psql-
+          register: bbraft_server_conn_dir
+          check_mode: false
+
+        - name: Write the service file
+          ansible.builtin.copy:
+            content: "{{ bbraft_server_database_url | bbraft_pg_service_file('bbraft') }}"
+            dest: "{{ bbraft_server_conn_dir.path }}/pg_service.conf"
+            mode: "0600"
+          no_log: true
+          check_mode: false
+
+        - name: Read max_connections and superuser_reserved_connections
+          ansible.builtin.command:
+            argv:
+              - psql
+              - "service=bbraft"
+              - --no-psqlrc
+              - --tuples-only
+              - --no-align
+              - --field-separator=|
+              - --command
+              - "SELECT current_setting('max_connections'), current_setting('superuser_reserved_connections')"
+          environment:
+            PGSERVICEFILE: "{{ bbraft_server_conn_dir.path }}/pg_service.conf"
+            PGCONNECT_TIMEOUT: "10"
+          register: bbraft_server_conn_show
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          no_log: true
+
+        # The output of a failed psql is not shown: it can name the host and
+        # the role. The URL itself is never in it.
+        - name: psql could read the settings
+          ansible.builtin.assert:
+            that:
+              - bbraft_server_conn_show.rc == 0
+              - bbraft_server_conn_show.stdout | trim is match('^[0-9]+[|][0-9]+$')
+            fail_msg: >-
+              psql could not read max_connections with the database URL
+              (exit status {{ bbraft_server_conn_show.rc }}). Check that the
+              database is reachable from this host and the URL is right, or
+              set bbraft_server_postgres_max_connections (and
+              bbraft_server_postgres_reserved_connections) to the database's
+              values, or set bbraft_server_connections_check to false
+            quiet: true
+
+        - name: Name what the database allows
+          ansible.builtin.set_fact:
+            bbraft_server_conn_max: "{{ bbraft_server_conn_show.stdout | trim | split('|') | first }}"
+            bbraft_server_conn_reserved: "{{ bbraft_server_conn_show.stdout | trim | split('|') | last }}"
+          no_log: true
+      always:
+        - name: Remove the service file
+          ansible.builtin.file:
+            path: "{{ bbraft_server_conn_dir.path }}"
+            state: absent
+          when: bbraft_server_conn_dir is defined and bbraft_server_conn_dir.path is defined
+          check_mode: false
+
+    - name: PostgreSQL has room for the enabled roles
+      ansible.builtin.assert:
+        that:
+          - >-
+            bbraft_server_conn_budget
+            | bbraft_connection_fits(bbraft_server_conn_max,
+                                     bbraft_server_conn_reserved,
+                                     bbraft_server_connections_other)
+        fail_msg: >-
+          {{ bbraft_server_conn_budget
+             | bbraft_connection_message(bbraft_server_conn_max,
+                                         bbraft_server_conn_reserved,
+                                         bbraft_server_connections_other) }}
+        success_msg: >-
+          PostgreSQL allows {{ bbraft_server_conn_max }} connections
+          ({{ bbraft_server_conn_reserved }} reserved); the roles can hold
+          {{ bbraft_server_conn_budget.total }}

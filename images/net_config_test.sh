@@ -17,6 +17,9 @@ service=bbraft-network-config.service
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/bbraft-net-config.XXXXXX")
 trap 'rm -rf "$tmp"' EXIT
+# No agent address file unless a case writes one: the host's own /run must
+# never leak into these checks.
+export BBRAFT_NETWORK_IP_FILE="$tmp/no-network-ip"
 
 failures=0
 pass() { printf 'PASS %s\n' "$*"; }
@@ -371,6 +374,24 @@ if compgen -G "$dir/.$unit_name.tmp.*" >/dev/null; then
 else
 	pass "fail-closed heredoc failure left no temporary file"
 fi
+
+# 5e. After a memory resume the agent writes the new address to its file; the
+# file wins over the stale command line, goes through the same strict parser,
+# and the command line applies again once the file is gone.
+ipf="$tmp/network-ip"
+dir="$tmp/resume"
+printf '%s\n' 'ip=10.42.0.7::10.42.0.1:255.255.0.0:::off:9.9.9.9' >"$ipf"
+BBRAFT_NETWORK_IP_FILE="$ipf" run 'root=/dev/vda ip=10.42.0.2::10.42.0.1:255.255.0.0:::off:1.1.1.1' "$dir"
+assert_static "$dir" "address file preferred" "10.42.0.7/16" "10.42.0.1" 9.9.9.9
+printf '%s\n' 'ip=10.42.0.999::10.42.0.1:255.255.0.0:::off' >"$ipf"
+if BBRAFT_NETWORK_IP_FILE="$ipf" run 'ip=10.42.0.2::10.42.0.1:255.255.0.0:::off' "$dir"; then
+	assert_fail_closed "address file malformed" "$dir"
+else
+	fail "address file malformed: generator exited non-zero"
+fi
+rm -f "$ipf"
+BBRAFT_NETWORK_IP_FILE="$ipf" run 'root=/dev/vda ip=10.42.0.2::10.42.0.1:255.255.0.0:::off:1.1.1.1' "$dir"
+assert_static "$dir" "no address file: command line" "10.42.0.2/16" "10.42.0.1" 1.1.1.1
 
 # 6. Parser hygiene: kernel data is never evaluated, never run through a shell
 # and never read from a key path.

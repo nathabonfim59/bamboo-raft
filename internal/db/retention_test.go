@@ -54,9 +54,7 @@ func TestStoppedSandboxesBeforeAndRetentionAcceptance(t *testing.T) {
 	if n := count(t, s, `SELECT count(*) FROM jobs WHERE kind = 'sandbox.delete' AND state = 'queued' AND sandbox_id = $1`, sbx.ID); n != 1 {
 		t.Fatalf("delete jobs: %d", n)
 	}
-	if _, err := s.CompleteDeletion(t.Context(), own, op.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, op.ID)
 	if got := nodeReserved(t, s, "node-a"); got.VCPUs != 0 || got.DiskGiB != 0 {
 		t.Fatalf("node after retention deletion: %+v", got)
 	}

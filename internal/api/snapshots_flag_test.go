@@ -69,26 +69,33 @@ func TestCreateSnapshotsFlag(t *testing.T) {
 
 // TestResumeSnapshotsDisabled checks that a stopping or stopped sandbox
 // created with snapshots off answers 409 snapshots_disabled before admission
-// (its stop erases the disk), while the same states with snapshots on still
-// reach admission.
+// (a requested stop erases the disk), while the same states with snapshots
+// on, or stopped by the server itself with the disk kept, reach admission.
 func TestResumeSnapshotsDisabled(t *testing.T) {
 	validator := compat.Load(t)
 	tests := []struct {
 		name      string
 		state     db.SandboxState
 		enabled   bool
+		reason    string
+		diskNode  *string
 		wantCode  string
 		wantAdmit bool
 	}{
-		{"archived snapshots off", db.StateArchived, false, apierr.CodeSnapshotsDisabled, false},
-		{"archiving snapshots off", db.StateArchiving, false, apierr.CodeSnapshotsDisabled, false},
-		{"archived snapshots on", db.StateArchived, true, "", true},
+		{"archived snapshots off", db.StateArchived, false, "", nil, apierr.CodeSnapshotsDisabled, false},
+		{"archiving snapshots off", db.StateArchiving, false, "", new("node-a"), apierr.CodeSnapshotsDisabled, false},
+		{"archived by the server", db.StateArchived, false, "vm_failed", new("node-a"), "", true},
+		{"archiving by the server", db.StateArchiving, false, "vm_failed", new("node-a"), "", true},
+		{"archived snapshots on", db.StateArchived, true, "", nil, "", true},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			row := lifecycleSandbox(coreTestOwner)
 			row.State = test.state
 			row.SnapshotsEnabled = test.enabled
+			row.ErrorReason = test.reason
+			row.DiskNodeID = test.diskNode
+			row.StopOperationID = new("stop_0123456789abcdef")
 			store := &lifecycleFakeStore{sandbox: func(_ context.Context, _ uuid.UUID, _ string) (db.Sandbox, error) {
 				return row, nil
 			}}

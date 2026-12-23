@@ -254,7 +254,7 @@ func TestCreateVMFromManifestRestore(t *testing.T) {
 		t.Fatalf("restored VM = state %s from_manifest %q image %q", vm.State, vm.FromManifest, vm.Image)
 	}
 	h := vm.GetHydration()
-	if !h.GetHydrated() || h.GetHydratedAtUnixMs() == 0 || h.GetChunksTotal() != uint64(len(man.Chunks)) || h.GetChunksDone() != h.GetChunksTotal() {
+	if !h.GetHydrated() || h.GetHydratedAtUnixMs() == 0 || h.GetChunksTotal() != uint64(len(data)) || h.GetChunksDone() != h.GetChunksTotal() {
 		t.Fatalf("restored VM hydration = %+v; want hydrated with %d chunks done", h, len(man.Chunks))
 	}
 
@@ -317,7 +317,7 @@ func TestCreateVMFromManifestRestore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if meta.FromManifest != key || meta.RestoreChunks != uint64(len(man.Chunks)) || meta.HydratedAtUnixMs != h.GetHydratedAtUnixMs() {
+	if meta.FromManifest != key || meta.RestoreChunks != uint64(len(data)) || meta.HydratedAtUnixMs != h.GetHydratedAtUnixMs() {
 		t.Errorf("persisted meta from_manifest %q restore_chunks %d hydrated_at %d", meta.FromManifest, meta.RestoreChunks, meta.HydratedAtUnixMs)
 	}
 	got, err := env.h.mg.GetVM(t.Context(), &nodev1.GetVMRequest{SandboxId: maintTestID})

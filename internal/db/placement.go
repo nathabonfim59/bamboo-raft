@@ -31,7 +31,15 @@ func DiskGiBFor(diskBytes uint64) uint64 {
 // else [ErrSnapshotNotFound]; reserve must hold its disk, else
 // [ErrSnapshotDiskTooSmall]. A cross-account generation is authorized by the
 // caller with a share code checked in the same transaction.
-func lockGenerationSourceTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, manifestKey string, reserve Resources) (string, uuid.UUID, error) {
+//
+// A generation its owner deleted is restorable only through a saved snapshot
+// made from it (ready, not deleted or retired), the one the create restores
+// from: savedID (the caller's own saved row) or the saved snapshot shareID
+// deploys. The saved snapshot keeps its data (the collector's rule 4); a
+// create that names the generation itself never brings it back.
+func lockGenerationSourceTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, manifestKey string, reserve Resources,
+	savedID *uuid.UUID, shareID string,
+) (string, uuid.UUID, error) {
 	var (
 		key   string
 		image *string
@@ -39,9 +47,17 @@ func lockGenerationSourceTx(ctx context.Context, tx pgx.Tx, id uuid.UUID, manife
 		owner uuid.UUID
 	)
 	err := tx.QueryRow(ctx, `
-		SELECT manifest_key, image, disk_bytes, owner_id FROM snapshots
+		SELECT manifest_key, image, disk_bytes, owner_id FROM snapshots g
 		WHERE id = $1 AND status = 'completed' AND purged_at IS NULL
-		FOR SHARE`, id).Scan(&key, &image, &disk, &owner)
+		  AND (deleted_at IS NULL OR EXISTS (
+			SELECT 1 FROM saved_snapshots v
+			WHERE v.generation_id = g.id AND v.deleted_at IS NULL
+			  AND v.retired_at IS NULL AND v.status = 'ready'
+			  AND (v.id = $2::uuid OR EXISTS (
+				SELECT 1 FROM snapshot_shares sh
+				WHERE sh.id = $3::text AND sh.status = 'active'
+				  AND sh.owner_id = v.owner_id AND sh.name = v.name))))
+		FOR SHARE OF g`, id, savedID, shareID).Scan(&key, &image, &disk, &owner)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", uuid.Nil(), ErrSnapshotNotFound
 	}
@@ -84,6 +100,11 @@ func (s *Store) CreateSandboxes(ctx context.Context, ps []CreateSandboxParams) (
 		preps[i] = prep
 	}
 	first := preps[0].p
+	for _, prep := range preps {
+		if err := s.ensurePinnable(ctx, first.Owner, prep.p.Environment); err != nil {
+			return nil, err
+		}
+	}
 	var out []CreateSandboxResult
 	err := s.runTx(ctx, "create sandboxes", func(ctx context.Context, tx pgx.Tx) error {
 		if first.IdempotencyKey != "" {
@@ -99,15 +120,25 @@ func (s *Store) CreateSandboxes(ctx context.Context, ps []CreateSandboxParams) (
 				return nil
 			}
 		}
+		account, err := s.lockQuotaTx(ctx, tx, first.Owner)
+		if err != nil {
+			return err
+		}
 		out = make([]CreateSandboxResult, 0, len(preps))
 		ids := make([]string, 0, len(preps))
+		created := make([]Sandbox, 0, len(preps))
 		for _, prep := range preps {
-			res, err := createSandboxTx(ctx, tx, prep)
+			res, err := s.createSandboxTx(ctx, tx, prep)
 			if err != nil {
 				return err
 			}
 			out = append(out, res)
 			ids = append(ids, prep.p.ID)
+			created = append(created, res.Sandbox)
+		}
+		// The batch is admitted or refused as a whole.
+		if err := admitStartsTx(ctx, tx, account, startCreate, created...); err != nil {
+			return err
 		}
 		if first.IdempotencyKey != "" {
 			return insertCreateKeyTx(ctx, tx, first, ids)
@@ -208,7 +239,8 @@ type ReadmitParams struct {
 // carries the same source generation, and marks jobID done. The sandbox keeps
 // its id and lifecycle generation zero, so it is still an initial provision
 // to stop, resume and failure reconciliation. The row must be in
-// provisioning (or archiving: a stop accepted during the boot still needs the
+// provisioning, or in a later state of its start when an attempt before this one
+// lost its VM (or archiving: a stop accepted during the boot still needs the
 // disk), at ExpectedVersion, generation zero, on FromNode and from a
 // manifest, else [ErrConflict]; a deleted row answers [ErrNotFound] and a
 // lapsed claim [ErrJobNotLeased].
@@ -252,7 +284,7 @@ func (s *Store) ReadmitSandbox(ctx context.Context, jobID uuid.UUID, worker stri
 		case sbx.DeletedAt != nil:
 			return ErrNotFound
 		case sbx.Version != p.ExpectedVersion, sbx.LifecycleGeneration != 0,
-			sbx.State != StateProvisioning && sbx.State != StateArchiving,
+			!StartingState(sbx.State) && sbx.State != StateArchiving,
 			sbx.NodeID == nil || *sbx.NodeID != p.FromNode,
 			sbx.FromManifestKey == "" || old.FromManifest != sbx.FromManifestKey:
 			return ErrConflict

@@ -55,17 +55,28 @@ func (a *forkFakeAdmission) Fork(_ context.Context, request ForkRequest) (ForkRe
 			ID: request.SandboxID, OwnerID: request.Owner, State: db.StateProvisioning,
 			MachineType: request.MachineType, Labels: request.Labels,
 			TTLSeconds: request.TTLSeconds, SnapshotsEnabled: true,
-			CreatedAt: coreFixedNow, UpdatedAt: coreFixedNow,
+			// nil keeps the source's setting, as AdmitFork stores it.
+			Monitoring: forkFakeMonitoring(request),
+			CreatedAt:  coreFixedNow, UpdatedAt: coreFixedNow,
 		}
 	}
 	return result, nil
+}
+
+// forkFakeMonitoring is the setting a fork row gets: the request's, else the
+// source's.
+func forkFakeMonitoring(request ForkRequest) bool {
+	if request.Monitoring != nil {
+		return *request.Monitoring
+	}
+	return request.Source.Monitoring
 }
 
 // forkReadySource is one running source sandbox fixture.
 func forkReadySource(owner uuid.UUID) db.Sandbox {
 	return db.Sandbox{
 		ID: "bx_23456789", OwnerID: owner, State: db.StateReady,
-		MachineType: "default", Name: "source", SnapshotsEnabled: true,
+		MachineType: "default", Name: "source", SnapshotsEnabled: true, Monitoring: true,
 		Reserved:  db.Resources{VCPUs: 4, MemoryMiB: 8192, DiskGiB: 51},
 		Desired:   db.Resources{VCPUs: 4, MemoryMiB: 8192, DiskGiB: 51},
 		NodeID:    new("node-a"),
@@ -258,6 +269,7 @@ func TestForkRefusals(t *testing.T) {
 		objectStore bool
 		err         error
 		gen         bool
+		genErr      error
 		wantStatus  int
 		wantCode    string
 	}{
@@ -299,6 +311,18 @@ func TestForkRefusals(t *testing.T) {
 			wantStatus: http.StatusConflict, wantCode: codeForkFailed,
 		},
 		{
+			// P18: the owner deleted the newest snapshot of an archived
+			// source; no older one stands in.
+			name: "archived, newest snapshot deleted", objectStore: true,
+			source: func() db.Sandbox {
+				row := forkReadySource(coreTestOwner)
+				row.State = db.StateArchived
+				return row
+			}(),
+			genErr:     db.ErrNewestSnapshotDeleted,
+			wantStatus: http.StatusConflict, wantCode: apierr.CodeSnapshotDataExpired,
+		},
+		{
 			name: "provisioning source", objectStore: true,
 			source: func() db.Sandbox {
 				row := forkReadySource(coreTestOwner)
@@ -338,14 +362,20 @@ func TestForkRefusals(t *testing.T) {
 			wantStatus: http.StatusConflict, wantCode: "type_too_small",
 		},
 		{
-			name: "unsupported environment", objectStore: true,
-			body:       `{"environment":"customer-demos"}`,
+			name: "impossible environment name", objectStore: true,
+			body:       `{"environment":"no such name"}`,
 			source:     forkReadySource(coreTestOwner),
 			wantStatus: http.StatusBadRequest, wantCode: apierr.CodeUnknownEnvironment,
 		},
 		{
-			name: "monitoring is refused like create", objectStore: true,
-			body:       `{"monitoring":false}`,
+			name: "monitoring null", objectStore: true,
+			body:       `{"monitoring":null}`,
+			source:     forkReadySource(coreTestOwner),
+			wantStatus: http.StatusBadRequest, wantCode: apierr.CodeInvalidJSON,
+		},
+		{
+			name: "monitoring string", objectStore: true,
+			body:       `{"monitoring":"false"}`,
 			source:     forkReadySource(coreTestOwner),
 			wantStatus: http.StatusBadRequest, wantCode: apierr.CodeInvalidJSON,
 		},
@@ -376,7 +406,7 @@ func TestForkRefusals(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			store := &forkFakeStore{row: test.source, err: test.err}
+			store := &forkFakeStore{row: test.source, err: test.err, genErr: test.genErr}
 			if test.gen {
 				store.hasGen = true
 			}
@@ -535,6 +565,19 @@ func TestForkSourceGenerationReadDisabledIsInternal(t *testing.T) {
 	}
 	if len(admission.calls) != 0 {
 		t.Fatal("fork reached admission after a source read fault")
+	}
+}
+
+// TestForkRunningSourceWithNewestSnapshotDeleted: a running source whose
+// newest snapshot the owner deleted still forks (the fork cuts a new one);
+// admission gets no latest generation.
+func TestForkRunningSourceWithNewestSnapshotDeleted(t *testing.T) {
+	store := &forkFakeStore{row: forkReadySource(coreTestOwner), genErr: db.ErrNewestSnapshotDeleted}
+	admission := &forkFakeAdmission{}
+	handler := forkTestHandler(t, store, admission, true)
+	recorder := coreServe(handler, forkRequestBody("bx_23456789", ""))
+	if recorder.Code != http.StatusAccepted || len(admission.calls) != 1 || admission.calls[0].Latest != nil {
+		t.Fatalf("status = %d (%s), calls %+v", recorder.Code, recorder.Body.String(), admission.calls)
 	}
 }
 

@@ -1,0 +1,3 @@
+# The per-VM health probe period is a Go duration in 1s..5m; 10m is above
+# the maximum.
+bbraft_node_health_interval: "10m"

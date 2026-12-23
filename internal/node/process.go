@@ -18,6 +18,7 @@ import (
 	"github.com/mdlayher/vsock"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/node/qemu"
@@ -95,6 +96,21 @@ func (vsockDialer) Dial(_ context.Context, cid uint32) (*grpc.ClientConn, error)
 	})
 }
 
+// guestConnectParams is how the guest connection reconnects after it drops
+// (an agent restart, a guest under load): gRPC's backoff schedule with its
+// MaxDelay cut from 120 s to 5 s, so a recovered agent is reached again
+// within about one health probe period instead of minutes later.
+// MinConnectTimeout stays gRPC's default.
+var guestConnectParams = grpc.ConnectParams{
+	Backoff: backoff.Config{
+		BaseDelay:  backoff.DefaultConfig.BaseDelay,
+		Multiplier: backoff.DefaultConfig.Multiplier,
+		Jitter:     backoff.DefaultConfig.Jitter,
+		MaxDelay:   5 * time.Second,
+	},
+	MinConnectTimeout: 20 * time.Second,
+}
+
 // guestConn opens one guest connection with the response size the contract
 // needs. gRPC's client default is 4 MiB, below GetProcess's two 8 MiB windows
 // and a full ListFiles; MaxResponseBytes is the same cap the control plane
@@ -108,6 +124,7 @@ func guestConn(dial func(context.Context) (net.Conn, error)) (*grpc.ClientConn, 
 			return dial(ctx)
 		}),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(nodelink.MaxResponseBytes)),
+		grpc.WithConnectParams(guestConnectParams),
 	)
 }
 
@@ -164,9 +181,10 @@ func procDone(p VMProcess) bool {
 
 // requestPowerDown sends QEMU's ACPI power-down request, which a guest with
 // an ACPI-aware init turns into a clean shutdown inside StopVM's grace
-// window. Processes without a QMP control connection (test fakes) report
+// window. Processes that never had a QMP control connection report
 // errNoPowerDown; callers treat that as "skip the graceful phase" and never
-// as a failure of the stop itself.
+// as a failure of the stop itself. A connection that was closed or lost is
+// another error.
 func requestPowerDown(ctx context.Context, proc VMProcess) error {
 	src, ok := proc.(interface{ QMP() *qmp.Client })
 	if !ok {
@@ -182,7 +200,7 @@ func requestPowerDown(ctx context.Context, proc VMProcess) error {
 	return nil
 }
 
-// errNoPowerDown reports that a process exposes no QMP control connection,
+// errNoPowerDown reports that a process never had a QMP control connection,
 // so no ACPI request could be made.
 var errNoPowerDown = errors.New("node: process has no QMP control connection")
 
@@ -249,7 +267,8 @@ func ownedPaths(info procInfo, id, workDir, diskPath, expectedExe, kernel, initr
 	if argAfter(info.argv, "-qmp") != "unix:"+filepath.Join(workDir, qemu.QMPFilename)+",server=on,wait=off" {
 		return false
 	}
-	if !strings.Contains(argAfter(info.argv, "-blockdev"), ",file.filename="+diskPath+",") {
+	// Any -blockdev: a lazy restore's graph renders the base first.
+	if !blockdevHasFile(info.argv, diskPath) {
 		return false
 	}
 	if kernel != "" && argAfter(info.argv, "-kernel") != kernel {
@@ -510,7 +529,21 @@ func (m *Manager) verifyQMPAt(ctx context.Context, pinned *pinnedProc, meta stor
 		client.Close()
 		return nil, fmt.Errorf("node: vm %s: query-status: %w", meta.SandboxID, err)
 	}
-	if status.Status != "running" && status.Status != "paused" && (!adopt || status.Status != "prelaunch") {
+	if adopt && m.memoryRestartRefusal(meta) != "" {
+		// D1's restart rule: a QEMU whose load or save a restart cut is
+		// killed by the caller (adoptRef), whatever its status. It is never
+		// continued: no bitmap step, no cont.
+		if err := pinned.confirm(); err != nil {
+			client.Close()
+			return nil, fmt.Errorf("node: vm %s: %w", meta.SandboxID, err)
+		}
+		return client, nil
+	}
+	// A lazy restore still hydrating may be paused by rerror=stop on reads
+	// its lost export failed (io-error, D17): adoptLazy conts it once the
+	// export is served again. Any other io-error pause stays refused.
+	ioErrorOK := adopt && status.Status == "io-error" && m.adoptsLazyIOError(meta.SandboxID)
+	if status.Status != "running" && status.Status != "paused" && (!adopt || status.Status != "prelaunch") && !ioErrorOK {
 		client.Close()
 		return nil, fmt.Errorf("node: vm %s: qmp status %q", meta.SandboxID, status.Status)
 	}
@@ -643,11 +676,19 @@ type adoptedProcess struct {
 	pinned *pinnedProc
 	client *qmp.Client
 
-	done chan struct{}
+	done     chan struct{}
+	exitOnce sync.Once
 
 	mu  sync.Mutex
 	err error
+
+	// beforeKill is a test-only hook: Stop runs it just before its SIGKILL.
+	beforeKill func()
 }
+
+// adoptedExitPoll bounds one pidfd poll of Stop's own exit check, so Stop
+// notices the end of its wait promptly.
+const adoptedExitPoll = 100 * time.Millisecond
 
 func newAdoptedProcess(id string, pinned *pinnedProc, client *qmp.Client) *adoptedProcess {
 	return &adoptedProcess{id: id, pinned: pinned, client: client, done: make(chan struct{})}
@@ -669,25 +710,99 @@ func (p *adoptedProcess) watch(ctx context.Context) {
 		case errors.Is(err, unix.EINTR):
 			continue
 		case err != nil:
+			// Stop proved the exit and closed the pidfd (markExited): the
+			// poll's "closed" error is that exit, not an unknown state.
+			if p.exited() {
+				return
+			}
 			// Only PIDFD readability proves exit. An unknown poll failure
 			// keeps the pidfd and the VM's protection until the manager
 			// closes this process explicitly; Done stays open.
-			p.setErr(fmt.Errorf("qemu: %s: poll pid %d unknown: %w", p.id, p.pinned.pid, err))
+			p.setUnknown(fmt.Errorf("qemu: %s: poll pid %d unknown: %w", p.id, p.pinned.pid, err))
 			return
 		case exited:
-			p.setErr(fmt.Errorf("qemu: %s: process %d exited", p.id, p.pinned.pid))
-			close(p.done)
-			// Only proven death releases the pidfd.
-			p.pinned.close()
+			p.markExited()
 			return
 		}
 	}
 }
 
-func (p *adoptedProcess) setErr(err error) {
+// markExited records the proven exit of the process: it sets Err, closes
+// Done and releases the pidfd, once. The watcher and Stop both call it when
+// their own pidfd poll reports the exit; nothing else closes Done.
+//
+// Closing the pidfd here cannot pull it from under the other side's poll:
+// pinnedProc.close takes pinned.mu, which pollForExit holds through the poll
+// syscall, so the close waits for a poll in flight
+// (TestPinnedCloseWaitsForInflightPoll). A poll that starts after the close
+// gets the "closed" error, which both sides read as this exit because Done is
+// already closed.
+func (p *adoptedProcess) markExited() {
+	p.exitOnce.Do(func() {
+		p.mu.Lock()
+		p.err = fmt.Errorf("qemu: %s: process %d exited", p.id, p.pinned.pid)
+		close(p.done)
+		p.mu.Unlock()
+		// Only proven death releases the pidfd.
+		p.pinned.close()
+	})
+}
+
+// exited reports without blocking whether the exit is proven (Done closed).
+func (p *adoptedProcess) exited() bool {
+	select {
+	case <-p.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// setUnknown records an unknown liveness state, unless the exit was proven
+// meanwhile: the "exited" error then stays.
+func (p *adoptedProcess) setUnknown(err error) {
 	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.exited() {
+		return
+	}
 	p.err = err
-	p.mu.Unlock()
+}
+
+// waitExited waits until the process is proven gone or ctx ends, and
+// reports whether it is gone. It does not depend on the watcher, which may
+// have been abandoned (owner shutdown) or never started: besides Done, it
+// polls the pidfd itself. Only POLLIN proves the exit; an unknown poll
+// failure (or a pidfd closed by Release) keeps today's meaning, not proven
+// dead, and waits for Done until ctx ends.
+func (p *adoptedProcess) waitExited(ctx context.Context) bool {
+	for {
+		if p.exited() {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		wait := adoptedExitPoll
+		if dl, ok := ctx.Deadline(); ok {
+			wait = max(min(wait, time.Until(dl)), time.Millisecond)
+		}
+		gone, err := p.pinned.pollForExit(wait)
+		switch {
+		case gone:
+			p.markExited()
+			return true
+		case err == nil, errors.Is(err, unix.EINTR):
+			// Still running, or interrupted: poll again.
+		default:
+			select {
+			case <-p.done:
+				return true
+			case <-ctx.Done():
+				return false
+			}
+		}
+	}
 }
 
 func (p *adoptedProcess) PID() int { return p.pinned.pid }
@@ -703,12 +818,11 @@ func (p *adoptedProcess) Err() error {
 // Stop asks QEMU to quit, waits, then kills through the pidfd. The pidfd is
 // proof the signal reaches only the verified process. Cancellation of ctx
 // never leaves the process behind: the kill and reap fallback use an
-// independent bounded cleanup context.
+// independent bounded cleanup context. The exit is decided from the process
+// itself (waitExited), so Stop is right with or without a running watcher.
 func (p *adoptedProcess) Stop(ctx context.Context) error {
-	select {
-	case <-p.done:
+	if p.exited() {
 		return nil
-	default:
 	}
 	quitCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	err := p.client.Execute(quitCtx, "quit", nil, nil)
@@ -718,27 +832,29 @@ func (p *adoptedProcess) Stop(ctx context.Context) error {
 		p.client.Close()
 	}
 	grace := min(qemu.DefaultStopGrace, 10*time.Second)
-	timer := time.NewTimer(grace)
-	defer timer.Stop()
-
+	// The grace ends early when ctx ends; waitCtx (grace + 10 s) bounds the
+	// wait after SIGKILL whatever ctx does.
+	graceCtx, graceCancel := context.WithTimeout(ctx, grace)
+	defer graceCancel()
 	waitCtx, waitCancel := context.WithTimeout(context.WithoutCancel(ctx), grace+10*time.Second)
 	defer waitCancel()
-	select {
-	case <-p.done:
+	if p.waitExited(graceCtx) {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
 		return nil
-	case <-timer.C:
-	case <-ctx.Done():
-	case <-waitCtx.Done():
 	}
-	if err := p.pinned.signal(unix.SIGKILL); err != nil && p.pinned.alive() {
+	if p.beforeKill != nil {
+		p.beforeKill()
+	}
+	// The signal goes through the pidfd only, never the bare pid, so a pid
+	// reused after the exit is never signaled. A failed signal is no error
+	// when the exit is proven (markExited closed the pidfd); otherwise only
+	// an explicit ESRCH (alive false) lets the wait go on.
+	if err := p.pinned.signal(unix.SIGKILL); err != nil && !p.exited() && p.pinned.alive() {
 		return err
 	}
-	select {
-	case <-p.done:
-	case <-waitCtx.Done():
+	if !p.waitExited(waitCtx) {
 		return fmt.Errorf("qemu: %s: process %d did not exit after SIGKILL", p.id, p.pinned.pid)
 	}
 	if ctx.Err() != nil {
@@ -781,4 +897,42 @@ func qemuVersion(ctx context.Context, configured string, log *slog.Logger) strin
 		}
 	}
 	return ""
+}
+
+// blockdevHasFile reports whether some -blockdev value of argv has a
+// file.filename option equal to path exactly. Values are split on single
+// commas; a doubled comma is QEMU's escape for one literal comma.
+func blockdevHasFile(argv []string, path string) bool {
+	for i, a := range argv {
+		if a != "-blockdev" || i+1 >= len(argv) {
+			continue
+		}
+		for _, opt := range qemuOptions(argv[i+1]) {
+			if v, ok := strings.CutPrefix(opt, "file.filename="); ok && v == path {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// qemuOptions splits a QEMU option string at its separating commas and
+// decodes each doubled comma into one comma.
+func qemuOptions(value string) []string {
+	var opts []string
+	var cur strings.Builder
+	for i := 0; i < len(value); i++ {
+		if value[i] != ',' {
+			cur.WriteByte(value[i])
+			continue
+		}
+		if i+1 < len(value) && value[i+1] == ',' {
+			cur.WriteByte(',')
+			i++
+			continue
+		}
+		opts = append(opts, cur.String())
+		cur.Reset()
+	}
+	return append(opts, cur.String())
 }

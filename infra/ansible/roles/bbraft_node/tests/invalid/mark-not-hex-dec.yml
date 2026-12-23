@@ -1,0 +1,2 @@
+# The port mark is decimal or 0x hex text; bare letters are not a number.
+bbraft_node_port_mark: "bb"

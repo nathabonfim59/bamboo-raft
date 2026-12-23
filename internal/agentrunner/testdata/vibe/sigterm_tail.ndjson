@@ -1,0 +1,3 @@
+# hand-written: what runs after the recorded SIGTERM stream: vibe waits for SIGTERM and exits with status 3.
+#wait-sigterm
+#exit 3

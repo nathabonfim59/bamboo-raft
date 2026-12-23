@@ -1,0 +1,41 @@
+#M0-ENCODING raw
+0.001	>	initialize id=1
+0.056	<	response id=1
+0.056	<	remoteControl/status/changed
+0.056	>	initialized
+0.056	>	thread/start id=2
+0.072	<	response id=2
+0.072	>	turn/start id=3
+0.072	<	thread/started
+0.076	<	warning
+0.078	<	response id=3
+0.094	<	thread/status/changed
+0.094	<	turn/started
+0.102	<	item/started
+0.106	<	item/completed
+0.141	<	item/started
+0.142	<	item/completed
+0.148	<	thread/tokenUsage/updated
+0.148	<	account/rateLimits/updated
+0.158	<	item/started
+0.158	<	item/agentMessage/delta
+0.158	>	turn/steer id=4
+0.159	<	response id=4
+0.161	<	thread/tokenUsage/updated
+0.161	<	account/rateLimits/updated
+0.163	<	item/started
+0.165	<	item/completed
+0.176	<	item/started
+0.176	<	item/agentMessage/delta
+1.175	<	item/agentMessage/delta
+2.176	<	item/agentMessage/delta
+3.176	<	item/agentMessage/delta
+4.176	<	item/agentMessage/delta
+5.176	<	item/agentMessage/delta
+6.176	<	item/agentMessage/delta
+7.177	<	item/agentMessage/delta
+7.180	<	item/completed
+7.184	<	thread/tokenUsage/updated
+7.184	<	account/rateLimits/updated
+7.191	<	thread/status/changed
+7.191	<	turn/completed

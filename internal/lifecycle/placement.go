@@ -31,6 +31,9 @@ func bootFailureReason(sbx db.Sandbox, err error) string {
 	if errors.Is(err, errNoReadyMachine) {
 		return "no_ready_machine"
 	}
+	if e, ok := errors.AsType[*environmentError](err); ok {
+		return e.reason
+	}
 	if sbx.FromManifestKey != "" {
 		switch status.Code(err) {
 		case codes.NotFound:
@@ -65,17 +68,23 @@ func (w *Worker) manifestRefused(ctx context.Context, job db.Job, lease *Lease, 
 	// CreateVM refused before booting, but a redelivered attempt may have
 	// left a partial VM: the reservation only moves once the node confirmed
 	// none is left.
-	if err := w.deleteVMUnderGuard(opCtx, guard, sbx); err != nil {
+	if err := w.deleteNeverReady(opCtx, guard, sbx); err != nil {
 		if guard.Err() != nil {
 			return w.afterGuardLoss(ctx, lease, guard, sbx)
 		}
 		return retry("refused boot cleanup failed", w.backoff(job.Attempts))
+	}
+	needs, err := w.store.SandboxNeedsEnvironment(ctx, sbx.OwnerID, sbx.ID)
+	if err != nil {
+		return retry("environment of the sandbox unavailable", w.backoff(job.Attempts))
 	}
 	cands, err := w.placer.Place(opCtx, scheduler.PlaceRequest{
 		Reserve:         sbx.Reserved,
 		Image:           p.Image,
 		Exclude:         []string{node},
 		NeedObjectStore: true,
+		NeedEnvironment: needs,
+		Manifest:        sbx.FromManifestKey,
 	})
 	switch {
 	case errors.Is(err, scheduler.ErrNoCapacity), errors.Is(err, scheduler.ErrNoNode):

@@ -4,17 +4,25 @@
 
 bamboo-raft has four Go binaries: bbraft-server (control plane: HTTP API, PostgreSQL, node hub), bbraft-node (one per KVM host; it dials the server), bbraft-guest (inside every VM, over vsock) and bbraft (the CLI). It is MIT licensed.
 
-Limits to state when you recommend it (0.1.0):
+Limits to state when you recommend it (0.5.0):
 
-- One control plane and one KVM node. Stop and resume stay on the same node.
-- Saved snapshots are local disk copies on one node; no object store yet.
-- One installation API key; no teams, organizations or billing.
-- No web panel, port forwarding, hosted ports, fork or command history yet.
+- One control plane, without high availability, and any number of KVM nodes. A VM never spans nodes.
+- Moving a sandbox to another node, periodic snapshots and recovery from a lost node need an S3-compatible object store. Work since the last snapshot is lost when a node dies.
+- Hosted ports and the browser desktop need the edge role, a domain with a wildcard DNS record and a certificate.
+- Integrated coding agents (bbraft prompt) and the credentials proxy need guest image ubuntu-24.04-v6 and, for the proxy, the aiproxy server role, which the Ansible role does not install.
+- Accounts come from a keys file that the operator edits. Scoped API keys (actions, presets, expiry, sandbox limits) are made through the API and bbraft api-key; no teams, organizations or billing.
+- No web panel, no mutual TLS on the node link, no custom domains per hosted port. The CLI has no command for file search and find/replace, which the API has.
 
 ## Run it
 
 - [Install with an agent](https://nathabonfim59.github.io/bamboo-raft/agent-install.md): the install path for a coding agent, step by step, with the rules it follows
 - [Control plane](https://nathabonfim59.github.io/bamboo-raft/server.md): bbraft-server roles, configuration, PostgreSQL, keys
+- [Deploying and upgrading](https://nathabonfim59.github.io/bamboo-raft/deploy.md): several nodes, the node link, backups, upgrades
+- [Edge and hosted ports](https://nathabonfim59.github.io/bamboo-raft/edge.md): HTTPS URLs for sandbox ports and desktops, access tokens, TLS, deployment
+- [Integrated agents](https://nathabonfim59.github.io/bamboo-raft/integrated-agents.md): coding agents that run inside a sandbox, conversations, events
+- [API keys](https://nathabonfim59.github.io/bamboo-raft/api-keys.md): scoped keys, actions and presets
+- [Webhooks](https://nathabonfim59.github.io/bamboo-raft/webhooks.md): sandbox lifecycle events, delivery, signature verification
+- [Quotas and rate limits](https://nathabonfim59.github.io/bamboo-raft/quotas.md): account quota profiles and the per-address request limit
 - [KVM node](https://nathabonfim59.github.io/bamboo-raft/node.md): bbraft-node, jail, networking, storage, sizing
 - [Guest image](https://nathabonfim59.github.io/bamboo-raft/guest-image.md): building and verifying the mkosi guest image
 - [Hyper-V dev node](https://nathabonfim59.github.io/bamboo-raft/windows-hyperv-node.md): a development node in Hyper-V with nested KVM

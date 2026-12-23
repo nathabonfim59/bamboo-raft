@@ -1,0 +1,11 @@
+: Hand-written from https://api-docs.deepseek.com/api/create-chat-completion (chunks, usage with
+: stream_options.include_usage) and https://api-docs.deepseek.com/guides/kv_cache
+: (prompt_cache_hit_tokens, prompt_cache_miss_tokens).
+data: {"id":"example-id","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-chat","system_fingerprint":"fp_example","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"example-id","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-chat","system_fingerprint":"fp_example","choices":[{"index":0,"delta":{"content":"Hello"},"logprobs":null,"finish_reason":"stop"}],"usage":null}
+
+data: {"id":"example-id","object":"chat.completion.chunk","created":1766000000,"model":"deepseek-chat","system_fingerprint":"fp_example","choices":[],"usage":{"prompt_tokens":1024,"completion_tokens":11,"total_tokens":1035,"prompt_cache_hit_tokens":1000,"prompt_cache_miss_tokens":24}}
+
+data: [DONE]
+

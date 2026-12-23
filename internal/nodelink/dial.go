@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -20,6 +21,11 @@ type DialConfig struct {
 	Token   string
 	Version string
 	TLS     *tls.Config // nil: plain TCP (loopback or a private network only)
+	// LastContact, when set, holds the time (Unix nanoseconds) the node last
+	// heard from the server: when a link was accepted, then every read of
+	// bytes on it (RPCs, the server's keepalive pings every 20 s, ping acks).
+	// The node's self-fence measures its silence from this.
+	LastContact *atomic.Int64
 
 	Log        *slog.Logger
 	MinBackoff time.Duration // default 500ms
@@ -110,7 +116,10 @@ func dial(ctx context.Context, cfg DialConfig) (*trackedConn, error) {
 		return nil, fmt.Errorf("%w: %s", ErrRefused, w.Error)
 	}
 	c.SetDeadline(time.Time{})
-	return track(c), nil
+	if cfg.LastContact != nil {
+		cfg.LastContact.Store(time.Now().UnixNano())
+	}
+	return track(c, cfg.LastContact), nil
 }
 
 // chanListener hands connections dialed by Serve to grpc.Server.Serve.

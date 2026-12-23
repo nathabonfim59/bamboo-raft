@@ -1,0 +1,4 @@
+# hand-written from the documented stream-json format; M0 replaces it with a recording.
+# An error that quotes the request: the prompt shows with its quotes escaped.
+#wait-user
+{"type":"result","subtype":"success","is_error":true,"result":"Bad request: {\"content\":\"say \\\"PROMPT-CANARY-quoted\\\"\"}","modelUsage":{}}

@@ -22,6 +22,9 @@ type fileOps interface {
 	moveFile(ctx context.Context, source, destination string, overwrite bool) (*nodev1.MoveFileResponse, error)
 	chmodFile(ctx context.Context, p string, mode uint32) (*nodev1.FileInfo, error)
 	newUpload(ctx context.Context, p string, mode uint32) (fileUpload, error)
+	searchFiles(ctx context.Context, p, pattern string) (*nodev1.SearchFilesResponse, error)
+	findInFiles(ctx context.Context, p, pattern string, regex bool) (*nodev1.FindInFilesResponse, error)
+	replaceInFiles(ctx context.Context, paths []string, pattern, value string) (*nodev1.ReplaceInFilesResponse, error)
 }
 
 // ReadFile streams one regular file as the sandbox user: one info frame,

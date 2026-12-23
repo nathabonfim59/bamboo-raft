@@ -1,15 +1,17 @@
-# swapoff moves swapped pages back to RAM, so it only runs when RAM can hold
-# them. On a node full of VMs, leave it to the next reboot instead.
+# swapoff moves swapped pages back to RAM. Where VMs run, or RAM has no room for
+# those pages, the priorities wait for the next boot.
 - name: Reactivate swap
-  ansible.builtin.shell: |
-    set -eu
-    used_kb=$(awk 'NR > 1 {s += $4} END {print s + 0}' /proc/swaps)
-    avail_kb=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-    if [ "$used_kb" -gt $((avail_kb / 2)) ]; then
-      echo "swap in use ($used_kb kB): new priorities apply at next boot"
-      exit 0
-    fi
-    swapoff -a
-    swapon -a
-  args:
-    executable: /bin/bash
+  bbraft_swap:
+    reactivate: true
+    priority: "{{ swap_priority }}"
+    reserve_mib: "{{ swap_reserve_mib }}"
+    with_running_vms: "{{ swap_convert_with_running_vms | bool }}"
+  register: swap_reactivated
+
+- name: Say when the swap priorities apply
+  listen: Reactivate swap
+  ansible.builtin.debug:
+    var: swap_reactivated.msg
+
+- name: Rebuild the initramfs
+  ansible.builtin.command: update-initramfs -u

@@ -54,6 +54,7 @@ func TestValidateNameAndSubdomain(t *testing.T) {
 		{"trailing hyphen", "acme-", false},
 		{"double hyphen", "acme--staging", false},
 		{"desktop suffix", "acme-desktop", false},
+		{"browser suffix", "acme-browser", false},
 		{"numeric suffix", "acme-8080", false},
 		{"dot", "acme.dev", false},
 	}
@@ -157,7 +158,7 @@ func TestPatchSandboxNameTTLAndSubdomain(t *testing.T) {
 	if same, err := s.PatchSandbox(t.Context(), db.PatchSandboxParams{Owner: own, SandboxID: sbx.ID, Subdomain: &sub}); err != nil || same.Subdomain == nil || *same.Subdomain != sub {
 		t.Fatalf("re-set own subdomain: %+v err=%v", same, err)
 	}
-	for _, invalid := range []string{"ab", "Acme", "acme--x", "acme-8080", "acme-desktop", "acme_1"} {
+	for _, invalid := range []string{"ab", "Acme", "acme--x", "acme-8080", "acme-desktop", "acme-browser", "acme_1"} {
 		bad := invalid
 		if _, err := s.PatchSandbox(t.Context(), db.PatchSandboxParams{Owner: own, SandboxID: sbx.ID, Subdomain: &bad}); !errors.Is(err, db.ErrInvalidSubdomain) {
 			t.Fatalf("invalid subdomain %q: %v", invalid, err)
@@ -187,9 +188,7 @@ func TestPatchSandboxNameTTLAndSubdomain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CompleteDeletion(t.Context(), own, op.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, op.ID)
 	if _, err := s.PatchSandbox(t.Context(), db.PatchSandboxParams{Owner: own, SandboxID: second.ID, Subdomain: &sub}); err != nil {
 		t.Fatalf("subdomain after delete: %v", err)
 	}

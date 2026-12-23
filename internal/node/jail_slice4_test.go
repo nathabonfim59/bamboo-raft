@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -302,11 +303,32 @@ func (f *jailProbeFixture) probeDirEntries(t *testing.T) []string {
 	return names
 }
 
+// TestProbeJailedCPUMachineNoAlias: a QEMU whose query-machines names no q35
+// alias fails the jailed probe (no machine type to pin), and the child is
+// settled like any other failed probe.
+func TestProbeJailedCPUMachineNoAlias(t *testing.T) {
+	f := newJailProbeFixture(t)
+	f.jail.onStartProbe = func(spec jailer.ProbeSpec) {
+		srv := startFakeQMPAt(t, filepath.Join(spec.ControlDir.Name(), qemu.QMPFilename), jailer.ProbeID)
+		srv.mu.Lock()
+		srv.startPaused = true
+		srv.machines = []any{map[string]any{"name": "pc-i440fx-10.0", "alias": "pc"}}
+		srv.mu.Unlock()
+	}
+	ev, err := f.probe(t.Context())
+	if err == nil || !strings.Contains(err.Error(), "alias q35") {
+		t.Fatalf("probe = %+v, %v; want a missing q35 alias error", ev, err)
+	}
+}
+
 func TestProbeJailedCPUSuccess(t *testing.T) {
 	f := newJailProbeFixture(t)
 	ev, err := f.probe(t.Context())
 	if err != nil {
 		t.Fatal(err)
+	}
+	if ev.Machine != "pc-q35-10.0" {
+		t.Fatalf("evidence machine %q, want pc-q35-10.0", ev.Machine)
 	}
 	spec := f.jail.probeSpecs[0]
 	if spec.CPU != "Haswell-noTSX,+vmx,-vmx-apicv-vid,enforce" || spec.Binary != f.opts.Binary {

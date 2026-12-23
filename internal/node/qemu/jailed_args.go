@@ -30,6 +30,9 @@ const (
 const (
 	ControlDirName = "control"
 	JailQMPPath    = "/control/qmp.sock"
+	// JailLazyPath is the node's NBD export socket a lazy launch connects to;
+	// the jailer's GuestLazyPath must be this value.
+	JailLazyPath   = "/control/lazy.sock"
 	JailSerialPath = "/serial.log"
 )
 
@@ -55,6 +58,9 @@ func (c Config) JailedArgs() ([]string, error) {
 	if c.Network == nil {
 		return nil, errors.New("qemu: jailed launches require TAP networking")
 	}
+	if err := c.validateLazy(true); err != nil {
+		return nil, err
+	}
 	cpu, err := c.CPU()
 	if err != nil {
 		return nil, err
@@ -63,13 +69,9 @@ func (c Config) JailedArgs() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	base := "driver=qcow2,node-name=base,read-only=on,file.driver=file,file.node-name=basefile," +
-		"file.filename=" + fdArg(BaseDiskFD) + ",file.cache.direct=off,file.cache.no-flush=off"
-	overlay := "driver=qcow2,node-name=" + rootDiskNode + ",lazy-refcounts=off,backing=base,file.driver=file," +
-		"file.node-name=rootfile,file.filename=" + fdArg(OverlayFD) + ",file.cache.direct=off,file.cache.no-flush=off"
-	return []string{
+	argv := []string{
 		"-name", "guest=" + c.SandboxID + ",process=" + c.SandboxID,
-		"-machine", "q35,accel=kvm",
+		"-machine", c.machineArg(),
 		"-cpu", cpu.String(),
 		"-nodefaults",
 		"-no-user-config",
@@ -82,20 +84,25 @@ func (c Config) JailedArgs() ([]string, error) {
 		"-kernel", fdArg(KernelFD),
 		"-initrd", fdArg(InitrdFD),
 		"-append", c.kernelArgs(),
-		"-blockdev", base,
-		"-blockdev", overlay,
-		"-device", "virtio-blk-pci,drive=" + rootDiskNode + ",write-cache=on,werror=stop,rerror=stop",
-		"-netdev", "tap,id=net0,fd=" + strconv.Itoa(TapFD) + ",vhost=on,vhostfd=" + strconv.Itoa(VhostFD),
-		"-device", "virtio-net-pci,netdev=net0,mac=" + hw.String() + ",romfile=",
-		"-device", "vhost-vsock-pci,guest-cid=" + parseCID(c.VsockCID) + ",vhostfd=" + strconv.Itoa(VsockFD),
+	}
+	if c.Incoming {
+		// A memory resume: no boot, the RAM comes over QMP (migrate-incoming).
+		argv = append(argv, "-incoming", "defer")
+	}
+	argv = append(argv, blockdevArgs(c.jailedBlockdevs(BaseDiskFD, OverlayFD))...)
+	return append(argv,
+		"-device", "virtio-blk-pci,drive="+rootDiskNode+",write-cache=on,werror=stop,rerror=stop",
+		"-netdev", "tap,id=net0,fd="+strconv.Itoa(TapFD)+",vhost=on,vhostfd="+strconv.Itoa(VhostFD),
+		"-device", "virtio-net-pci,netdev=net0,mac="+hw.String()+",romfile=",
+		"-device", "vhost-vsock-pci,guest-cid="+parseCID(c.VsockCID)+",vhostfd="+strconv.Itoa(VsockFD),
 		"-object", "rng-random,filename=/dev/urandom,id=rng0",
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path=" + JailSerialPath + ",append=on",
+		"-chardev", "file,id=serial0,path="+JailSerialPath+",append=on",
 		"-serial", "chardev:serial0",
-		"-qmp", "unix:" + JailQMPPath + ",server=on,wait=off",
+		"-qmp", "unix:"+JailQMPPath+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,
-	}, nil
+	), nil
 }

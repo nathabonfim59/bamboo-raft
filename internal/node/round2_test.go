@@ -303,7 +303,7 @@ func TestStopFailureAfterPingKeepsHandleAndReservation(t *testing.T) {
 	id := ids.Sandbox()
 	res := &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 1}
 	_, err := h.mg.CreateVM(t.Context(), &nodev1.CreateVMRequest{SandboxId: id, Resources: res})
-	wantCode(t, err, codes.Internal)
+	wantCode(t, err, codes.DeadlineExceeded)
 	vm, err := h.mg.GetVM(t.Context(), &nodev1.GetVMRequest{SandboxId: id})
 	if err != nil || vm.GetState() != nodev1.VMState_VM_STATE_FAILED {
 		t.Fatalf("failed VM = %v, %v", vm, err)
@@ -474,7 +474,7 @@ func TestRecoverVMWithUninstalledImagePreservesRecord(t *testing.T) {
 			if err := store.CreateVM(t.Context(), meta, img); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.WriteLaunchIntent(id); err != nil {
+			if err := store.WriteLaunchIntent(id, ""); err != nil {
 				t.Fatal(err)
 			}
 		},

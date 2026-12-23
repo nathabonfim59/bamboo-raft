@@ -48,6 +48,11 @@ type restoreSource struct {
 	manifest    *snapformat.Manifest
 	encoded     []byte
 	image       storage.Image
+	// lazy selects the Phase 2b lazy restore (phase2_lazy.go) over the
+	// eager one: the request is not eager and the node supports it.
+	lazy bool
+	// prefetch is the request's prefetch_chunks (checkLazyRequest).
+	prefetch []uint32
 }
 
 // key is the manifest key, empty for a nil source.
@@ -58,12 +63,24 @@ func (r *restoreSource) key() string {
 	return r.manifestKey
 }
 
-// chunks is the manifest's entry count, zero for a nil source.
+// chunks is the manifest's data entry count (Hydration.chunks_total: zero
+// entries need nothing), zero for a nil source.
 func (r *restoreSource) chunks() uint64 {
 	if r == nil {
 		return 0
 	}
-	return uint64(len(r.manifest.Chunks))
+	return dataEntries(r.manifest)
+}
+
+// dataEntries counts m's non-zero entries.
+func dataEntries(m *snapformat.Manifest) uint64 {
+	var n uint64
+	for _, e := range m.Chunks {
+		if !e.Zero {
+			n++
+		}
+	}
+	return n
 }
 
 // restoreError is a failed restore with the CreateVM code its callers get
@@ -190,6 +207,23 @@ func (m *Manager) restoreDisk(ctx context.Context, v *vm) error {
 		"bytes_fetched", stats.bytesFetch.Load(), "bytes_written", stats.bytesWrite.Load(),
 		"duration", m.now().Sub(start))
 	return nil
+}
+
+// noteRestoreReady notes the restore's manifest key as one of the node's
+// recent manifests once the restored VM is READY (D14). It is called from
+// runBoot's terminal READY transition, so a restore that fails before READY
+// (a failed boot) never notes its key. Only the create boot counts: v.restore
+// stays set for the VM's whole life, so a later StartVM (startKeep) must not
+// note the old source again. A fresh create has no restore source and notes
+// nothing.
+func (m *Manager) noteRestoreReady(v *vm) {
+	v.mu.Lock()
+	src, startKeep := v.restore, v.startKeep
+	v.mu.Unlock()
+	if src == nil || startKeep {
+		return
+	}
+	m.recent.note(src.manifestKey, v.id)
 }
 
 // restoreFailure gives a failed restore session its CreateVM code. Context

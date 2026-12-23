@@ -175,7 +175,9 @@ func (m *Manager) adoptPhase2(ctx context.Context, client *qmp.Client, id, qmpSt
 			m.log.Warn("node: record full scan next", "sandbox", id, "error", serr)
 		}
 	}
-	if qmpStatus == "running" {
+	if qmpStatus == "running" || qmpStatus == "io-error" {
+		// An io-error pause of a hydrating lazy restore is continued by
+		// adoptLazy, after its export is served again.
 		return nil
 	}
 	return resumePaused(ctx, client)

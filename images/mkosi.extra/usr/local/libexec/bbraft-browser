@@ -1,0 +1,156 @@
+#!/bin/sh
+# bbraft-browser: the on-demand browser-only view behind the platform's
+# browser route. A second X display, :1 at 1920x1080, with no window manager
+# and nothing on it but Chromium; x11vnc on 127.0.0.1:5902 with no clipboard
+# in either direction; noVNC (websockify) on 127.0.0.1:6081, the port
+# EnsureDesktop(BROWSER) reports. Everything binds to guest loopback only; the
+# platform's edge gate is the authentication, as for the full desktop (:0,
+# bbraft-desktop).
+#
+# The Chromium profile directory is the content of /run/bbraft-browser/profile,
+# written by the root guest agent before the unit starts: the raw path and
+# nothing else, read here verbatim (never split, expanded or evaluated).
+# Empty or missing means ~/.config/bbraft-browser. The directory is created
+# here, as the sandbox user.
+#
+# Exit codes: 78 the profile directory cannot be created or written, 70
+# Chromium crashed too often (both are final: the unit does not restart them
+# by itself and reads "failed" until the next EnsureDesktop); 1 another
+# component died.
+#
+# The BBRAFT_BROWSER_* variables below exist for the script's tests; the unit
+# sets none of them.
+set -eu
+
+x11dir=${BBRAFT_BROWSER_X11DIR:-/tmp}
+profile_file=${BBRAFT_BROWSER_PROFILE_FILE:-/run/bbraft-browser/profile}
+max_crashes=${BBRAFT_BROWSER_MAX_CRASHES:-5}
+crash_window=${BBRAFT_BROWSER_CRASH_WINDOW:-60}
+backoff_base=${BBRAFT_BROWSER_BACKOFF:-1}
+poll=${BBRAFT_BROWSER_POLL:-1}
+
+procs=
+cleanup() {
+	for e in $procs; do
+		kill "${e#*:}" 2>/dev/null || :
+	done
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# alive: pid $1 runs. A child that exited stays a zombie until waited for, and
+# kill -0 still succeeds on it, so read its state.
+alive() {
+	[ -r "/proc/$1/status" ] && ! grep -q '^State:[[:space:]]*[ZX]' "/proc/$1/status"
+}
+
+# The profile directory: the file's whole content. The x guard keeps trailing
+# newlines, which command substitution would strip.
+profile=
+if [ -r "$profile_file" ]; then
+	profile=$(
+		cat -- "$profile_file"
+		printf x
+	)
+	profile=${profile%x}
+fi
+[ -n "$profile" ] || profile=$HOME/.config/bbraft-browser
+
+if ! mkdir -p -- "$profile" || [ ! -d "$profile" ] || [ ! -w "$profile" ]; then
+	printf 'bbraft-browser: the profile directory %s cannot be created or written by %s\n' "$profile" "$(id -un)" >&2
+	exit 78
+fi
+
+# A crashed run leaves .X1-lock and .X11-unix/X1 behind and the next Xvfb
+# refuses :1 as "server already active". Remove both only when the lock is
+# stale: unreadable, non-numeric, or naming a dead pid.
+if [ -e "$x11dir/.X1-lock" ] || [ -e "$x11dir/.X11-unix/X1" ]; then
+	lockpid=$(tr -d '[:space:]' <"$x11dir/.X1-lock" 2>/dev/null || true)
+	case "$lockpid" in
+	'' | *[!0-9]*) stale=1 ;;
+	*) if kill -0 "$lockpid" 2>/dev/null; then stale=0; else stale=1; fi ;;
+	esac
+	if [ "$stale" = 1 ]; then
+		rm -f "$x11dir/.X1-lock" "$x11dir/.X11-unix/X1"
+	else
+		echo "bbraft-browser: display :1 is locked by live pid $lockpid" >&2
+		exit 1
+	fi
+fi
+
+Xvfb :1 -screen 0 1920x1080x24 -nolisten tcp &
+procs="$procs xvfb:$!"
+
+# Everything else needs the X socket: wait for it, bounded at 10 s so a dead
+# Xvfb fails the unit instead of hanging.
+tries=0
+while [ ! -S "$x11dir/.X11-unix/X1" ]; do
+	tries=$((tries + 1))
+	if [ "$tries" -gt 100 ]; then
+		echo "bbraft-browser: Xvfb did not create $x11dir/.X11-unix/X1 in 10s" >&2
+		exit 1
+	fi
+	sleep 0.1
+done
+
+# No clipboard either way: -noclipboard and -nosetclipboard for the X
+# CLIPBOARD selection, -noprimary and -nosetprimary for PRIMARY. x11vnc exits
+# on an option it does not know, so a missing flag fails the unit.
+x11vnc -display :1 -localhost -rfbport 5902 -forever -shared -nopw -quiet \
+	-noclipboard -nosetclipboard -noprimary -nosetprimary &
+procs="$procs x11vnc:$!"
+
+websockify --web /usr/share/novnc 127.0.0.1:6081 127.0.0.1:5902 &
+procs="$procs websockify:$!"
+
+# Chromium, relaunched when it exits (the user closed it, or it crashed)
+# after a doubling backoff. Every exit counts; max_crashes exits within
+# crash_window seconds end the loop with 70, so a crash loop fails the unit
+# rather than spinning. No --no-sandbox, no remote debugging port (agents
+# drive the full desktop's Chromium). With no window manager the window
+# takes the position and size it is given.
+browser_loop() {
+	cpid=
+	trap 'kill "$cpid" 2>/dev/null || :; exit 0' TERM INT
+	crashes=0
+	window_start=$(date +%s)
+	delay=$backoff_base
+	while :; do
+		DISPLAY=:1 chromium --user-data-dir="$profile" --no-first-run --no-default-browser-check \
+			--window-position=0,0 --window-size=1920,1080 &
+		cpid=$!
+		wait "$cpid" || :
+		now=$(date +%s)
+		if [ $((now - window_start)) -gt "$crash_window" ]; then
+			window_start=$now
+			crashes=0
+			delay=$backoff_base
+		fi
+		crashes=$((crashes + 1))
+		if [ "$crashes" -ge "$max_crashes" ]; then
+			echo "bbraft-browser: chromium exited $crashes times within ${crash_window}s; giving up" >&2
+			exit 70
+		fi
+		sleep "$delay"
+		delay=$((delay * 2))
+		[ "$delay" -le 30 ] || delay=30
+	done
+}
+browser_loop &
+procs="$procs chromium-loop:$!"
+
+# Supervise: any component's exit ends the unit, and the trap kills the rest.
+# The relaunch loop's own exit code (70) is passed on.
+while :; do
+	for e in $procs; do
+		p=${e#*:}
+		if ! alive "$p"; then
+			rc=0
+			wait "$p" || rc=$?
+			echo "bbraft-browser: ${e%%:*} (pid $p) exited with status $rc" >&2
+			[ "$rc" -ne 70 ] || exit 70
+			exit 1
+		fi
+	done
+	sleep "$poll"
+done

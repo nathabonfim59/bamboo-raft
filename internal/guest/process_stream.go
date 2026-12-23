@@ -1,7 +1,8 @@
 // Process output reads (Phase 1): the log windows of GetProcess and the
 // attach stream. Both read through pinned no-follow handles on the
 // processes directory, so a symlink planted at a log's name cannot
-// redirect the read, and both treat a missing log as empty.
+// redirect the read, and both treat a log that is missing, or is no longer a
+// regular file, as empty.
 package guest
 
 import (
@@ -67,9 +68,8 @@ func (s *Service) GetProcess(ctx context.Context, req *guestv1.GetProcessRequest
 }
 
 // logWindow reads one log window: the last limit bytes when offset is nil,
-// else the bytes from offset, at most limit of them. A missing log reads
-// as empty; a name that is not a regular file is an internal error, not
-// data to serve.
+// else the bytes from offset, at most limit of them. A log that is missing or
+// not a regular file reads as empty.
 func (s *Service) logWindow(name string, offset *int64, limit int64) (data []byte, start int64, truncated, more bool, err error) {
 	f, size, err := s.openProcLogRead(name)
 	if err != nil {
@@ -150,16 +150,30 @@ func (s *Service) AttachProcess(req *guestv1.AttachProcessRequest, stream grpc.S
 	// the terminal frame. more reports that the pass budget was spent
 	// before EOF, so the caller can drain a finished stream to its end.
 	// Every chunk's data is cloned, so no frame ever aliases the read buffer.
+	// A process can be attached to for its whole life: a log with nothing new
+	// costs one fstat, and buf is as large as what there is to read and is
+	// let go before the stream waits.
+	var buf []byte
 	pump := func(f *os.File, name string, off *int64, wrap func(*nodev1.ProcessEvent_Chunk) *nodev1.ProcessEvent) (more bool, err error) {
 		if f == nil {
 			return false, nil
 		}
-		buf := make([]byte, procDefaultWindow)
 		for range procPassChunks {
 			if ctx.Err() != nil {
 				return false, status.FromContextError(ctx.Err()).Err()
 			}
-			n, rerr := f.ReadAt(buf, *off)
+			var st unix.Stat_t
+			if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+				return false, status.Errorf(codes.Internal, "stat %s: %v", name, err)
+			}
+			want := min(st.Size-*off, procDefaultWindow)
+			if want <= 0 {
+				return false, nil
+			}
+			if int64(len(buf)) < want {
+				buf = make([]byte, want)
+			}
+			n, rerr := f.ReadAt(buf[:want], *off)
 			if n > 0 {
 				chunk := &nodev1.ProcessEvent_Chunk{Data: slices.Clone(buf[:n]), NextOffset: *off + int64(n)}
 				if serr := stream.Send(wrap(chunk)); serr != nil {
@@ -208,6 +222,7 @@ func (s *Service) AttachProcess(req *guestv1.AttachProcessRequest, stream grpc.S
 		if _, err := pump(errF, errName, &errOff, stderrFrame); err != nil {
 			return err
 		}
+		buf = nil
 		select {
 		case <-p.done:
 			// Ended: every byte of both logs precedes the terminal frame.
@@ -227,8 +242,9 @@ func (s *Service) AttachProcess(req *guestv1.AttachProcessRequest, stream grpc.S
 
 // openProcLogRead opens one process log for reading without following a
 // symlink planted at its name and without blocking on a FIFO there: the
-// open is nonblocking and only a regular file is accepted. A missing log
-// returns a nil file and no error: it reads as empty.
+// open is nonblocking and only a regular file is accepted. A log that is
+// missing, or whose name is now something else, returns a nil file and no
+// error: it reads as empty, as logSize counts it.
 func (s *Service) openProcLogRead(name string) (*os.File, int64, error) {
 	base, err := s.procStateDir()
 	if err != nil {
@@ -236,15 +252,20 @@ func (s *Service) openProcLogRead(name string) (*os.File, int64, error) {
 	}
 	f, err := openAt(base, name, unix.O_RDONLY|unix.O_NONBLOCK, 0)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
+		// ELOOP is a symlink, ENXIO a socket or a device without a driver.
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENXIO) {
 			return nil, 0, nil
 		}
 		return nil, 0, status.Errorf(codes.Internal, "open %s: %v", name, err)
 	}
 	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() {
+	if err != nil {
 		f.Close()
-		return nil, 0, status.Errorf(codes.Internal, "%s is not a regular log file", name)
+		return nil, 0, status.Errorf(codes.Internal, "stat %s: %v", name, err)
+	}
+	if !fi.Mode().IsRegular() {
+		f.Close()
+		return nil, 0, nil
 	}
 	return f, fi.Size(), nil
 }

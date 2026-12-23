@@ -534,27 +534,13 @@ func TestStopTargetMissingEndsInTerminalOutcome(t *testing.T) {
 		t.Fatalf("node after duplicate delivery: %+v", r)
 	}
 
-	// A normal DELETE still completes for the failed sandbox.
-	if _, _, err := e.store.AcceptSandboxDeletion(t.Context(), own, res.Sandbox.ID, db.DeletionExplicit); err != nil {
+	// A normal DELETE still completes for the failed sandbox: its job, then
+	// every step of the deletion loop (released on the way).
+	delOp, _, err := e.store.AcceptSandboxDeletion(t.Context(), own, res.Sandbox.ID, db.DeletionExplicit)
+	if err != nil {
 		t.Fatalf("delete after terminal stop: %v", err)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var completed int
-		if err := e.store.Pool().QueryRow(t.Context(),
-			`SELECT count(*) FROM deletion_operations WHERE target_id = $1 AND status = 'completed'`,
-			res.Sandbox.ID).Scan(&completed); err != nil {
-			t.Fatal(err)
-		}
-		if completed == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("deletion after terminal stop did not complete")
-		}
-		_, _ = wLog.ProcessNext(t.Context())
-		time.Sleep(5 * time.Millisecond)
-	}
+	retentionFinishDeletion(t, e, wLog, own, delOp.ID)
 	if r := e.nodeReserved(t, "node-a"); r != (db.Resources{}) {
 		t.Fatalf("node after deletion: %+v", r)
 	}

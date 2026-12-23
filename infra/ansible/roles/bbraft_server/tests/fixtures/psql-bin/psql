@@ -1,0 +1,31 @@
+#!/bin/sh
+# A fake psql for the connection check test. It answers what
+# BBRAFT_FAKE_PSQL_OUT says (default "200|3"), exits BBRAFT_FAKE_PSQL_RC
+# (default 0), and records into BBRAFT_FAKE_PSQL_LOG what the real psql would
+# have been given: its arguments, and whether the service file named by
+# PGSERVICEFILE is private and holds the planted password. It never prints the
+# service file.
+set -eu
+log=${BBRAFT_FAKE_PSQL_LOG:?}
+{
+    for arg in "$@"; do
+        printf 'arg=%s\n' "$arg"
+    done
+    printf 'dir=%s\n' "$(dirname -- "${PGSERVICEFILE:-/nonexistent/x}")"
+    if [ -f "${PGSERVICEFILE:-}" ]; then
+        printf 'service_file_mode=%s\n' "$(stat -c %a -- "$PGSERVICEFILE")"
+        printf 'dir_mode=%s\n' "$(stat -c %a -- "$(dirname -- "$PGSERVICEFILE")")"
+        if grep -q '^password=placeholder-password$' "$PGSERVICEFILE"; then
+            echo 'service_file_has_password=yes'
+        else
+            echo 'service_file_has_password=no'
+        fi
+    else
+        echo 'service_file=missing'
+    fi
+} >>"$log"
+if [ "${BBRAFT_FAKE_PSQL_RC:-0}" != 0 ]; then
+    echo "psql: could not connect to server at host.example.test" >&2
+    exit "$BBRAFT_FAKE_PSQL_RC"
+fi
+printf '%s\n' "${BBRAFT_FAKE_PSQL_OUT:-200|3}"

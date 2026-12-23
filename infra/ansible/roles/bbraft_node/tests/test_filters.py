@@ -150,6 +150,27 @@ class ServerAddrTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     FILTERS.bbraft_node_server_addr_valid(addr)
 
+    def test_tls_accepts_any_host_but_not_the_wildcard(self):
+        for addr in [
+            "203.0.113.10:7701",
+            "[2001:db8::1]:7701",
+            "bbraft.example.com:7701",
+            "203.0.113.10:1",
+            "127.0.0.1:7701",
+            "[::1]:7701",
+        ]:
+            with self.subTest(addr=addr):
+                self.assertTrue(FILTERS.bbraft_node_server_addr_valid(addr, True))
+        for addr in ["0.0.0.0:7701", ":7701", "[::]:7701", "[::ffff:0.0.0.0]:7701"]:
+            with self.subTest(addr=addr):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_server_addr_valid(addr, True)
+        # The TLS rule does not relax the host:port syntax.
+        for addr in ["203.0.113.10", "203.0.113.10:0", "203.0.113.10:99999", "[::1]7701"]:
+            with self.subTest(addr=addr):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_server_addr_valid(addr, True)
+
 
 class PathTest(unittest.TestCase):
     def test_absolute_paths_are_accepted(self):
@@ -312,6 +333,46 @@ class DurationTest(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     FILTERS.bbraft_node_go_duration(value)
+
+
+class DurationRangeTest(unittest.TestCase):
+    """The node's duration flags have per-flag bounds (cmd/bbraft-node/config.go)."""
+
+    def test_inclusive_bounds_in_exact_nanoseconds(self):
+        for value in ["0", "0s", "1ns", "30s", "10m", "9m59.999999999s"]:
+            with self.subTest(value=value):
+                self.assertEqual(
+                    FILTERS.bbraft_node_go_duration_range(value, "0s", "10m"), value
+                )
+        for value in ["10s", "2m", "1h", "1h0m0s"]:
+            with self.subTest(value=value):
+                self.assertEqual(
+                    FILTERS.bbraft_node_go_duration_range(value, "10s", "1h"), value
+                )
+
+    def test_values_outside_the_range_are_rejected(self):
+        for value in ["10m1ns", "11m", "1h"]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_go_duration_range(value, "0s", "10m")
+        for value in ["0", "0s", "9s", "9999999999ns", "1h1ns"]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_go_duration_range(value, "10s", "1h")
+
+    def test_zero_is_rejected_when_the_lower_bound_is_positive(self):
+        for value in ["0", "0s"]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_go_duration_range(value, "1s", "1m")
+
+    def test_garbage_and_descending_bounds_are_rejected(self):
+        for value in ["-1s", "soon", " 2m", 5, None]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_go_duration_range(value, "0s", "10m")
+        with self.assertRaises(ValueError):
+            FILTERS.bbraft_node_go_duration_range("1m", "10m", "1m")
 
 
 class IfaceNameTest(unittest.TestCase):
@@ -500,6 +561,87 @@ class SshPortRangeTest(unittest.TestCase):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError):
                     FILTERS.bbraft_node_ssh_port_range_valid(value)
+
+
+class PortRangesDisjointTest(unittest.TestCase):
+    """The raw PublishPort pool must not overlap the SSH pool on its ingress."""
+
+    def test_disjoint_ranges(self):
+        for a, b in [
+            ("22000-22999", "23000-23099"),
+            ("1024-1024", "1025-1025"),
+            ("23000-23099", "22000-22999"),
+        ]:
+            with self.subTest(a=a, b=b):
+                self.assertTrue(FILTERS.bbraft_node_port_ranges_disjoint(a, b))
+
+    def test_overlapping_ranges(self):
+        for a, b in [
+            ("22000-22999", "22999-23000"),
+            ("22000-22999", "22000-22999"),
+            ("22000-22999", "21000-22000"),
+            ("22000-22999", "22100-22200"),
+            ("22000-22999", "1024-65535"),
+        ]:
+            with self.subTest(a=a, b=b):
+                self.assertFalse(FILTERS.bbraft_node_port_ranges_disjoint(a, b))
+
+    def test_malformed_ranges_are_rejected(self):
+        for a, b in [
+            ("22000", "23000-23099"),
+            ("22000-22999", "23000"),
+            ("", "1-2"),
+            ("1-2", ""),
+            ("a-b", "1-2"),
+            ("1-2", "1-2-3"),
+        ]:
+            with self.subTest(a=a, b=b):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_port_ranges_disjoint(a, b)
+
+
+class PortMarkTest(unittest.TestCase):
+    """Phase 3: mirrors cmd/bbraft-node parsePortMark (non-zero 32-bit mark)."""
+
+    def test_accepts_decimal_and_hex_marks(self):
+        for value in ["0x6262", "0X6263", "0xffffffff", "0x1", "25186", "1"]:
+            with self.subTest(value=value):
+                self.assertTrue(FILTERS.bbraft_node_port_mark_valid(value))
+
+    def test_rejects_zero_and_overflow(self):
+        for value in ["0", "0x0", "0x00", "0x100000000", "4294967296"]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_port_mark_valid(value)
+
+    def test_rejects_non_numeric_and_non_string_values(self):
+        for value in ["bb", "0x", "", "-1", "+1", " 1", "1 ", "0xGG", "1_0",
+                      25186, 1.5, True, None]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_port_mark_valid(value)
+
+
+class HealthIntervalTest(unittest.TestCase):
+    """Phase 3: the per-VM health probe period is a Go duration in 1s..5m."""
+
+    def test_accepts_durations_inside_the_window(self):
+        for value in ["1s", "15s", "90s", "2m", "2m30s", "5m", "300s", "4m59s"]:
+            with self.subTest(value=value):
+                self.assertTrue(FILTERS.bbraft_node_health_interval_valid(value))
+
+    def test_rejects_durations_outside_the_window(self):
+        for value in ["500ms", "999ms", "0s", "10m", "5m1s", "1h"]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_health_interval_valid(value)
+
+    def test_rejects_non_durations(self):
+        for value in ["soon", "1", "", "-1s", "+1s", "1d", " 2m",
+                      15, 1.5, True, None]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    FILTERS.bbraft_node_health_interval_valid(value)
 
 
 if __name__ == "__main__":

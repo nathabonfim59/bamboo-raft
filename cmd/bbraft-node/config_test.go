@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nathabonfim59/bamboo-raft/internal/node"
 	nodenet "github.com/nathabonfim59/bamboo-raft/internal/node/net"
 	"github.com/nathabonfim59/bamboo-raft/internal/objstore/s3"
 	"github.com/nathabonfim59/bamboo-raft/internal/overcommit"
@@ -34,6 +37,9 @@ func okHostname() (string, error) { return "test-host", nil }
 func TestEnvName(t *testing.T) {
 	for flagName, want := range map[string]string{
 		"server.addr":              "BBRAFT_SERVER_ADDR",
+		"server.tls":               "BBRAFT_SERVER_TLS",
+		"server.tls-ca-file":       "BBRAFT_SERVER_TLS_CA_FILE",
+		"server.tls-server-name":   "BBRAFT_SERVER_TLS_SERVER_NAME",
 		"node.id":                  "BBRAFT_NODE_ID",
 		"node.token-file":          "BBRAFT_NODE_TOKEN_FILE",
 		"node.data-dir":            "BBRAFT_NODE_DATA_DIR",
@@ -58,6 +64,7 @@ func TestEnvName(t *testing.T) {
 		"node.ssh-ingress-addr":    "BBRAFT_NODE_SSH_INGRESS_ADDR",
 		"node.ssh-ingress-iface":   "BBRAFT_NODE_SSH_INGRESS_IFACE",
 		"node.ssh-port-range":      "BBRAFT_NODE_SSH_PORT_RANGE",
+		"node.raw-port-range":      "BBRAFT_NODE_RAW_PORT_RANGE",
 		"node.vsock-cid-range":     "BBRAFT_NODE_VSOCK_CID_RANGE",
 	} {
 		if got := envName(flagName); got != want {
@@ -73,6 +80,9 @@ func TestParseFlagsDefaults(t *testing.T) {
 	}
 	if o.serverAddr != "127.0.0.1:7701" {
 		t.Errorf("serverAddr %q, want 127.0.0.1:7701", o.serverAddr)
+	}
+	if o.serverTLS || o.serverTLSCAFile != "" || o.serverTLSServerName != "" || o.tlsConfig != nil {
+		t.Errorf("link TLS defaults %v/%q/%q/%v, want off", o.serverTLS, o.serverTLSCAFile, o.serverTLSServerName, o.tlsConfig)
 	}
 	if o.nodeID != "test-host" {
 		t.Errorf("nodeID %q, want the hostname test-host", o.nodeID)
@@ -195,6 +205,7 @@ func TestParseFlagsMalformedEnv(t *testing.T) {
 		"BBRAFT_NODE_RESERVE_DISK_GIB":    "18446744073709551616",
 		"BBRAFT_NODE_BOOT_TIMEOUT":        "soon",
 		"BBRAFT_NODE_CPU_ALLOW_HOST":      "maybe",
+		"BBRAFT_SERVER_TLS":               "maybe",
 	} {
 		env := testEnv(map[string]string{name: val})
 		if _, err := parseFlags(nil, io.Discard, env, okHostname); err == nil {
@@ -356,8 +367,8 @@ func TestCheckServerAddr(t *testing.T) {
 		"[::ffff:10.0.0.1]:7701",
 		"[::ffff:192.168.0.1]:7701",
 	} {
-		if err := checkServerAddr(addr); err != nil {
-			t.Errorf("checkServerAddr(%q) = %v, want nil", addr, err)
+		if err := checkServerAddr(addr, false); err != nil {
+			t.Errorf("checkServerAddr(%q, plaintext) = %v, want nil", addr, err)
 		}
 	}
 	for _, addr := range []string{
@@ -379,9 +390,221 @@ func TestCheckServerAddr(t *testing.T) {
 		"localhost",             // missing port
 		"169.254.1.1:7701",      // link-local v4
 	} {
-		if err := checkServerAddr(addr); err == nil {
-			t.Errorf("checkServerAddr(%q) accepted a non-private address", addr)
+		if err := checkServerAddr(addr, false); err == nil {
+			t.Errorf("checkServerAddr(%q, plaintext) accepted a non-private address", addr)
 		}
+	}
+}
+
+// TestCheckServerAddrWithTLS covers the TLS address rule: the certificate
+// authenticates the server, so any host but the wildcard is a usable address.
+func TestCheckServerAddrWithTLS(t *testing.T) {
+	for _, addr := range []string{
+		"127.0.0.1:7701",
+		"localhost:7701",
+		"LOCALHOST:7701",
+		"[::1]:7701",
+		"10.0.0.5:7701",
+		"192.168.1.9:7701",
+		"[fd00::1]:7701",
+		"8.8.8.8:7701",
+		"1.1.1.1:443",
+		"[2606:4700:4700::1111]:7701",
+		"[::ffff:8.8.8.8]:7701", // 4-in-6 public
+		"bbraft.example:7701",
+		"node1:7701",
+		"myhost.local:7701",
+	} {
+		if err := checkServerAddr(addr, true); err != nil {
+			t.Errorf("checkServerAddr(%q, TLS) = %v, want nil", addr, err)
+		}
+	}
+	for _, addr := range []string{
+		"0.0.0.0:7701",          // wildcard, names no server
+		"[::]:7701",             // wildcard v6
+		"[::ffff:0.0.0.0]:7701", // mapped wildcard
+		"127.0.0.1",             // missing port
+		"127.0.0.1:",            // empty port
+		"127.0.0.1:0",           // zero port
+		"127.0.0.1:65536",       // out of range
+		"127.0.0.1:abc",         // not a number
+		":7701",                 // no host
+		"",                      // empty
+		"localhost",             // missing port
+	} {
+		if err := checkServerAddr(addr, true); err == nil {
+			t.Errorf("checkServerAddr(%q, TLS) accepted an unusable address", addr)
+		}
+	}
+}
+
+// TestCheckServerAddrPlaintextMessages locks the plaintext diagnostics: the
+// operator sees why a public host is refused and that TLS lifts the rule.
+func TestCheckServerAddrPlaintextMessages(t *testing.T) {
+	for addr, want := range map[string]string{
+		"8.8.8.8:7701":     "plaintext links must stay on loopback or a private network",
+		"example.com:7701": "is not a literal IP",
+		"0.0.0.0:7701":     "wildcard address is not a usable server address",
+	} {
+		err := checkServerAddr(addr, false)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("checkServerAddr(%q, plaintext) = %v, want an error containing %q", addr, err, want)
+		}
+	}
+}
+
+// TestParseFlagsTLSFlagsNeedServerTLS covers the verification flags being
+// meaningless, and therefore refused, while the link is plaintext.
+func TestParseFlagsTLSFlagsNeedServerTLS(t *testing.T) {
+	caPath := tlsTestNewCA(t).writePEM(t)
+	for _, args := range [][]string{
+		{"-server.tls-ca-file=" + caPath},
+		{"-server.tls-server-name=bbraft.test"},
+	} {
+		_, err := parseFlags(args, io.Discard, testEnv(nil), okHostname)
+		if err == nil || !strings.Contains(err.Error(), "need -server.tls") {
+			t.Errorf("parseFlags(%v) = %v, want an error saying the flags need -server.tls", args, err)
+		}
+	}
+}
+
+// TestServerTLSConfigFromFlags covers the built client config: TLS 1.3 only,
+// system roots unless a CA is given, and the verification name defaulting to
+// the address's host (brackets stripped for IPv6).
+func TestServerTLSConfigFromFlags(t *testing.T) {
+	caPath := tlsTestNewCA(t).writePEM(t)
+	for _, tc := range []struct {
+		name     string
+		addr     string
+		extra    []string
+		wantName string
+		wantCA   bool
+	}{
+		{name: "ipv6 default name", addr: "[::1]:7701", wantName: "::1"},
+		{name: "dns default name", addr: "bbraft.example:7701", wantName: "bbraft.example"},
+		{name: "ipv4 default name", addr: "127.0.0.1:7701", wantName: "127.0.0.1"},
+		{
+			name:     "explicit name and CA",
+			addr:     "203.0.113.10:7701",
+			extra:    []string{"-server.tls-server-name=bbraft.test", "-server.tls-ca-file=" + caPath},
+			wantName: "bbraft.test",
+			wantCA:   true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"-server.addr=" + tc.addr, "-server.tls"}, tc.extra...)
+			o, err := parseFlags(args, io.Discard, testEnv(nil), okHostname)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := o.tlsConfig
+			if cfg == nil {
+				t.Fatal("-server.tls parsed without a TLS config")
+			}
+			if cfg.MinVersion != tls.VersionTLS13 {
+				t.Errorf("MinVersion %x, want TLS 1.3", cfg.MinVersion)
+			}
+			if cfg.ServerName != tc.wantName {
+				t.Errorf("ServerName %q, want %q", cfg.ServerName, tc.wantName)
+			}
+			if gotCA := cfg.RootCAs != nil; gotCA != tc.wantCA {
+				t.Errorf("RootCAs set = %v, want %v", gotCA, tc.wantCA)
+			}
+			if cfg.InsecureSkipVerify {
+				t.Error("InsecureSkipVerify is set")
+			}
+			if len(cfg.Certificates) != 0 {
+				t.Error("TLS config presents client certificates")
+			}
+		})
+	}
+}
+
+// TestParseFlagsTLSCAFile covers the CA bundle reader: a regular file of at
+// most 1 MiB holding at least one parseable PEM certificate. Errors name the
+// path only.
+func TestParseFlagsTLSCAFile(t *testing.T) {
+	ca := tlsTestNewCA(t)
+	valid := ca.writePEM(t)
+	dir := t.TempDir()
+	write := func(name string, b []byte) string {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, b, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	empty := write("empty.pem", nil)
+	notPEM := write("not.pem", []byte("not a certificate\n"))
+	pemWithoutCert := write("key.pem", []byte("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"))
+	tooBig := write("big.pem", bytes.Repeat([]byte("A"), maxCAFileBytes+1))
+	symlink := filepath.Join(dir, "ca-link.pem")
+	if err := os.Symlink(valid, symlink); err != nil {
+		t.Fatal(err)
+	}
+	missing := filepath.Join(dir, "missing.pem")
+
+	for _, tc := range []struct {
+		name string
+		path string
+		want string
+	}{
+		{"missing", missing, missing},
+		{"empty", empty, "holds no PEM CERTIFICATE block"},
+		{"not PEM", notPEM, "holds no PEM CERTIFICATE block"},
+		{"PEM without certificate", pemWithoutCert, "holds no PEM CERTIFICATE block"},
+		{"too big", tooBig, "at most"},
+		{"directory", dir, "is not a regular file"},
+		{"symlink", symlink, "is a symlink"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := parseFlags([]string{"-server.tls", "-server.tls-ca-file=" + tc.path}, io.Discard, testEnv(nil), okHostname)
+			if err == nil {
+				t.Fatalf("parseFlags accepted the %s CA file", tc.name)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error %v does not contain %q", err, tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.path) {
+				t.Errorf("error %v does not name the path", err)
+			}
+		})
+	}
+
+	o, err := parseFlags([]string{
+		"-server.addr=bbraft.example:7701",
+		"-server.tls",
+		"-server.tls-ca-file=" + valid,
+		"-server.tls-server-name=bbraft.test",
+	}, io.Discard, testEnv(nil), okHostname)
+	if err != nil {
+		t.Fatalf("valid CA file: %v", err)
+	}
+	if o.tlsConfig == nil || o.tlsConfig.RootCAs == nil {
+		t.Fatal("valid CA file produced no root pool")
+	}
+}
+
+// TestParseFlagsTLSEnvFallback covers the three BBRAFT_* fallbacks and that a
+// TLS link accepts a public address from the environment too.
+func TestParseFlagsTLSEnvFallback(t *testing.T) {
+	caPath := tlsTestNewCA(t).writePEM(t)
+	env := testEnv(map[string]string{
+		"BBRAFT_SERVER_ADDR":            "bbraft.example:7701",
+		"BBRAFT_SERVER_TLS":             "true",
+		"BBRAFT_SERVER_TLS_CA_FILE":     caPath,
+		"BBRAFT_SERVER_TLS_SERVER_NAME": "bbraft.test",
+	})
+	o, err := parseFlags(nil, io.Discard, env, okHostname)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !o.serverTLS || o.serverTLSCAFile != caPath || o.serverTLSServerName != "bbraft.test" {
+		t.Fatalf("env fallback %v/%q/%q", o.serverTLS, o.serverTLSCAFile, o.serverTLSServerName)
+	}
+	if o.tlsConfig == nil || o.tlsConfig.ServerName != "bbraft.test" || o.tlsConfig.RootCAs == nil {
+		t.Fatalf("TLS config from env %+v", o.tlsConfig)
 	}
 }
 
@@ -911,6 +1134,9 @@ func TestParseFlagsNetworkSyntax(t *testing.T) {
 		{"descending range", "-node.ssh-port-range=22999-22000", "minimum 22999 is above maximum 22000"},
 		{"padded range", "-node.ssh-port-range= 22000-22999", "not a port in 1..65535"},
 		{"extra separator", "-node.ssh-port-range=22000-22999-23000", "not a port in 1..65535"},
+		{"raw range without maximum", "-node.raw-port-range=23000", `-node.raw-port-range "23000" is not min-max`},
+		{"raw range zero minimum", "-node.raw-port-range=0-23999", "-node.raw-port-range"},
+		{"descending raw range", "-node.raw-port-range=23999-23000", "minimum 23999 is above maximum 23000"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := parseFlags([]string{tc.arg}, io.Discard, testEnv(nil), okHostname)
@@ -999,6 +1225,7 @@ func TestNetworkingCompleteTap(t *testing.T) {
 		IngressIface: "example0",
 		SSHPorts:     nodenet.PortRange{Min: 22000, Max: 22999},
 		StateDir:     "/var/lib/example/net",
+		PortMark:     node.DefaultPortMark,
 	}
 	if !reflect.DeepEqual(*plan.Tap, want) {
 		t.Fatalf("tap config\n got %+v\nwant %+v", *plan.Tap, want)
@@ -1019,6 +1246,67 @@ func TestNetworkingCompleteTap(t *testing.T) {
 	}
 	if plan.Tap.StateDir != "/srv/bbraft/net" {
 		t.Fatalf("StateDir %q, want /srv/bbraft/net", plan.Tap.StateDir)
+	}
+}
+
+// -node.port-mark reaches the network configuration, whose rules admit the
+// replies to the node's own guest connections only for that mark.
+func TestNetworkingPortMark(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+		want uint32
+	}{
+		{name: "default", want: node.DefaultPortMark},
+		{name: "flag", args: []string{"-node.port-mark=0x7171"}, want: 0x7171},
+		{name: "env", env: map[string]string{"BBRAFT_NODE_PORT_MARK": "42"}, want: 42},
+		{name: "flag beats env", args: []string{"-node.port-mark=7"}, env: map[string]string{"BBRAFT_NODE_PORT_MARK": "42"}, want: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, err := parseFlags(append(tapArgs(), tc.args...), io.Discard, testEnv(tc.env), okHostname)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := o.networking()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.Tap == nil || plan.Tap.PortMark != tc.want {
+				t.Fatalf("tap config %+v, want port mark %#x", plan.Tap, tc.want)
+			}
+		})
+	}
+}
+
+// The raw port pool is optional: unset leaves raw ports off, and the flag or
+// its variable reaches the network configuration.
+func TestNetworkingRawPortRange(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  map[string]string
+		want nodenet.PortRange
+	}{
+		{"unset", nil, nil, nodenet.PortRange{}},
+		{"flag", []string{"-node.raw-port-range=23000-23999"}, nil, nodenet.PortRange{Min: 23000, Max: 23999}},
+		{"env", nil, map[string]string{"BBRAFT_NODE_RAW_PORT_RANGE": "24000-24000"}, nodenet.PortRange{Min: 24000, Max: 24000}},
+		{"flag beats env", []string{"-node.raw-port-range=23000-23999"},
+			map[string]string{"BBRAFT_NODE_RAW_PORT_RANGE": "not-a-range"}, nodenet.PortRange{Min: 23000, Max: 23999}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o, err := parseFlags(append(tapArgs(), tc.args...), io.Discard, testEnv(tc.env), okHostname)
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan, err := o.networking()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if plan.Tap.RawPorts != tc.want {
+				t.Errorf("RawPorts = %+v, want %+v", plan.Tap.RawPorts, tc.want)
+			}
+		})
 	}
 }
 
@@ -1085,6 +1373,10 @@ func TestNetworkingUserModeRejectsTapSettings(t *testing.T) {
 			"BBRAFT_NODE_SSH_INGRESS_IFACE": "example0",
 		}, "-node.ssh-ingress-iface"},
 		{"port range flag", []string{"-node.network-mode=user", "-node.ssh-port-range=22000-22999"}, nil, "-node.ssh-port-range"},
+		{"raw port range env", nil, map[string]string{
+			"BBRAFT_NODE_NETWORK_MODE":   "user",
+			"BBRAFT_NODE_RAW_PORT_RANGE": "23000-23999",
+		}, "-node.raw-port-range"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			o, err := parseFlags(tc.args, io.Discard, testEnv(tc.env), okHostname)
@@ -1121,6 +1413,8 @@ func TestNetworkingTapRejectsUnsafeConfig(t *testing.T) {
 		{"ingress inside the guest prefix", map[string]string{"node.ssh-ingress-addr": "10.42.0.9"}, "is inside the guest prefix"},
 		{"ingress port below 1024", map[string]string{"node.ssh-port-range": "22-22999"}, "at or above 1024"},
 		{"ingress interface is the bridge", map[string]string{"node.ssh-ingress-iface": defaultNetworkBridge}, "is the VM bridge"},
+		{"raw port below 1024", map[string]string{"node.raw-port-range": "80-90"}, "raw ports must start at or above 1024"},
+		{"raw ports overlap SSH ports", map[string]string{"node.raw-port-range": "22999-23999"}, "raw port range 22999-23999 overlaps the SSH ingress port range 22000-22999"},
 		{"invalid ingress interface", map[string]string{"node.ssh-ingress-iface": "bad/iface"}, "forbidden character"},
 		{"reserved bridge", map[string]string{"node.network-bridge": "lo"}, "reserved"},
 		{"overlong bridge", map[string]string{"node.network-bridge": "bbraft-bridge-0123"}, "longer than 15 bytes"},
@@ -1372,6 +1666,104 @@ func TestParseFlagsChunkCacheBytes(t *testing.T) {
 	}
 }
 
+// TestParseFlagsOutputJournal: the bounds of the output journals, their
+// environment fallback and what is refused.
+func TestParseFlagsOutputJournal(t *testing.T) {
+	const total, share = "BBRAFT_NODE_OUTPUT_JOURNAL_MAX", "BBRAFT_NODE_OUTPUT_JOURNAL_MAX_PER_SANDBOX"
+	for _, tt := range []struct {
+		name      string
+		args      []string
+		env       map[string]string
+		max, each uint64
+		wantErr   string
+	}{
+		{name: "default", max: 4 << 30},
+		{name: "env", env: map[string]string{total: "1073741824", share: "1048576"}, max: 1 << 30, each: 1 << 20},
+		{
+			name: "flags win over env",
+			args: []string{"-node.output-journal-max=2097152", "-node.output-journal-max-per-sandbox=2097152"},
+			env:  map[string]string{total: "1073741824", share: "1048576"},
+			max:  2 << 20, each: 2 << 20,
+		},
+		{name: "smallest", args: []string{"-node.output-journal-max=524288"}, max: 512 << 10},
+		{name: "zero", args: []string{"-node.output-journal-max=0"}, wantErr: "node.output-journal-max must be positive"},
+		{name: "quarter too small", args: []string{"-node.output-journal-max=524287"}, wantErr: "is below"},
+		{name: "share too small", args: []string{"-node.output-journal-max-per-sandbox=131071"}, wantErr: "is below"},
+		{name: "share above the total", args: []string{"-node.output-journal-max=1048576", "-node.output-journal-max-per-sandbox=1048577"}, wantErr: "is above the node's"},
+		{name: "too large", args: []string{"-node.output-journal-max=18446744073709551615"}, wantErr: "is above"},
+		{name: "malformed env", env: map[string]string{total: "much"}, wantErr: total},
+		{name: "malformed share env", env: map[string]string{share: "-1"}, wantErr: share},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			o, err := parseFlags(tt.args, io.Discard, testEnv(tt.env), okHostname)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseFlags error = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFlags: %v", err)
+			}
+			if o.outputJournalMax != tt.max || o.outputJournalMaxPerSandbox != tt.each {
+				t.Errorf("bounds = %d and %d, want %d and %d", o.outputJournalMax, o.outputJournalMaxPerSandbox, tt.max, tt.each)
+			}
+		})
+	}
+}
+
+// TestParseFlagsMemorySnapshotsMax covers -node.memory-snapshots-max: off by
+// default, bytes, the environment fallback and what is refused.
+func TestParseFlagsMemorySnapshotsMax(t *testing.T) {
+	const env = "BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX"
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		want    uint64
+		wantErr string
+	}{
+		{name: "default off"},
+		{name: "flag", args: []string{"-node.memory-snapshots-max=17179869184"}, want: 16 << 30},
+		{name: "env", env: map[string]string{env: "8589934592"}, want: 8 << 30},
+		{name: "flag wins over env", args: []string{"-node.memory-snapshots-max=1024"}, env: map[string]string{env: "2048"}, want: 1024},
+		{name: "explicit zero", args: []string{"-node.memory-snapshots-max=0"}, env: map[string]string{env: "2048"}},
+		{name: "too large", args: []string{"-node.memory-snapshots-max=18446744073709551615"}, wantErr: "exceeds"},
+		{name: "malformed flag", args: []string{"-node.memory-snapshots-max=8GiB"}, wantErr: "node.memory-snapshots-max"},
+		{name: "malformed env", env: map[string]string{env: "8GiB"}, wantErr: env},
+		{name: "negative env", env: map[string]string{env: "-1"}, wantErr: env},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			o, err := parseFlags(tt.args, io.Discard, testEnv(tt.env), okHostname)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseFlags error = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFlags: %v", err)
+			}
+			if o.memorySnapshotsMax != tt.want {
+				t.Errorf("memorySnapshotsMax = %d, want %d", o.memorySnapshotsMax, tt.want)
+			}
+		})
+	}
+}
+
+// TestParseFlagsHelpMemorySnapshotsMax: the usage text says bytes and that 0 is off.
+func TestParseFlagsHelpMemorySnapshotsMax(t *testing.T) {
+	var out strings.Builder
+	if _, err := parseFlags([]string{"-h"}, &out, testEnv(nil), okHostname); !errors.Is(err, flag.ErrHelp) {
+		t.Fatalf("parseFlags(-h) = %v, want flag.ErrHelp", err)
+	}
+	for _, want := range []string{"node.memory-snapshots-max", "in bytes", "0 turns memory snapshots off", "BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("help misses %q", want)
+		}
+	}
+}
+
 // TestParseFlagsHelpObjectStore checks the usage text documents the object
 // store and chunk cache flags and never prints a secret, even when one is
 // configured in the environment.
@@ -1552,5 +1944,78 @@ func TestRunRefusesUnreadableObjectStoreSecret(t *testing.T) {
 	}
 	if got := s.snapshot(); len(got) != 0 {
 		t.Fatalf("events %v: nothing may run without the secret", got)
+	}
+}
+
+// TestParseFlagsPhase3 covers the Phase 3 flags: defaults, the BBRAFT_*
+// fallback, flags over env, and every refused value.
+func TestParseFlagsPhase3(t *testing.T) {
+	type phase3 struct {
+		perVM, perNode uint64
+		mark           uint32
+		health         time.Duration
+	}
+	cases := []struct {
+		name string
+		args []string
+		env  map[string]string
+		want phase3
+		// bad names the refused value; want is ignored then.
+		bad bool
+	}{
+		{name: "defaults", want: phase3{256, 4096, 0x6262, 15 * time.Second}},
+		{
+			name: "flags",
+			args: []string{"-node.port-streams-per-vm=8", "-node.port-streams=8", "-node.port-mark=0x10", "-node.health-interval=1s"},
+			want: phase3{8, 8, 0x10, time.Second},
+		},
+		{
+			name: "env fallback",
+			env: map[string]string{
+				"BBRAFT_NODE_PORT_STREAMS_PER_VM": "65535",
+				"BBRAFT_NODE_PORT_STREAMS":        "70000",
+				"BBRAFT_NODE_PORT_MARK":           "4294967295",
+				"BBRAFT_NODE_HEALTH_INTERVAL":     "5m",
+			},
+			want: phase3{65535, 70000, math.MaxUint32, 5 * time.Minute},
+		},
+		{
+			name: "flag beats env",
+			args: []string{"-node.port-mark=0X6263"},
+			env:  map[string]string{"BBRAFT_NODE_PORT_MARK": "7"},
+			want: phase3{256, 4096, 0x6263, 15 * time.Second},
+		},
+		{name: "per-vm zero", args: []string{"-node.port-streams-per-vm=0"}, bad: true},
+		{name: "per-vm over 65535", args: []string{"-node.port-streams-per-vm=65536"}, bad: true},
+		{name: "per-node below per-vm", args: []string{"-node.port-streams-per-vm=300", "-node.port-streams=299"}, bad: true},
+		{name: "per-node over int32", args: []string{"-node.port-streams=2147483648"}, bad: true},
+		{name: "mark zero", args: []string{"-node.port-mark=0"}, bad: true},
+		{name: "mark hex zero", args: []string{"-node.port-mark=0x0"}, bad: true},
+		{name: "mark empty hex", args: []string{"-node.port-mark=0x"}, bad: true},
+		{name: "mark over 32 bits", args: []string{"-node.port-mark=0x100000000"}, bad: true},
+		{name: "mark negative", args: []string{"-node.port-mark=-1"}, bad: true},
+		{name: "mark word", args: []string{"-node.port-mark=bb"}, bad: true},
+		{name: "mark env malformed", env: map[string]string{"BBRAFT_NODE_PORT_MARK": "0xzz"}, bad: true},
+		{name: "health below 1s", args: []string{"-node.health-interval=999ms"}, bad: true},
+		{name: "health over 5m", args: []string{"-node.health-interval=5m1s"}, bad: true},
+		{name: "health zero", args: []string{"-node.health-interval=0"}, bad: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			o, err := parseFlags(tc.args, io.Discard, testEnv(tc.env), okHostname)
+			if tc.bad {
+				if err == nil {
+					t.Fatalf("parseFlags(%v, env %v) accepted a bad Phase 3 value", tc.args, tc.env)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFlags(%v, env %v): %v", tc.args, tc.env, err)
+			}
+			got := phase3{o.portStreamsPerVM, o.portStreams, o.portMark, o.healthInterval}
+			if got != tc.want {
+				t.Fatalf("Phase 3 options = %+v, want %+v", got, tc.want)
+			}
+		})
 	}
 }

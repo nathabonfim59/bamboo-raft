@@ -138,6 +138,15 @@ func (n *e2eNode) DeleteVM(ctx context.Context, req *nodev1.DeleteVMRequest) (*n
 	return n.Node.DeleteVM(ctx, req)
 }
 
+// EraseSandbox counts as a DeleteVM (a deletion's node step calls it on a
+// node with the erase feature; both remove the VM) before delegating.
+func (n *e2eNode) EraseSandbox(ctx context.Context, req *nodev1.EraseSandboxRequest) (*nodev1.EraseSandboxResponse, error) {
+	n.mu.Lock()
+	n.counters.DeleteVM++
+	n.mu.Unlock()
+	return n.Node.EraseSandbox(ctx, req)
+}
+
 // Info counts inventory polls before delegating.
 func (n *e2eNode) Info(ctx context.Context, req *nodev1.InfoRequest) (*nodev1.InfoResponse, error) {
 	n.mu.Lock()

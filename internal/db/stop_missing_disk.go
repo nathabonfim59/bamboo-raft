@@ -51,6 +51,11 @@ func (s *Store) FinalizeSandboxStopMissingDisk(ctx context.Context, jobID uuid.U
 		applied bool
 	)
 	err := s.runTx(ctx, "finalize sandbox stop missing disk", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		payload, err := lockJobKindFenceTx(ctx, tx, jobID, worker, token, p.Owner, p.SandboxID, JobStop)
 		if err != nil {
 			return err
@@ -102,10 +107,12 @@ func (s *Store) FinalizeSandboxStopMissingDisk(ctx context.Context, jobID uuid.U
 		if err := s.releaseSandboxReservationTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
+		previous := sbx.State
 		row := tx.QueryRow(ctx, `
 			UPDATE sandboxes SET
 				state = 'error', version = version + 1,
 				reserved_vcpus = 0, reserved_memory_mib = 0, reserved_disk_gib = 0,
+				kept_disk_unsaved = false,
 				error_reason = $3, ssh_endpoint = NULL, ssh_host_key = NULL,
 				updated_at = now()
 			WHERE id = $1 AND owner_id = $2 AND version = $4
@@ -124,10 +131,18 @@ func (s *Store) FinalizeSandboxStopMissingDisk(ctx context.Context, jobID uuid.U
 			return err
 		}
 		applied = true
-		return insertEventTx(ctx, tx, sbx, EventInput{
+		if err := insertEventTx(ctx, tx, sbx, EventInput{
 			Type: "stop.missing_disk",
 			Data: mustJSON(map[string]any{"operationId": op.ID}),
-		})
+		}); err != nil {
+			return err
+		}
+		if err := insertStateEventTx(ctx, tx, sbx, previous, EventInput{}); err != nil {
+			return err
+		}
+		// Zero data retention: every stop ends in a deletion, this one too.
+		sbx, err = s.acceptZDRDeletionIfOnTx(ctx, tx, sbx, false)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, StopOperation{}, false, err

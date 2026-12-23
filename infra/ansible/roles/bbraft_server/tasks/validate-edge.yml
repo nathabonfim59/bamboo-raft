@@ -1,0 +1,279 @@
+# Imported by validate.yml. Every failure message names the variable to fix and
+# never echoes a value that could be a secret.
+- name: Edge settings are strings
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_edge_domain is string
+      - bbraft_server_edge_listen is string
+      - bbraft_server_edge_api_host is string
+      - bbraft_server_edge_api_upstream is string
+      - bbraft_server_edge_acme_directory is string
+      - bbraft_server_edge_acme_email is string
+      - bbraft_server_edge_acme_ca_src is string
+      - bbraft_server_edge_dns_provider is string
+      - bbraft_server_edge_challtestsrv_url is string
+      - bbraft_server_edge_dns_nameservers is string
+    fail_msg: >-
+      every bbraft_server_edge_* name, address, URL and path must be a string;
+      leave it "" when unused
+    quiet: true
+
+# A bare `off` in YAML is the boolean false.
+- name: The edge TLS mode is off, static or acme
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_edge_tls_mode is string
+      - bbraft_server_edge_tls_mode in ['', 'off', 'static', 'acme']
+    fail_msg: >-
+      bbraft_server_edge_tls_mode must be the string "off", "static" or "acme"
+      (quote "off": YAML reads a bare off as false)
+    quiet: true
+
+- name: Work out whether this host runs the edge
+  ansible.builtin.set_fact:
+    bbraft_server_edge_enabled: >-
+      {{ 'edge' in (bbraft_server_roles.split(',') | map('trim') | list) or
+         (bbraft_server_roles == 'all' and bbraft_server_edge_domain | length > 0) }}
+    bbraft_server_edge_listen_effective: >-
+      {{ bbraft_server_edge_listen if bbraft_server_edge_listen | length > 0 else '127.0.0.1:8443' }}
+
+- name: The edge role has a domain
+  ansible.builtin.assert:
+    that: bbraft_server_edge_domain | length > 0
+    fail_msg: "bbraft_server_edge_domain is required when bbraft_server_roles names edge"
+    quiet: true
+  when: bbraft_server_edge_enabled | bool
+
+- name: The edge domain is a lowercase DNS name
+  ansible.builtin.assert:
+    that: bbraft_server_edge_domain | bbraft_dns_name_valid
+    fail_msg: >-
+      bbraft_server_edge_domain must be a lowercase DNS name such as
+      on.example.com, without a scheme, port, wildcard or trailing dot
+    quiet: true
+  when: bbraft_server_edge_domain | length > 0
+
+- name: The edge URL port is a port number
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_edge_url_port | bbraft_is_positive_int
+      - (bbraft_server_edge_url_port | int) <= 65535
+    fail_msg: "bbraft_server_edge_url_port must be an integer in 1-65535"
+    quiet: true
+  when: bbraft_server_edge_url_port | string | length > 0
+
+- name: The edge listen address is host:port
+  ansible.builtin.assert:
+    that: bbraft_server_edge_listen_effective | bbraft_is_listen
+    fail_msg: >-
+      bbraft_server_edge_listen must be host:port with an IP literal, localhost
+      or an empty host and a port in 1-65535; bracket IPv6 addresses
+    quiet: true
+
+- name: The edge API host is a lowercase DNS name with an upstream
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_edge_api_host | bbraft_dns_name_valid
+      - bbraft_server_edge_api_upstream | length > 0
+    fail_msg: >-
+      bbraft_server_edge_api_host must be a lowercase DNS name such as
+      api.example.com and needs bbraft_server_edge_api_upstream
+    quiet: true
+  when: bbraft_server_edge_api_host | length > 0
+
+# The passthrough is plain HTTP carrying API keys.
+- name: The edge API upstream stays on loopback
+  ansible.builtin.assert:
+    that: bbraft_server_edge_api_upstream | bbraft_dial_is_loopback
+    fail_msg: >-
+      bbraft_server_edge_api_upstream must be a loopback host:port such as
+      127.0.0.1:7700
+    quiet: true
+  when: bbraft_server_edge_api_upstream | length > 0
+
+- name: A plaintext edge listens only on loopback
+  ansible.builtin.assert:
+    that: bbraft_server_edge_listen_effective | bbraft_bind_is_loopback
+    fail_msg: >-
+      bbraft_server_edge_tls_mode "off" is limited to a loopback
+      bbraft_server_edge_listen
+    quiet: true
+  when: bbraft_server_edge_tls_mode == 'off'
+
+- name: The edge role has a TLS mode
+  ansible.builtin.assert:
+    that: bbraft_server_edge_tls_mode | length > 0
+    fail_msg: >-
+      the edge needs bbraft_server_edge_tls_mode: "acme", "static", or "off"
+      behind a TLS terminator
+    quiet: true
+  when: bbraft_server_edge_enabled | bool
+
+# These values can be secrets, or URLs carrying credentials. Reduce them to
+# booleans under no_log, so the assertions below can keep their messages.
+- name: Inspect the edge secrets and URLs
+  ansible.builtin.set_fact:
+    bbraft_server_edge_cert_is_string: >-
+      {{ bbraft_server_edge_tls_cert is string and bbraft_server_edge_tls_key is string }}
+    bbraft_server_edge_has_cert: "{{ bbraft_server_edge_tls_cert | string | trim | length > 0 }}"
+    bbraft_server_edge_has_key: "{{ bbraft_server_edge_tls_key | string | trim | length > 0 }}"
+    bbraft_server_edge_token_ok: >-
+      {{ bbraft_server_edge_dnsimple_token is string and
+         (bbraft_server_edge_dnsimple_token == '' or
+          bbraft_server_edge_dnsimple_token.split() == [bbraft_server_edge_dnsimple_token]) }}
+    bbraft_server_edge_has_token: "{{ bbraft_server_edge_dnsimple_token | string | length > 0 }}"
+    bbraft_server_edge_directory_ok: "{{ bbraft_server_edge_acme_directory | bbraft_acme_directory_valid }}"
+    bbraft_server_edge_challtestsrv_ok: "{{ bbraft_server_edge_challtestsrv_url | bbraft_is_http_url }}"
+  no_log: true
+
+- name: The edge TLS certificate and key come together
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_edge_cert_is_string | bool
+      - (bbraft_server_edge_has_cert | bool) == (bbraft_server_edge_has_key | bool)
+    fail_msg: "set both bbraft_server_edge_tls_cert and bbraft_server_edge_tls_key, or neither"
+    quiet: true
+
+- name: Static edge TLS has its certificate and key
+  ansible.builtin.assert:
+    that: bbraft_server_edge_has_key | bool
+    fail_msg: >-
+      bbraft_server_edge_tls_mode "static" needs bbraft_server_edge_tls_cert and
+      bbraft_server_edge_tls_key
+    quiet: true
+  when:
+    - bbraft_server_edge_enabled | bool
+    - bbraft_server_edge_tls_mode == 'static'
+
+- name: The DNS provider is a known one
+  ansible.builtin.assert:
+    that: bbraft_server_edge_dns_provider in ['', 'dnsimple', 'challtestsrv']
+    fail_msg: "bbraft_server_edge_dns_provider must be dnsimple or challtestsrv"
+    quiet: true
+
+- name: The DNSimple token is one line
+  ansible.builtin.assert:
+    that: bbraft_server_edge_token_ok | bool
+    fail_msg: "bbraft_server_edge_dnsimple_token must be a single token without whitespace"
+    quiet: true
+
+- name: The DNS nameservers are hosts or host:port values
+  ansible.builtin.assert:
+    that: bbraft_server_edge_dns_nameservers | bbraft_nameservers_valid
+    fail_msg: "bbraft_server_edge_dns_nameservers must be a comma-separated list of host or host:port"
+    quiet: true
+
+- name: ACME has an https directory URL
+  ansible.builtin.assert:
+    that: bbraft_server_edge_directory_ok | bool
+    fail_msg: >-
+      bbraft_server_edge_tls_mode "acme" needs bbraft_server_edge_acme_directory,
+      an https URL without credentials
+    quiet: true
+  when:
+    - bbraft_server_edge_enabled | bool
+    - bbraft_server_edge_tls_mode == 'acme'
+
+- name: ACME has a contact address
+  ansible.builtin.assert:
+    that: bbraft_server_edge_acme_email | bbraft_email_valid
+    fail_msg: >-
+      bbraft_server_edge_tls_mode "acme" needs bbraft_server_edge_acme_email,
+      one address such as admin@example.com
+    quiet: true
+  when:
+    - bbraft_server_edge_enabled | bool
+    - bbraft_server_edge_tls_mode == 'acme'
+
+- name: ACME has a DNS provider
+  ansible.builtin.assert:
+    that: bbraft_server_edge_dns_provider | length > 0
+    fail_msg: >-
+      bbraft_server_edge_tls_mode "acme" needs bbraft_server_edge_dns_provider
+      (dnsimple or challtestsrv)
+    quiet: true
+  when:
+    - bbraft_server_edge_enabled | bool
+    - bbraft_server_edge_tls_mode == 'acme'
+
+- name: The DNSimple provider has its token
+  ansible.builtin.assert:
+    that: bbraft_server_edge_has_token | bool
+    fail_msg: "bbraft_server_edge_dns_provider dnsimple needs bbraft_server_edge_dnsimple_token"
+    quiet: true
+  when:
+    - bbraft_server_edge_enabled | bool
+    - bbraft_server_edge_tls_mode == 'acme'
+    - bbraft_server_edge_dns_provider == 'dnsimple'
+
+- name: The challtestsrv provider has its URL
+  ansible.builtin.assert:
+    that: bbraft_server_edge_challtestsrv_ok | bool
+    fail_msg: >-
+      bbraft_server_edge_dns_provider challtestsrv needs
+      bbraft_server_edge_challtestsrv_url, an http or https URL without
+      credentials, a query or a fragment
+    quiet: true
+  when:
+    - bbraft_server_edge_enabled | bool
+    - bbraft_server_edge_tls_mode == 'acme'
+    - bbraft_server_edge_dns_provider == 'challtestsrv'
+
+- name: Webhook settings are well formed
+  ansible.builtin.assert:
+    that:
+      - (bbraft_server_webhooks_allow_private_targets | string | lower) in ['true', 'false']
+      - bbraft_server_webhooks_ca_src is string
+    fail_msg: >-
+      bbraft_server_webhooks_allow_private_targets must be true or false and
+      bbraft_server_webhooks_ca_src a path or ""
+    quiet: true
+
+- name: Quota settings are strings
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_quota_profiles_src is string
+      - bbraft_server_quota_default_profile is string
+    fail_msg: "bbraft_server_quota_profiles_src and bbraft_server_quota_default_profile must be strings"
+    quiet: true
+
+- name: The agent model catalog setting is a string
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_agents_catalog_src is string
+    fail_msg: "bbraft_server_agents_catalog_src must be a path on the controller, or an empty string"
+    quiet: true
+
+- name: A quota default profile other than unlimited has a profiles file
+  ansible.builtin.assert:
+    that: >-
+      bbraft_server_quota_default_profile in ['', 'unlimited'] or
+      bbraft_server_quota_profiles_src | length > 0
+    fail_msg: >-
+      bbraft_server_quota_default_profile names a profile, so
+      bbraft_server_quota_profiles_src must point at the file defining it
+    quiet: true
+
+- name: Trusted proxies are a list of CIDR prefixes
+  ansible.builtin.assert:
+    that: bbraft_server_trusted_proxies | bbraft_cidr_list_valid
+    fail_msg: >-
+      bbraft_server_trusted_proxies must be a list of CIDR prefixes such as
+      ["203.0.113.0/24"]
+    quiet: true
+
+- name: The per-address rate limit is zero or a positive integer
+  ansible.builtin.assert:
+    that: >-
+      bbraft_server_ip_rate_limit | string in ['', '0'] or
+      (bbraft_server_ip_rate_limit | bbraft_is_positive_int)
+    fail_msg: "bbraft_server_ip_rate_limit must be a positive integer, 0 (no limit) or \"\""
+    quiet: true
+
+- name: The number of tracked addresses is a positive integer
+  ansible.builtin.assert:
+    that: >-
+      bbraft_server_ip_rate_limit_tracked | string == '' or
+      (bbraft_server_ip_rate_limit_tracked | bbraft_is_positive_int)
+    fail_msg: "bbraft_server_ip_rate_limit_tracked must be a positive integer or \"\""
+    quiet: true

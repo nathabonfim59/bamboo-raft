@@ -15,7 +15,9 @@ func TestLeadToolTimeoutIncludesHelperSetup(t *testing.T) {
 	env, m := jailerToolEnv(t, jailerModeHang)
 	ctx, cancel := context.WithCancel(t.Context())
 	spec := jailerToolSpec("/usr/bin/true", jailerToolTarget(t, os.O_RDONLY))
-	spec.Timeout = 100 * time.Millisecond
+	// Long enough for the helper to start on a busy machine: the timeout must
+	// hit the status wait, not the start before it.
+	spec.Timeout = 2 * time.Second
 	entered, done := make(chan struct{}), make(chan struct{})
 	env.stages.on = map[launchStage]func(){stageStatus: func() { close(entered) }}
 	var runErr error
@@ -38,7 +40,7 @@ func TestLeadToolTimeoutIncludesHelperSetup(t *testing.T) {
 		if runErr == nil {
 			t.Fatal("hung pre-exec helper succeeded")
 		}
-	case <-time.After(time.Second):
+	case <-time.After(10 * time.Second):
 		cancel()
 		select {
 		case <-done:

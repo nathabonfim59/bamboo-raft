@@ -60,6 +60,8 @@ type runTestAPI struct {
 	patchFunc     func(http.ResponseWriter, *http.Request, string, api.UpdateSandboxRequest) bool
 	deleteFunc    func(http.ResponseWriter, *http.Request, string) bool
 	operationFunc func(http.ResponseWriter, *http.Request, string) bool
+	// stepsFunc answers the steps route; nil means the route is missing (404).
+	stepsFunc     func(http.ResponseWriter, *http.Request)
 	uploadURLFunc func(http.ResponseWriter, *http.Request) bool
 	infoFunc      func(http.ResponseWriter, *http.Request)
 	attachFunc    func(http.ResponseWriter, *http.Request) bool
@@ -103,6 +105,13 @@ func (f *runTestAPI) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		f.serveKill(w, r)
 	case r.Method == http.MethodDelete && strings.HasPrefix(path, api.PathSandboxes+"/"):
 		f.serveDelete(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/bbraft/deletion-operations/"):
+		// A server without the steps route: the wait falls back to the v1 operation.
+		if f.stepsFunc != nil {
+			f.stepsFunc(w, r)
+			return
+		}
+		http.NotFound(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, "/api/v1/deletion-operations/"):
 		f.serveOperation(w, r)
 	default:
@@ -615,8 +624,8 @@ func TestRunLocalValidationNoRequests(t *testing.T) {
 		{name: "timeout above uint32", args: []string{"run", "--timeout", "4294967296", "--", "true"}},
 		{name: "ttl above maximum", args: []string{"run", "--timeout", "2588281", "--", "true"}},
 		{name: "personal", args: []string{"run", "--personal", "--", "true"}},
-		{name: "environment", args: []string{"run", "--environment", "prod", "--", "true"}},
-		{name: "no-env", args: []string{"run", "--no-env", "--", "true"}},
+		{name: "no-env with environment", args: []string{"run", "--no-env", "--environment", "prod", "--", "true"}},
+		{name: "bad environment name", args: []string{"run", "--environment", "prod env", "--", "true"}},
 		{name: "unknown flag", args: []string{"run", "--bogus", "--", "true"}},
 		{name: "push missing", args: []string{"run", "--push", filepath.Join(t.TempDir(), "missing"), "--", "true"}},
 		{name: "push file", args: []string{"run", "--push", file, "--", "true"}},

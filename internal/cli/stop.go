@@ -15,9 +15,10 @@ type stopCommandOptions struct {
 	yes    bool
 	force  bool
 	status string
+	memory bool
 }
 
-// newStopCommand builds `bbraft stop ID [--yes] [--force] [--status STOP_ID]`.
+// newStopCommand builds `bbraft stop ID [--yes] [--force] [--memory] [--status STOP_ID]`.
 //
 // A stop is asynchronous: the command accepts the pinned 202 and returns. An
 // already stopped sandbox answers 200 with its last operation. --yes is
@@ -40,6 +41,9 @@ func newStopCommand(a *App) *cobra.Command {
 			if statusSet && forceSet {
 				return &UsageError{Err: errors.New("--force cannot be used with --status")}
 			}
+			if statusSet && opts.memory {
+				return &UsageError{Err: errors.New("--memory cannot be used with --status")}
+			}
 			client, err := a.apiClient(ctx)
 			if err != nil {
 				return err
@@ -47,11 +51,12 @@ func newStopCommand(a *App) *cobra.Command {
 			if statusSet {
 				return a.readStopStatus(ctx, client, args[0], opts.status)
 			}
-			return a.stopSandbox(ctx, client, args[0], opts.force)
+			return a.stopSandbox(ctx, client, args[0], opts.force, opts.memory)
 		}),
 	}
 	cmd.Flags().BoolVarP(&opts.yes, "yes", "y", false, "accepted for scripts; stop never asks for confirmation")
 	cmd.Flags().BoolVar(&opts.force, "force", false, "force an asynchronous power-off after a one-second grace period, retaining the local disk")
+	cmd.Flags().BoolVar(&opts.memory, "memory", false, "also keep the sandbox's memory, so a resume on the same machine continues where it was; waits for the stop and says what was kept")
 	cmd.Flags().StringVar(&opts.status, "status", "", "read this stop id instead of starting a stop")
 	return cmd
 }
@@ -60,8 +65,17 @@ func newStopCommand(a *App) *cobra.Command {
 // the envelope must carry one of the two pinned stop types. A server-supplied
 // statusUrl is never followed: the CLI builds every path from the configured
 // base URL.
-func (a *App) stopSandbox(ctx context.Context, client APIClient, id string, force bool) error {
-	response, err := client.StopSandbox(ctx, id, force)
+func (a *App) stopSandbox(ctx context.Context, client APIClient, id string, force, memory bool) error {
+	// The request is repeated only while the sandbox is busy, inside the
+	// command's wait limit.
+	waitCtx, cancel := a.waitContext(ctx)
+	defer cancel()
+	response, err := retryWhenBusy(waitCtx, a.opts.BusyRetryUnit, func(c context.Context) (api.SandboxActionResponse, error) {
+		if memory {
+			return client.SuspendSandbox(c, id, force)
+		}
+		return client.StopSandbox(c, id, force)
+	})
 	if err != nil {
 		return err
 	}
@@ -80,16 +94,28 @@ func (a *App) stopSandbox(ctx context.Context, client APIClient, id string, forc
 		return err
 	}
 	if a.out.JSON {
-		return a.out.JSONLine(response)
+		if err := a.out.JSONLine(response); err != nil {
+			return err
+		}
+	} else {
+		verb := "stopping"
+		if response.Type == api.TypeSandboxStopped || response.Status == string(api.StateArchived) {
+			verb = "stopped"
+		}
+		var err error
+		if response.Operation != nil {
+			err = a.out.Humanf("%s %s (stop %s, %s)", verb, id, response.Operation.ID, response.Operation.Status)
+		} else {
+			err = a.out.Humanf("%s %s", verb, id)
+		}
+		if err != nil {
+			return err
+		}
 	}
-	verb := "stopping"
-	if response.Type == api.TypeSandboxStopped || response.Status == string(api.StateArchived) {
-		verb = "stopped"
+	if memory {
+		return a.reportMemory(ctx, client, id, response)
 	}
-	if response.Operation != nil {
-		return a.out.Humanf("%s %s (stop %s, %s)", verb, id, response.Operation.ID, response.Operation.Status)
-	}
-	return a.out.Humanf("%s %s", verb, id)
+	return nil
 }
 
 // readStopStatus reads one stop by id and prints its pinned StopOperation.

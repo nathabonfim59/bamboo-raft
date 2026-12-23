@@ -10,6 +10,7 @@ package node
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -28,6 +29,9 @@ import (
 type resetvmOptions struct {
 	bootTimeout time.Duration
 	wrapGuest   func(guestv1.GuestServer) guestv1.GuestServer
+	// network runs the fixture in TAP mode on a fake network.
+	network VMNetwork
+	log     *slog.Logger
 }
 
 // resetvmEnv is a booted READY VM on the fake QMP server.
@@ -64,7 +68,9 @@ func resetvmSetup(t *testing.T, opts resetvmOptions) *resetvmEnv {
 		launcher:    launcher,
 		bootTimeout: opts.bootTimeout,
 		wrapGuest:   opts.wrapGuest,
+		network:     opts.network,
 		configure: func(cfg *Config) {
+			cfg.Log = opts.log
 			cfg.snapshotNow = func() time.Time {
 				return base.Add(time.Duration(ticks.Add(1)) * time.Second)
 			}

@@ -1,0 +1,13 @@
+# hand-written: a turn/started of another turn (and its text) comes before the answer to turn/start, which names the turn.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_t","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+#wait turn/start
+{"method":"turn/started","params":{"threadId":"thr_t","turn":{"id":"turn_wrong","items":[],"status":"inProgress","error":null}}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_t","turnId":"turn_wrong","itemId":"msg_w","delta":"Wrong"}}
+{"id":3,"result":{"turn":{"id":"turn_right","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_t","turn":{"id":"turn_right","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_r","clientId":null,"content":[{"type":"text","text":"go","text_elements":[]}]},"threadId":"thr_t","turnId":"turn_right"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_r","text":""},"threadId":"thr_t","turnId":"turn_right"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_t","turnId":"turn_right","itemId":"msg_r","delta":"Right"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_r","text":"Right"},"threadId":"thr_t","turnId":"turn_right"}}
+{"method":"turn/completed","params":{"threadId":"thr_t","turn":{"id":"turn_right","items":[],"status":"completed","error":null}}}

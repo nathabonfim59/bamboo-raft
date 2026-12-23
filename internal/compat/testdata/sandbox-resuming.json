@@ -12,6 +12,7 @@
     "ttlSeconds": null,
     "stoppedAt": null,
     "desktopAvailable": false,
+    "stop": null,
     "snapshotAvailable": false
   }
 }

@@ -1,0 +1,1 @@
+{"id":"example-id","object":"chat.completion","created":1766000000,"model":"deepseek-chat","choices":[{"index":0,"message":{"role":"assistant","content":"Hello"},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":1024,"completion_tokens":11,"total_tokens":1035,"prompt_cache_hit_tokens":1000,"prompt_cache_miss_tokens":24},"system_fingerprint":"fp_example"}

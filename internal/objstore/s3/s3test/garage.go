@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/objstore/s3"
+	"github.com/nathabonfim59/bamboo-raft/internal/testport"
 )
 
 const (
@@ -42,7 +42,8 @@ const (
 // skips when the garage binary is not in PATH. With BBRAFT_TEST_REQUIRE_ALL=1
 // either a missing gate variable or a missing binary is a failure instead.
 // The server runs in its own process group and is killed and reaped in
-// t.Cleanup.
+// t.Cleanup, without a clean shutdown: this is not for tests that start Garage
+// again on the same data or look at what survives.
 func StartGarage(t *testing.T) s3.Config {
 	t.Helper()
 	if os.Getenv("BBRAFT_TEST_S3_GARAGE") != "1" {
@@ -77,7 +78,7 @@ func StartGarage(t *testing.T) s3.Config {
 	for _, path := range []string{rpcSecret, adminToken, metricsToken} {
 		writeSecret(t, path, randomHex(t, 32))
 	}
-	ports := freePorts(t, 3)
+	ports := testport.Reserve(t, 3)
 	cfgPath := filepath.Join(dir, "garage.toml")
 	toml := fmt.Sprintf(`metadata_dir = %q
 data_dir = %q
@@ -175,14 +176,11 @@ func startGarageServer(t *testing.T, bin, cfgPath, logPath string) *garageProces
 		close(proc.exited)
 	}()
 	t.Cleanup(func() {
-		// The whole process group, so no helper child outlives the test.
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
-		select {
-		case <-proc.exited:
-		case <-time.After(10 * time.Second):
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			<-proc.exited
-		}
+		// SIGKILL at once: Garage takes more than 10 s to exit on SIGTERM,
+		// and its data goes away with the test. The whole process group,
+		// so no helper child outlives the test.
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-proc.exited
 		_ = logFile.Close()
 	})
 	return proc
@@ -261,28 +259,6 @@ func parseKeyOutput(out string) (accessKey, secretKey string) {
 		}
 	}
 	return accessKey, secretKey
-}
-
-// freePorts reserves n distinct loopback ports. The listeners are closed
-// before Garage starts; Garage binds them immediately, so the race window is
-// small and a collision shows up as a startup failure.
-func freePorts(t *testing.T, n int) []int {
-	t.Helper()
-	ports := make([]int, 0, n)
-	seen := map[int]bool{}
-	for len(ports) < n {
-		l, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("s3test: reserve a port: %v", err)
-		}
-		port := l.Addr().(*net.TCPAddr).Port
-		_ = l.Close()
-		if !seen[port] {
-			seen[port] = true
-			ports = append(ports, port)
-		}
-	}
-	return ports
 }
 
 // randomHex returns n random bytes as hex.

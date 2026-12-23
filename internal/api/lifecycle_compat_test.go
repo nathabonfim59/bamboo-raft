@@ -23,6 +23,32 @@ type lifecycleCompatStore struct {
 	patch   func(context.Context, db.PatchSandboxParams) (db.Sandbox, error)
 	stop    func(context.Context, uuid.UUID, string, bool) (db.StopOperation, db.Sandbox, db.Job, bool, error)
 	stopOp  func(context.Context, uuid.UUID, string, string) (db.StopOperation, error)
+
+	// The memory hooks; a nil one answers ErrNotFound.
+	suspend  func(context.Context, uuid.UUID, string, bool, db.MemorySettings) (db.StopOperation, db.Sandbox, db.Job, bool, error)
+	memory   func(context.Context, uuid.UUID, string) (db.SandboxMemory, error)
+	memErase func(context.Context, uuid.UUID, string) (db.SandboxMemory, error)
+}
+
+func (s *lifecycleCompatStore) AcceptSandboxSuspend(ctx context.Context, owner uuid.UUID, sandboxID string, force bool, mem db.MemorySettings) (db.StopOperation, db.Sandbox, db.Job, bool, error) {
+	if s.suspend == nil {
+		return db.StopOperation{}, db.Sandbox{}, db.Job{}, false, db.ErrNotFound
+	}
+	return s.suspend(ctx, owner, sandboxID, force, mem)
+}
+
+func (s *lifecycleCompatStore) SandboxMemory(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SandboxMemory, error) {
+	if s.memory == nil {
+		return db.SandboxMemory{}, db.ErrNotFound
+	}
+	return s.memory(ctx, owner, sandboxID)
+}
+
+func (s *lifecycleCompatStore) EraseSandboxMemory(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SandboxMemory, error) {
+	if s.memErase == nil {
+		return db.SandboxMemory{}, db.ErrNotFound
+	}
+	return s.memErase(ctx, owner, sandboxID)
 }
 
 func (s *lifecycleCompatStore) Sandbox(ctx context.Context, owner uuid.UUID, id string) (db.Sandbox, error) {
@@ -245,7 +271,7 @@ func TestLifecycleCompatSuccessAndErrors(t *testing.T) {
 		},
 		{
 			name: "resume invalid json", method: http.MethodPost,
-			code: apierr.CodeInvalidJSON, operationID: "resume", status: http.StatusBadRequest, body: `{"noEnv":true}`,
+			code: apierr.CodeInvalidJSON, operationID: "resume", status: http.StatusBadRequest, body: `{"noEnv":1}`,
 		},
 		{
 			name: "resume invalid env", method: http.MethodPost,
@@ -253,7 +279,7 @@ func TestLifecycleCompatSuccessAndErrors(t *testing.T) {
 		},
 		{
 			name: "resume unknown environment", method: http.MethodPost,
-			code: apierr.CodeUnknownEnvironment, operationID: "resume", status: http.StatusBadRequest, body: `{"environment":"customer"}`,
+			code: apierr.CodeUnknownEnvironment, operationID: "resume", status: http.StatusBadRequest, body: `{"environment":"no such name"}`,
 		},
 		{
 			name: "resume not found", method: http.MethodPost,

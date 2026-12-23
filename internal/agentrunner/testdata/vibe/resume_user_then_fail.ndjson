@@ -1,0 +1,4 @@
+# hand-written: a resume that worked (the user entry came) and then failed.
+{"id":"message-r1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-r","generationStatus":"completed","type":"message","role":"user","content":[{"type":"text","text":"go"}],"source":"turn_start","outcome":null}
+#stderr the provider answered 500
+#exit 1

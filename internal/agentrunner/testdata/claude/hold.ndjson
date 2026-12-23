@@ -1,0 +1,6 @@
+# hand-written; a process that starts a turn and never ends it, and ignores SIGINT.
+#wait-user
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_h1","model":"claude-test-1","role":"assistant"}},"session_id":"sess-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Stuck"}},"session_id":"sess-1","parent_tool_use_id":null}
+#hold

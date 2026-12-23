@@ -50,6 +50,7 @@ func TestFinalizeSandboxStopMissingDiskFailsOnceAndStaysQueryable(t *testing.T) 
 	if cur.State != db.StateError || cur.ErrorReason != db.MissingDiskStopError {
 		t.Fatalf("sandbox after missing disk: state=%s reason=%q", cur.State, cur.ErrorReason)
 	}
+	webhookWantMove(t, s, sbx.ID, "state.error", "archiving")
 	if cur.Reserved != (db.Resources{}) {
 		t.Fatalf("reservation not released: %+v", cur.Reserved)
 	}
@@ -137,12 +138,8 @@ func TestFinalizeSandboxStopMissingDiskFailsOnceAndStaysQueryable(t *testing.T) 
 	if err := s.CompleteJob(t.Context(), deleteJob.ID, "delete-worker", deleteJob.LeaseToken); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CompleteDeletion(t.Context(), own, delOp.ID); err != nil {
-		t.Fatalf("complete deletion: %v", err)
-	}
-	if _, err := s.CompleteDeletion(t.Context(), own, delOp.ID); err != nil {
-		t.Fatalf("repeat complete deletion: %v", err)
-	}
+	finishDeletion(t, s, own, delOp.ID)
+	finishDeletion(t, s, own, delOp.ID)
 	if got := nodeReserved(t, s, "node-a"); got != (db.Resources{}) {
 		t.Fatalf("node after deletion: %+v", got)
 	}

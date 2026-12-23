@@ -1,0 +1,5 @@
+# hand-written: tool, text, tool, text.
+{"id":"effect-a","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","generationStatus":"completed","type":"effect","detail":{"toolName":"file_system.read","input":{"path":"/a"}},"state":{"status":"completed","outputText":"body a"},"toolCallId":"call_a"}
+{"id":"assistant-1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"First"}],"outcome":null}
+{"id":"effect-b","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","generationStatus":"completed","type":"effect","detail":{"toolName":"file_system.read","input":{"path":"/b"}},"state":{"status":"completed","outputText":"body b"},"toolCallId":"call_b"}
+{"id":"assistant-2","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Second"}],"outcome":{"type":"committed"}}

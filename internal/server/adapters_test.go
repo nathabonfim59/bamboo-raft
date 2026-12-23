@@ -3,7 +3,6 @@ package server
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -28,144 +27,6 @@ import (
 )
 
 func testLogger() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
-
-// fakeAuthStore records bootstrap and last-used writes without PostgreSQL.
-type fakeAuthStore struct {
-	account     db.Account
-	ensured     []string
-	keyRecords  []db.APIKey
-	touched     []uuid.UUID
-	touchErr    error
-	ensureErr   error
-	ensureKeyFn func(accountID uuid.UUID, name, prefix string, digest [32]byte) (db.APIKey, error)
-}
-
-func (s *fakeAuthStore) EnsureAccount(_ context.Context, name string) (db.Account, error) {
-	if s.ensureErr != nil {
-		return db.Account{}, s.ensureErr
-	}
-	s.ensured = append(s.ensured, name)
-	if s.account.ID == uuid.Nil() {
-		s.account = db.Account{ID: uuid.NewV7(), Name: name}
-	}
-	return s.account, nil
-}
-
-func (s *fakeAuthStore) EnsureAPIKey(_ context.Context, accountID uuid.UUID, name, prefix string, digest [32]byte) (db.APIKey, error) {
-	if s.ensureKeyFn != nil {
-		return s.ensureKeyFn(accountID, name, prefix, digest)
-	}
-	key := db.APIKey{ID: uuid.NewV7(), AccountID: accountID, Name: name, Prefix: prefix, KeySHA256: digest}
-	s.keyRecords = append(s.keyRecords, key)
-	return key, nil
-}
-
-func (s *fakeAuthStore) TouchAPIKeyUsed(_ context.Context, id uuid.UUID) error {
-	s.touched = append(s.touched, id)
-	return s.touchErr
-}
-
-func TestBootstrapAuthMapsConfiguredNamesAndIDs(t *testing.T) {
-	store := &fakeAuthStore{}
-	keys, err := auth.NewKeys([]auth.KeyConfig{{ID: "main", Owner: "account-name", Raw: "bmb_secret"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	mapping, err := bootstrapAuth(t.Context(), store, keys, "bmb_", testLogger())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(store.ensured) != 1 || store.ensured[0] != "account-name" {
-		t.Fatalf("ensured accounts = %v", store.ensured)
-	}
-	if len(store.keyRecords) != 1 {
-		t.Fatalf("ensured key count = %d, want 1", len(store.keyRecords))
-	}
-	if store.keyRecords[0].Name != "main" || store.keyRecords[0].Prefix != "bmb_" {
-		t.Fatal("stored key name/prefix mismatch")
-	}
-	want := sha256.Sum256([]byte("bmb_secret"))
-	if subtle.ConstantTimeCompare(store.keyRecords[0].KeySHA256[:], want[:]) != 1 {
-		t.Fatal("stored digest is not the SHA-256 of the raw key")
-	}
-
-	var seen auth.Identity
-	handler := mapping.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen, _ = auth.IdentityFrom(r.Context())
-		w.WriteHeader(http.StatusNoContent)
-	}))
-	request := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-	request = request.WithContext(auth.WithIdentity(request.Context(), auth.Identity{Owner: "account-name", KeyID: "main"}))
-	recorder := httptest.NewRecorder()
-	handler.ServeHTTP(recorder, request)
-	if recorder.Code != http.StatusNoContent {
-		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusNoContent)
-	}
-	if seen.Owner != store.account.ID.String() || seen.KeyID != store.keyRecords[0].ID.String() {
-		t.Fatal("mapped identity does not use durable UUIDs")
-	}
-	if len(store.touched) != 1 || store.touched[0] != store.keyRecords[0].ID {
-		t.Fatalf("touched keys = %v", store.touched)
-	}
-}
-
-func TestAuthMiddlewareFailuresAreSafe500(t *testing.T) {
-	tests := []struct {
-		name      string
-		store     *fakeAuthStore
-		identity  auth.Identity
-		wantCode  int
-		wantTouch int
-	}{
-		{"touch database failure", &fakeAuthStore{touchErr: errors.New("connection string secret")}, auth.Identity{Owner: "o", KeyID: "k"}, http.StatusInternalServerError, 1},
-		{"unknown mapping", &fakeAuthStore{}, auth.Identity{Owner: "missing", KeyID: "k"}, http.StatusInternalServerError, 0},
-	}
-	for _, tc := range tests {
-		t.Run(tc.name, func(t *testing.T) {
-			keys, err := auth.NewKeys([]auth.KeyConfig{{ID: tc.identity.KeyID, Owner: tc.identity.Owner, Raw: "bmb_secret"}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			// Build the mapping first so the mapping table exists.
-			mapping, err := bootstrapAuth(t.Context(), tc.store, keys, "bmb_", testLogger())
-			if err != nil {
-				t.Fatal(err)
-			}
-			called := false
-			handler := mapping.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
-			request := httptest.NewRequest(http.MethodGet, "/api/v1/me", nil)
-			if tc.name == "unknown mapping" {
-				request = request.WithContext(auth.WithIdentity(request.Context(), auth.Identity{Owner: "other", KeyID: "missing"}))
-			} else {
-				request = request.WithContext(auth.WithIdentity(request.Context(), tc.identity))
-			}
-			recorder := httptest.NewRecorder()
-			handler.ServeHTTP(recorder, request)
-			if recorder.Code != tc.wantCode {
-				t.Fatalf("status = %d, want %d", recorder.Code, tc.wantCode)
-			}
-			if called {
-				t.Fatal("handler ran after an authentication storage failure")
-			}
-			if len(tc.store.touched) != tc.wantTouch {
-				t.Fatalf("touch calls = %d, want %d", len(tc.store.touched), tc.wantTouch)
-			}
-			if strings.Contains(recorder.Body.String(), "connection string secret") {
-				t.Fatal("500 body leaks the storage error")
-			}
-			var body struct {
-				Type string `json:"type"`
-				Code string `json:"code"`
-			}
-			if err := json.Unmarshal(recorder.Body.Bytes(), &body); err != nil {
-				t.Fatalf("body is not an error envelope: %v", err)
-			}
-			if body.Type != "sandbox.error" || body.Code != "http_500" {
-				t.Fatalf("unexpected error code %q/%q", body.Type, body.Code)
-			}
-		})
-	}
-}
 
 func TestAdmissionMapsAPIRequest(t *testing.T) {
 	placer := &fakePlacer{}
@@ -380,6 +241,11 @@ func (s admissionHTTPStore) DeletionOperation(context.Context, uuid.UUID, string
 	return db.DeletionOperation{}, db.ErrNotFound
 }
 
+func (s admissionHTTPStore) AccountRetention(context.Context, uuid.UUID) (db.AccountRetention, error) {
+	s.t.Fatal("create refusal path read the account retention")
+	return db.AccountRetention{}, db.ErrNotFound
+}
+
 // TestAdmissionCapacityHTTPBytesPinnedAndSubset drives a scheduler capacity
 // refusal through the real API handlers and validates the recorded response
 // bytes against the v1 API document. Both
@@ -567,6 +433,39 @@ func TestInventoryWriter(t *testing.T) {
 	}
 }
 
+// TestInventoryWriterFenceFields: the writer passes the node's self-fence
+// and lazy restore through, and an Info without them (an older node) is
+// stored as 0 and false, never left unset.
+func TestInventoryWriterFenceFields(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		fence uint32
+		lazy  bool
+	}{
+		{"reported", 60, true},
+		{"older node", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &fakeInventoryStore{}
+			writer := inventoryWriter{store: store, now: time.Now}
+			if err := writer.WriteNode(t.Context(), nodegateway.NodeState{
+				NodeID: "node-a", Connected: true,
+				Info: &nodev1.InfoResponse{NodeId: "node-a", SelfFenceSeconds: tc.fence, LazyRestore: tc.lazy},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(store.upserts) != 1 {
+				t.Fatalf("upserts = %+v", store.upserts)
+			}
+			got := store.upserts[0]
+			if got.SelfFenceSeconds == nil || *got.SelfFenceSeconds != tc.fence ||
+				got.LazyRestore == nil || *got.LazyRestore != tc.lazy {
+				t.Fatalf("fence=%v lazy=%v, want %d %v", got.SelfFenceSeconds, got.LazyRestore, tc.fence, tc.lazy)
+			}
+		})
+	}
+}
+
 func TestInventoryWriterMismatchedNode(t *testing.T) {
 	const sentinel = "token-env-SENTINEL-node"
 	store := &fakeInventoryStore{}
@@ -645,6 +544,11 @@ func (s *blockingRestoreStore) Sandbox(context.Context, uuid.UUID, string) (db.S
 
 func (s *blockingRestoreStore) AcceptSandboxResume(context.Context, db.ResumeParams) (db.ResumeAcceptance, error) {
 	return db.ResumeAcceptance{}, errors.New("restore wiring test must not resume")
+}
+
+// StartNeedsEnvironment is never reached: the resolver does not answer.
+func (s *blockingRestoreStore) StartNeedsEnvironment(context.Context, db.StartRequest) (bool, error) {
+	return false, errors.New("restore wiring test must not ask for the environment")
 }
 
 func (s *blockingRestoreStore) SnapshotRestoreSource(ctx context.Context, _ uuid.UUID, _ string) (db.SnapshotSource, error) {

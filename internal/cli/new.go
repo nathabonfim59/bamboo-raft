@@ -54,6 +54,11 @@ type newCommandOptions struct {
 	countSet    bool
 	failFast    bool
 	env         []string
+
+	// envFlags are the environment flags as given; envValues are those flags
+	// checked and read, set by the command before request.
+	envFlags  sandboxEnvFlags
+	envValues sandboxEnvValues
 }
 
 // newNewCommand builds `bbraft new`.
@@ -68,6 +73,12 @@ func newNewCommand(a *App) *cobra.Command {
 			opts.ttlSet = cmd.Flags().Changed("ttl")
 			opts.fromSet = cmd.Flags().Changed("from")
 			opts.countSet = cmd.Flags().Changed("count")
+			opts.envFlags.capture(cmd)
+			values, err := opts.envFlags.resolve(ctx, a)
+			if err != nil {
+				return err
+			}
+			opts.envValues = values
 			req, err := opts.request()
 			if err != nil {
 				return &UsageError{Err: err}
@@ -80,17 +91,19 @@ func newNewCommand(a *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			a.warnShareCode(req)
 			created, err := client.CreateSandbox(ctx, req)
 			if err != nil {
 				return createFailure(err, ttl)
 			}
 			if opts.countSet && opts.count > 1 {
-				return a.reportBatchCreate(created, opts.count, ttl)
+				return a.reportBatchCreate(ctx, created, opts.count, ttl)
 			}
 			id := created.Sandbox.ID
 			if id == "" {
 				return ambiguousCreate(ttl)
 			}
+			a.setCurrentSandbox(ctx, id)
 			if err := a.out.Event(
 				newCreatedEvent{Event: "created", ID: id, State: created.Sandbox.State},
 				"created %s (%s)", id, created.Sandbox.State,
@@ -113,12 +126,13 @@ func newNewCommand(a *App) *cobra.Command {
 	cmd.Flags().IntVar(&opts.count, "count", 1, "number of sandboxes to create from a saved snapshot (1 to 1000)")
 	cmd.Flags().BoolVar(&opts.failFast, "fail-fast", false, "create only if a machine is ready now")
 	cmd.Flags().StringArrayVarP(&opts.env, "env", "e", nil, "environment variable KEY=VALUE (repeatable)")
+	opts.envFlags.register(cmd, true, true, true)
 	return cmd
 }
 
 // reportBatchCreate renders a batch create response (count above one) without
 // waiting for each sandbox to become ready.
-func (a *App) reportBatchCreate(created api.CreateSandboxResponse, want int, ttl *int) error {
+func (a *App) reportBatchCreate(ctx context.Context, created api.CreateSandboxResponse, want int, ttl *int) error {
 	if len(created.Sandboxes) != want {
 		return ambiguousCreate(ttl)
 	}
@@ -127,6 +141,7 @@ func (a *App) reportBatchCreate(created api.CreateSandboxResponse, want int, ttl
 			return ambiguousCreate(ttl)
 		}
 	}
+	a.setCurrentSandbox(ctx, created.Sandboxes[len(created.Sandboxes)-1].ID)
 	if a.out.JSON {
 		return a.out.JSONLine(created)
 	}
@@ -192,6 +207,12 @@ func (o newCommandOptions) request() (api.CreateSandboxRequest, error) {
 		}
 		req.Env = env
 	}
+	req.Environment = o.envValues.environment
+	req.NoEnv = o.envValues.noEnv
+	req.Monitoring = o.envValues.monitoring
+	req.Snapshots = o.envValues.snapshots
+	req.SetupScript = o.envValues.setupScript
+	req.Files = o.envValues.files
 	return req, nil
 }
 

@@ -48,10 +48,11 @@ func gcClaimFor(t *testing.T, s *db.Store, worker, sandboxID string) db.Job {
 	return db.Job{}
 }
 
-// TestRestoreSourceRecordedOnProvision: a manifest restore reaching READY
-// through the provision job writes the job's source generation in the same
-// move as hydrated_at; a restore the job did not source from a generation, and
-// a plain boot, leave it empty.
+// TestRestoreSourceRecordedOnProvision: a create from a generation records
+// it as the restore source at admission (Phase 2b: a lazy restore reads it
+// from READY on), and the READY move through the provision job writes the
+// job's source generation again with hydrated_at; a plain boot leaves it
+// empty.
 func TestRestoreSourceRecordedOnProvision(t *testing.T) {
 	s, own := genStore(t)
 	src := genSandbox(t, s, own, db.StateReady)
@@ -60,8 +61,8 @@ func TestRestoreSourceRecordedOnProvision(t *testing.T) {
 	res := create(t, s, db.CreateSandboxParams{
 		Owner: own, FromManifest: gen.ManifestKey, SourceGenerationID: &gen.ID,
 	})
-	if got := gcRestoreSource(t, s, res.Sandbox.ID); got != nil {
-		t.Fatalf("restore source before READY = %v, want none", got)
+	if got := gcRestoreSource(t, s, res.Sandbox.ID); got == nil || *got != gen.ID {
+		t.Fatalf("restore source at admission = %v, want %s", got, gen.ID)
 	}
 	job := gcClaimFor(t, s, "gc-worker", res.Sandbox.ID)
 	ready, err := s.TransitionSandboxJob(t.Context(), job.ID, "gc-worker", job.LeaseToken, db.TransitionParams{
@@ -93,11 +94,12 @@ func TestRestoreSourceRecordedOnProvision(t *testing.T) {
 }
 
 // TestRestoreSourceRecordedOnResumeElsewhere: a cross-node resume records its
-// job's source generation when it finalizes; a same-node resume records none.
+// source generation at admission and again when it finalizes; a same-node
+// resume records none.
 func TestRestoreSourceRecordedOnResumeElsewhere(t *testing.T) {
 	r, admitted, job := rsmAdmitted(t)
-	if got := gcRestoreSource(t, r.s, admitted.ID); got != nil {
-		t.Fatalf("restore source before finalize = %v", got)
+	if got := gcRestoreSource(t, r.s, admitted.ID); got == nil || *got != r.gen.ID {
+		t.Fatalf("restore source at admission = %v, want %s", got, r.gen.ID)
 	}
 	if _, err := r.s.FinalizeSandboxResume(t.Context(), job.ID, "rsm-worker", job.LeaseToken, db.FinalizeResumeParams{
 		Owner: r.own, SandboxID: admitted.ID, Generation: admitted.LifecycleGeneration, Version: admitted.Version,
@@ -680,19 +682,24 @@ func TestGCInFlightGenerationsIgnoresCompletedAndExpired(t *testing.T) {
 	}
 }
 
-// TestGCMigrationDownUp: the migration reverses and applies again.
+// TestGCMigrationDownUp: the GC migration (looked up by name, so later
+// migrations do not move it) reverses and applies again.
 func TestGCMigrationDownUp(t *testing.T) {
 	s, _ := genStore(t)
 	provider := phase1Provider(t, s)
-	latest := phase2LatestMigration(t)
-	if _, err := provider.DownTo(t.Context(), latest-1); err != nil {
+	version := hydrMigrationVersion(t, "_phase2_gc.sql")
+	column := `SELECT count(*) FROM information_schema.columns
+		WHERE table_schema = current_schema() AND column_name = 'restore_source_generation_id'`
+	if _, err := provider.DownTo(t.Context(), version-1); err != nil {
 		t.Fatalf("down: %v", err)
 	}
-	if n := count(t, s, `SELECT count(*) FROM information_schema.columns
-		WHERE table_schema = current_schema() AND column_name = 'restore_source_generation_id'`); n != 0 {
+	if n := count(t, s, column); n != 0 {
 		t.Fatal("restore_source_generation_id survived the down migration")
 	}
 	if _, err := provider.Up(t.Context()); err != nil {
 		t.Fatalf("up: %v", err)
+	}
+	if n := count(t, s, column); n != 1 {
+		t.Fatalf("restore_source_generation_id columns after up = %d, want 1", n)
 	}
 }

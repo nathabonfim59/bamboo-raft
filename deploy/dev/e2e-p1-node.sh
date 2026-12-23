@@ -61,7 +61,12 @@
 # helper always fails closed if forwarding is off and never changes sysctls.
 # Optional input: E2E_NODE_EXTRA_VARS_FILE=<absolute JSON file> adds role
 # variables (for example the object-store file settings and node capacity)
-# to the render; unset, the render is exactly the fixed one.
+# to the render; unset, the render is exactly the fixed one. When it sets
+# bbraft_node_server_tls true with bbraft_node_server_tls_ca_file, the
+# staging also installs that CA as <config>/server-ca.pem (0644), as the
+# role's files step would. When it sets bbraft_node_memory_snapshots_max above
+# 0, the exact credential boundary the helper proves holds CAP_IPC_LOCK too,
+# which the role's unit then adds for the memory helper.
 # Commands are timeout-bounded. Defaults: E2E_NODE_READY_TIMEOUT=300,
 # E2E_NODE_REGISTERED_TIMEOUT=120, E2E_NODE_STOP_TIMEOUT=120 (seconds).
 # Ansible: set E2E_NODE_ANSIBLE_PLAYBOOK to an existing ansible-playbook
@@ -427,6 +432,10 @@ with os.fdopen(fd, "wb") as f:
 	if [ -n "${E2E_NODE_EXTRA_VARS_FILE:-}" ]; then
 		[[ $E2E_NODE_EXTRA_VARS_FILE == /* ]] && [ -f "$E2E_NODE_EXTRA_VARS_FILE" ] && [ ! -L "$E2E_NODE_EXTRA_VARS_FILE" ] || { _e2e_node_error 'E2E_NODE_EXTRA_VARS_FILE must be an absolute regular file'; return 1; }
 		extra_vars=(-e "@$E2E_NODE_EXTRA_VARS_FILE")
+		_e2e_node_memory=$(python3 -I -c 'import json, sys
+with open(sys.argv[1], "rb") as f:
+    print(1 if int(json.load(f).get("bbraft_node_memory_snapshots_max", 0)) > 0 else 0)' "$E2E_NODE_EXTRA_VARS_FILE") ||
+			{ _e2e_node_error 'E2E_NODE_EXTRA_VARS_FILE: bbraft_node_memory_snapshots_max is not a byte count'; return 1; }
 	fi
 	ANSIBLE_CONFIG=$ansible/ansible.cfg ANSIBLE_ROLES_PATH=$ansible/roles \
 		"${ansible_cmd[@]}" -i "$ansible/roles/bbraft_node/tests/inventory.yml" "$play" -e "@$vars" ${extra_vars[@]+"${extra_vars[@]}"} >"$_e2e_node_evidence_dir/ansible-render.log" 2>&1 || { _e2e_node_error "role render failed; see $_e2e_node_evidence_dir/ansible-render.log"; return 1; }
@@ -438,9 +447,10 @@ _e2e_node_stage() {
 	_e2e_node_root 120 python3 -I - \
 		"$_e2e_node_stage_dir" "$_e2e_node_config_dir" "$_e2e_node_data_dir" \
 		"$_e2e_node_image_root" "$_e2e_node_binary_path" "$_e2e_node_unit_path" \
-		"$_e2e_node_rendered_unit" "$_e2e_node_input_binary" "$_e2e_node_input_token" "$_e2e_node_input_image" <<'PY'
+		"$_e2e_node_rendered_unit" "$_e2e_node_input_binary" "$_e2e_node_input_token" "$_e2e_node_input_image" \
+		"${E2E_NODE_EXTRA_VARS_FILE:-}" <<'PY'
 import hashlib, json, os, stat, sys
-stage, config, data, images, binary, unit, unit_src, binary_src, token_src, image_src = sys.argv[1:]
+stage, config, data, images, binary, unit, unit_src, binary_src, token_src, image_src, extra_vars = sys.argv[1:]
 state = stage + "/state"
 log_path = state + "/ownership.ndjson"
 expected_sha = hashlib.sha256()
@@ -514,6 +524,18 @@ if copy(binary_src, binary, 0o555) != expected_sha:
     raise RuntimeError("staged node checksum mismatch")
 mkdir(config, 0o750)
 copy(token_src, config + "/node.token", 0o600, 8192)
+# The role installs the server link CA (files.yml) from the controller path
+# bbraft_node_server_tls_ca_file to <config>/server-ca.pem, the path the unit
+# passes to -server.tls-ca-file. This helper stages files itself, so it does
+# the same when the extra variables turn TLS on with a CA, at the role's
+# default path only.
+extra = {}
+if extra_vars:
+    with open(extra_vars, "rb") as f:
+        extra = json.load(f)
+if extra.get("bbraft_node_server_tls") is True and extra.get("bbraft_node_server_tls_ca_file"):
+    assert "bbraft_node_server_tls_ca_path" not in extra, "the helper stages the CA only at the role's default path"
+    copy(extra["bbraft_node_server_tls_ca_file"], config + "/server-ca.pem", 0o644, 1024 * 1024)
 mkdir(data, 0o700)
 marker = data + "/.bbraft-node-data-v1"
 fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
@@ -621,6 +643,7 @@ e2e_node_start() {
 	_e2e_node_caller_home=$HOME
 	_e2e_node_started=0 _e2e_node_ready=0 _e2e_node_stopped=0 _e2e_node_stop_proven=0
 	_e2e_node_preflight_failed=0 _e2e_node_unit_owned=0 _e2e_node_cgroup_owned=0 _e2e_node_cgroup_ino=
+	_e2e_node_memory=0
 	export E2E_NODE_ID=$node_id E2E_NODE_IMAGE_ID=${image##*/}
 	export E2E_NODE_SSH_INGRESS_ADDR=$_E2E_NODE_HOST_ADDR E2E_NODE_SSH_INGRESS_IFACE=$_e2e_node_host_if
 	export E2E_NODE_HOST_VETH_ADDR=$_E2E_NODE_HOST_ADDR E2E_NODE_CLIENT_ADDR=$_E2E_NODE_CLIENT_ADDR E2E_NODE_CLIENT_NETNS=$_e2e_node_client_netns
@@ -684,11 +707,17 @@ PY
 	printf '%s|%s|%s|%s|%s\n' "$inv" "$pid" "$exe" "$ticks" "$link"
 }
 
+# _e2e_node_cap_mask prints the main process's exact capability mask: the
+# fixed one, plus CAP_IPC_LOCK (bit 14) when the render has memory snapshots.
+_e2e_node_cap_mask() {
+	printf '%016x\n' $((16#$_E2E_NODE_CAP_MASK | (_e2e_node_memory == 1 ? 1 << 14 : 0)))
+}
+
 _e2e_node_check_main_status() {
 	local pid=$1 status
 	status=$(_e2e_node_root 10 cat "/proc/$pid/status") || return 1
 	printf '%s\n' "$status" >"$_e2e_node_evidence_dir/main-status.txt"
-	python3 -I - "$_E2E_NODE_CAP_MASK" "$_e2e_node_evidence_dir/main-status.txt" <<'PY'
+	python3 -I - "$(_e2e_node_cap_mask)" "$_e2e_node_evidence_dir/main-status.txt" <<'PY'
 import sys
 want = sys.argv[1]
 with open(sys.argv[2], "rb") as f:
@@ -751,9 +780,9 @@ _e2e_node_check_boundary() {
 		-p ReadOnlyPaths -p ReadWritePaths -p KillMode -p UMask -p LimitCORE -p LimitNOFILE \
 		-p TasksMax -p TimeoutStopUSec -p NetworkNamespacePath) || return 1
 	printf '%s\n' "$show" >"$_e2e_node_evidence_dir/live-boundary.txt"
-	python3 -I - "$_e2e_node_unit_path" "$_e2e_node_data_dir" "/sys/fs/cgroup/system.slice/$_e2e_node_service.service" "$_e2e_node_evidence_dir/live-boundary.txt" <<'PY'
+	python3 -I - "$_e2e_node_unit_path" "$_e2e_node_data_dir" "/sys/fs/cgroup/system.slice/$_e2e_node_service.service" "$_e2e_node_evidence_dir/live-boundary.txt" "$_e2e_node_memory" <<'PY'
 import sys
-unit, data, cgroup, evidence = sys.argv[1:]
+unit, data, cgroup, evidence, memory = sys.argv[1:]
 with open(evidence, "rb") as f:
     lines_in = f.read().decode().splitlines()
 props = {}
@@ -782,7 +811,7 @@ exact = {"LoadState":"loaded", "FragmentPath":unit, "DropInPaths":"", "User":"",
  "NetworkNamespacePath":""}
 for key, want in exact.items():
     assert props.get(key, "") == want, (key, props.get(key), want)
-assert words("CapabilityBoundingSet") == {x.lower() for x in ["CAP_SYS_ADMIN","CAP_SYS_CHROOT","CAP_MKNOD","CAP_SETUID","CAP_SETGID","CAP_SETPCAP","CAP_CHOWN","CAP_FOWNER","CAP_DAC_OVERRIDE","CAP_KILL","CAP_SYS_PTRACE","CAP_NET_ADMIN"]}
+assert words("CapabilityBoundingSet") == {x.lower() for x in ["CAP_SYS_ADMIN","CAP_SYS_CHROOT","CAP_MKNOD","CAP_SETUID","CAP_SETGID","CAP_SETPCAP","CAP_CHOWN","CAP_FOWNER","CAP_DAC_OVERRIDE","CAP_KILL","CAP_SYS_PTRACE","CAP_NET_ADMIN"] + (["CAP_IPC_LOCK"] if memory == "1" else [])}
 assert lines("DeviceAllow") == {"/dev/kvm rwm","/dev/vhost-vsock rw","/dev/vhost-net rw","/dev/net/tun rw","/dev/null rwm","/dev/urandom rwm","/dev/vsock r","char-rtc r"}
 assert words("RestrictAddressFamilies") == {"af_unix","af_inet","af_inet6","af_netlink","af_vsock"}
 assert words("ReadOnlyPaths") == {"/sys/fs/cgroup"}
@@ -1104,7 +1133,14 @@ PY
 		[ "$ino" = "${_e2e_node_netns_ino:-}" ] || { _e2e_node_error 'client netns inode changed'; return 1; }
 		_e2e_node_netns_present=1
 		pids=$(_e2e_node_root 10 ip netns pids "$_e2e_node_client_netns") || return 1
-		[ -z "$pids" ] || { _e2e_node_error 'client netns still has processes'; return 1; }
+		if [ -n "$pids" ]; then
+			# Name them (pid, parent, age in seconds, command line cut short), so a
+			# leftover says which stage left it.
+			ps -o pid=,ppid=,etimes=,args= -p "$(printf '%s' "$pids" | tr -s ' \n' ',,' | sed 's/,$//')" 2>/dev/null |
+				cut -c1-200 | sed 's/^/client netns process: /' >&2 || true
+			_e2e_node_error 'client netns still has processes'
+			return 1
+		fi
 		client_links=$(_e2e_node_root 10 ip netns exec "$_e2e_node_client_netns" ip -j link show) || return 1
 		printf '%s\n' "$client_links" >"$_e2e_node_evidence_dir/client-current-links.json"
 		python3 -I - "$_e2e_node_evidence_dir/client-current-links.json" "${_e2e_node_client_if_index:-}" "$_e2e_node_client_if" <<'PY' || { _e2e_node_error 'client veth identity changed'; return 1; }

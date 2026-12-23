@@ -14,11 +14,16 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
 
+// The recovery job's outcome events. They are not the health events:
+// "sandbox.recovered" means a degraded sandbox became healthy again.
 const (
-	recoverResetTimeout       = 5 * time.Minute
-	eventSandboxRecovered     = "sandbox.recovered"
-	eventSandboxRecoverFailed = "sandbox.recover_failed"
-	recoverFailedEventData    = `{"code":"reset_failed"}`
+	eventRecoverReset       = "recover.reset"
+	eventRecoverResetFailed = "recover.reset_failed"
+)
+
+const (
+	recoverResetTimeout    = 5 * time.Minute
+	recoverFailedEventData = `{"code":"reset_failed"}`
 )
 
 // recoverSandbox power-cycles one unresponsive sandbox VM via ResetVM under
@@ -26,7 +31,7 @@ const (
 // the sandbox left ready-ish, was deleted, moved nodes or booted a newer
 // generation before the attempt runs, the job finishes without touching the
 // node. UNAVAILABLE retries with backoff up to the job's max attempts;
-// FAILED_PRECONDITION and other failures record sandbox.recover_failed with
+// FAILED_PRECONDITION and other failures record recover.reset_failed with
 // the fixed reset_failed code and finish without retrying.
 func (w *Worker) recoverSandbox(ctx context.Context, job db.Job, lease *Lease) error {
 	if job.SandboxID == nil || *job.SandboxID == "" {
@@ -78,6 +83,9 @@ func (w *Worker) recoverSandbox(ctx context.Context, job db.Job, lease *Lease) e
 	}
 	defer closer.Close()
 
+	// The boot whose runs the reset ends: the new VM's agent server may say
+	// hello before this job records the reset, and its runs must survive.
+	oldBoot, bootKnown := w.agentBootBefore(opCtx, owner, sandboxID)
 	resetCtx, resetCancel := context.WithTimeout(opCtx, recoverResetTimeout)
 	vm, err := client.ResetVM(resetCtx, &nodev1.ResetVMRequest{SandboxId: sbx.ID})
 	resetCancel()
@@ -96,7 +104,7 @@ func (w *Worker) recoverSandbox(ctx context.Context, job db.Job, lease *Lease) e
 		w.log.Warn("sandbox recover reset failed",
 			"sandbox", sbx.ID, "node", *sbx.NodeID, "reason", classify(err))
 		return w.recordRecoverOutcome(ctx, job, lease, owner, sandboxID, db.EventInput{
-			Type: eventSandboxRecoverFailed,
+			Type: eventRecoverResetFailed,
 			Data: recoverFailedEventData,
 		})
 	}
@@ -105,18 +113,40 @@ func (w *Worker) recoverSandbox(ctx context.Context, job db.Job, lease *Lease) e
 		w.log.Warn("sandbox recover returned non-ready VM",
 			"sandbox", sbx.ID, "node", *sbx.NodeID, "vm_state", vm.GetState().String())
 		return w.recordRecoverOutcome(ctx, job, lease, owner, sandboxID, db.EventInput{
-			Type: eventSandboxRecoverFailed,
+			Type: eventRecoverResetFailed,
 			Data: recoverFailedEventData,
 		})
 	}
 
+	// The reset ended the agent server's processes: the old boot's running
+	// prompt runs are interrupted and the sandbox is ready again, as after any
+	// boot.
+	if bootKnown {
+		w.agentsStopped(opCtx, owner, sandboxID, oldBoot, true)
+	}
+
+	// The reset emptied the guest's RAM: its environment goes back right away.
+	// The ingress stays open over a reset, so a login can come before the
+	// variables. No scrub is ever pending on a ready sandbox. What fails here is
+	// not retried, because a retry would reset the VM again: VM reconciliation
+	// sees that the environment is missing.
+	if _, err := w.restoreEnvironment(ctx, opCtx, guard, environmentBoot{
+		job: job, lease: lease, guard: guard, client: client, sbx: sbx, vm: vm,
+	}); err != nil {
+		w.log.Warn("environment not applied after a reset; reconciliation tries later",
+			"sandbox", sbx.ID, "node", *sbx.NodeID, "reason", classifyStart(err))
+	}
+
+	// A reset keeps the node's publications; publishing again is idempotent
+	// and repairs any that were never made.
+	w.republishRawPorts(opCtx, owner, sandboxID)
 	return w.recordRecoverOutcome(ctx, job, lease, owner, sandboxID, db.EventInput{
-		Type: eventSandboxRecovered,
+		Type: eventRecoverReset,
 	})
 }
 
 // recoverUnavailable retries a transient node/gateway failure with backoff,
-// and records sandbox.recover_failed when the final attempt is exhausted.
+// and records recover.reset_failed when the final attempt is exhausted.
 func (w *Worker) recoverUnavailable(ctx context.Context, job db.Job, lease *Lease, sbx db.Sandbox, reason string) error {
 	if job.Attempts < job.MaxAttempts {
 		return retry(reason, w.backoff(job.Attempts))
@@ -124,7 +154,7 @@ func (w *Worker) recoverUnavailable(ctx context.Context, job db.Job, lease *Leas
 	w.log.Warn("sandbox recover exhausted retries",
 		"sandbox", sbx.ID, "node", derefNode(sbx.NodeID), "reason", reason)
 	if evErr := w.recordRecoverOutcome(ctx, job, lease, sbx.OwnerID, sbx.ID, db.EventInput{
-		Type: eventSandboxRecoverFailed,
+		Type: eventRecoverResetFailed,
 		Data: recoverFailedEventData,
 	}); evErr != nil {
 		return evErr

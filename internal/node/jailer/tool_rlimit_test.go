@@ -64,7 +64,7 @@ func TestToolHelperRlimitsKeepGoRuntimeAlive(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = []string{jailerRlimitProbeEnv + "=1"}
+	cmd.Env = []string{jailerRlimitProbeEnv + "=1", jailerRaceEnv}
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)

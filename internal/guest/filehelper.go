@@ -88,6 +88,7 @@ const (
 	frameReady      byte = 10
 	frameListHeader byte = 11
 	frameListBatch  byte = 12
+	frameWalkBatch  byte = 13
 )
 
 // Helper operation names.
@@ -100,6 +101,11 @@ const (
 	helperOpMove    = "move"
 	helperOpChmod   = "chmod"
 	helperOpPutFile = "putfile"
+	helperOpSearch  = "search"
+	helperOpFind    = "find"
+	helperOpReplace = "replace"
+
+	helperOpEnvironment = "environment"
 )
 
 // errHelperProtocol marks a malformed helper exchange. Callers report it
@@ -143,6 +149,14 @@ type helperRequest struct {
 	Mode        uint32 `json:"mode,omitempty"`
 	Recursive   bool   `json:"recursive,omitempty"`
 	Overwrite   bool   `json:"overwrite,omitempty"`
+
+	// search, find and replace (search.go)
+	Pattern  string   `json:"pattern,omitempty"`
+	NewValue string   `json:"newValue,omitempty"`
+	Regex    bool     `json:"regex,omitempty"`
+	Paths    []string `json:"paths,omitempty"`
+
+	Environment *envHomeRequest `json:"environment,omitzero"`
 }
 
 // helperError is the child's operation error frame.
@@ -613,6 +627,12 @@ func FileHelperMain() int {
 	_ = syscall.Close(homeFD)
 	_ = syscall.Close(tmpFD)
 	if err != nil {
+		if res, ok := closedHomeResult(req, err); ok {
+			if err := writeHelperJSON(out, frameResult, res); err != nil {
+				return helperExit(err.Error())
+			}
+			return 0
+		}
 		// A root the sandbox user cannot open (for example a search-only
 		// 0111 directory) is a clean file-API argument/permission error, not
 		// an internal helper failure, and Exec is unaffected. Any other
@@ -708,8 +728,19 @@ func serveFileHelper(fs *fileServer, req helperRequest, in *bufio.Reader, out *b
 	case helperOpChmod:
 		info, err := fs.chmodFile(ctx, req.Path, req.Mode)
 		return sendHelperInfo(out, info, err)
+	case helperOpEnvironment:
+		if req.Environment == nil {
+			return fmt.Errorf("%w: environment operation without a request", errHelperProtocol)
+		}
+		res, err := fs.environment(ctx, *req.Environment)
+		if err != nil {
+			return sendHelperError(out, err)
+		}
+		return writeHelperJSON(out, frameResult, res)
 	case helperOpPutFile:
 		return serveHelperPutFile(fs, req, in, out)
+	case helperOpSearch, helperOpFind, helperOpReplace:
+		return serveHelperSearch(ctx, fs, req, out)
 	default:
 		return fmt.Errorf("%w: unknown op %q", errHelperProtocol, req.Op)
 	}

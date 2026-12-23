@@ -1,0 +1,5 @@
+# hand-written: a line over the limit is skipped, the next one is read.
+{"type":"step-start","sessionID":"ses_h2","part":{"id":"prt_s","sessionID":"ses_h2","messageID":"msg_h2","type":"step-start"}}
+#long-line 67108864
+{"type":"text","sessionID":"ses_h2","part":{"id":"prt_5","sessionID":"ses_h2","messageID":"msg_h2","type":"text","text":"After"}}
+{"type":"step-finish","sessionID":"ses_h2","part":{"id":"prt_f","sessionID":"ses_h2","messageID":"msg_h2","type":"step-finish","reason":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}

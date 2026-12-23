@@ -1,0 +1,76 @@
+#!/bin/sh
+# bbraft-agents: installs agent harnesses into the sandbox user's home.
+#
+#   bbraft-agents install <provider>
+#
+# runs the install script of <provider> (an alias or the canonical name: prime,
+# prime-agent, kimi, kimi-code, claude, claude-code, ...) from the agents directory, which installs the pinned
+# version of that harness under $HOME (so snapshots keep it), checks that it
+# runs and prints its version. The agent server runs it when a prompt names a
+# harness that is not installed. Exit status: 2 for a bad command line or an
+# unknown provider, 3 for a provider listed in BBRAFT_AGENTS_DENY (comma
+# separated; aliases and any case are understood), otherwise the install
+# script's.
+#
+# BBRAFT_AGENTS_DIR overrides the directory of the scripts (tests).
+set -eu
+
+dir=${BBRAFT_AGENTS_DIR:-/usr/local/share/bbraft/agents}
+
+usage() {
+	echo "usage: bbraft-agents install <provider>" >&2
+}
+
+if [ "$#" -ne 2 ] || [ "$1" != install ]; then
+	usage
+	exit 2
+fi
+
+provider=$2
+case $provider in
+'' | *[!a-z0-9-]* | -*)
+	echo "bbraft-agents: unknown provider" >&2
+	exit 2
+	;;
+esac
+
+# canon maps a provider alias to its canonical name.
+canon() {
+	case $1 in
+	claude-code) echo claude ;;
+	prime) echo prime-agent ;;
+	kimi-code) echo kimi ;;
+	agy) echo antigravity ;;
+	*) echo "$1" ;;
+	esac
+}
+
+want=$(canon "$provider")
+oldifs=$IFS
+IFS=,
+set -f
+for item in ${BBRAFT_AGENTS_DENY:-}; do
+	item=$(printf '%s' "$item" | tr 'A-Z' 'a-z' | tr -d ' \t')
+	if [ -n "$item" ] && [ "$(canon "$item")" = "$want" ]; then
+		echo "bbraft-agents: the $want harness is disabled in this sandbox" >&2
+		exit 3
+	fi
+done
+set +f
+IFS=$oldifs
+
+# script_of maps a canonical name to the name of its install script.
+script_of() {
+	case $1 in
+	prime-agent) echo prime ;;
+	*) echo "$1" ;;
+	esac
+}
+
+script=$dir/$(script_of "$want").sh
+if [ ! -f "$script" ]; then
+	echo "bbraft-agents: unknown provider $provider" >&2
+	exit 2
+fi
+
+exec sh "$script"

@@ -1,0 +1,15 @@
+{
+  "cpython-3.14.11-linux-aarch64-gnu": {
+    "name": "cpython",
+    "arch": { "family": "aarch64", "variant": null },
+    "os": "linux",
+    "libc": "gnu",
+    "major": 3,
+    "minor": 14,
+    "patch": 11,
+    "prerelease": "",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-aarch64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "sha256": "0d5e1d3b73331d78d11d2d8653f20fb6efb1ac2fac62845cd7fdd87dc2da2758",
+    "variant": null
+  }
+}

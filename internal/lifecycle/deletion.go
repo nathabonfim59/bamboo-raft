@@ -10,11 +10,13 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 )
 
-// deleteVM performs one accepted sandbox deletion. The deletion row is
-// already soft-deleted; this handler confirms ownership from the canonical
-// row, acquires the same per-sandbox guard provisioning uses (which drains
-// any in-flight boot and compensation), deletes the VM idempotently and only
-// then completes the deletion, releasing the reservation exactly once.
+// deleteVM starts one accepted sandbox deletion. The row is already
+// soft-deleted and the deletion's steps exist (db.AcceptSandboxDeletion); the
+// steps run in the deletion loop (deletion_steps.go). This job confirms the
+// payload against the canonical rows and runs the step of the sandbox's own
+// node once at once, so that the reservation comes back as soon as that node
+// proved its erase. Whatever it leaves open, the loop does: the job never
+// retries, so a node that is away for days costs no job attempts.
 func (w *Worker) deleteVM(ctx context.Context, job db.Job, lease *Lease) error {
 	if job.SandboxID == nil {
 		return permanent("missing sandbox id")
@@ -53,93 +55,31 @@ func (w *Worker) deleteVM(ctx context.Context, job db.Job, lease *Lease) error {
 	if op.ID != p.OperationID || op.TargetID != sandboxID || op.Kind != db.DeletionSandbox {
 		return permanent("job payload does not match deletion operation")
 	}
-
-	if _, err := w.store.BeginDeletionAttempt(ctx, owner, op.ID); err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			return nil // a duplicate attempt completed it first
-		}
-		return retry("begin deletion attempt failed", w.backoff(job.Attempts))
+	defer w.wakeDeletions() // the loop runs the other steps now
+	// The VM goes: its agent runs end now, before the records step erases
+	// them, so that nothing reads one as running meanwhile.
+	w.agentsStopped(ctx, owner, sandboxID, anyAgentBoot, false)
+	if p.NodeID == "" {
+		return nil // no node holds its reservation: the loop does the rest
 	}
-
-	guard, opCtx, stop, err := w.acquireGuarded(ctx, lease, owner, sandboxID)
+	// The key goes first: a node step waits in eraseOnNode while the memory
+	// step is open, so run that one here, before the node step, as the loop
+	// would.
+	if mem, err := w.store.ClaimDeletionStepByKey(ctx, w.workerID, w.deletionLease,
+		db.DeletionStepKey{OperationID: op.ID, Kind: db.StepMemory}); err == nil {
+		w.runDeletionStep(lease.Context(), mem)
+	}
+	st, err := w.store.ClaimDeletionStepByKey(ctx, w.workerID, w.deletionLease,
+		db.DeletionStepKey{OperationID: op.ID, Kind: db.StepNode, Target: p.NodeID})
 	if err != nil {
-		if lease.Lost() || ctx.Err() != nil {
-			return nil
-		}
-		return retry("sandbox guard unavailable", w.backoff(job.Attempts))
+		return nil // done, held by the loop, or the claim failed: the loop has it
 	}
-	defer func() {
-		stop()
-		guard.Release(ctx)
-	}()
-
-	// Re-read everything under the guard. The guard serializes our own
-	// provisioning/deletion operations, but it is NOT proof that a node-side
-	// boot stopped: a cancelled CreateVM may still be running remotely.
-	// DeleteVM's frozen contract is the fence that aborts and joins every
-	// earlier CreateVM for this id before it returns.
-	sbx, err = w.store.SandboxAny(ctx, owner, sandboxID)
-	if errors.Is(err, db.ErrNotFound) {
-		return permanent("sandbox missing")
-	}
-	if err != nil {
-		return retry("sandbox read failed", w.backoff(job.Attempts))
-	}
-	if sbx.DeletedAt == nil {
-		return permanent("deletion not accepted")
-	}
-	op, err = w.store.ActiveSandboxDeletion(ctx, owner, sandboxID)
-	if errors.Is(err, db.ErrNotFound) {
-		return w.completedDeletion(ctx, owner, p.OperationID, sandboxID)
-	}
-	if err != nil {
-		return retry("deletion operation read failed", w.backoff(job.Attempts))
-	}
-	if op.ID != p.OperationID {
-		return permanent("job payload does not match deletion operation")
-	}
-
-	if err := w.deleteVMOnNode(opCtx, derefNode(sbx.NodeID), sbx.ID); err != nil {
-		if guard.Err() != nil {
-			return retry("sandbox guard lost", w.backoff(job.Attempts))
-		}
-		if lease.Lost() || ctx.Err() != nil {
-			return nil
-		}
-		return retry(classify(err), w.backoff(job.Attempts))
-	}
-	// The node answered, but the guard or claim may have vanished while the
-	// cleanup ran. A vanished guard makes the answer unconfirmed: do not
-	// complete or release here; redelivery/reconciliation retries.
-	if guard.Err() != nil {
-		return retry("sandbox guard lost", w.backoff(job.Attempts))
-	}
-	if lease.Lost() {
-		return nil
-	}
-	if ctx.Err() != nil || opCtx.Err() != nil {
-		return retry("worker shutdown", 0)
-	}
-
-	_, err = w.store.CompleteDeletion(ctx, owner, op.ID)
-	if errors.Is(err, db.ErrNotFound) {
-		return permanent("deletion operation missing")
-	}
-	if errors.Is(err, db.ErrConflict) {
-		return retry("deletion completion conflict", w.backoff(job.Attempts))
-	}
-	if err != nil {
-		return retry("deletion completion failed", w.backoff(job.Attempts))
-	}
-	// CompleteDeletion zeroed the reservation only after the node confirmed
-	// the VM is gone; that is the second confirmed outcome that may release
-	// a restore pin.
-	w.releaseSnapshotPin(ctx, owner, sandboxID)
+	w.runDeletionStep(lease.Context(), st)
 	return nil
 }
 
-// completedDeletion treats a delivery of an already completed operation as
-// success. A missing operation id is a tampered or orphaned job.
+// completedDeletion treats a delivery of an operation that is no longer
+// active as success. A missing operation id is a tampered or orphaned job.
 func (w *Worker) completedDeletion(ctx context.Context, owner uuid.UUID, opID, sandboxID string) error {
 	op, err := w.store.DeletionOperation(ctx, owner, opID)
 	if errors.Is(err, db.ErrNotFound) {
@@ -151,8 +91,5 @@ func (w *Worker) completedDeletion(ctx context.Context, owner uuid.UUID, opID, s
 	if op.TargetID != sandboxID || op.Kind != db.DeletionSandbox {
 		return permanent("job payload does not match deletion operation")
 	}
-	if op.Status != db.DeletionCompleted {
-		return retry("deletion operation reordered", w.backoff(1))
-	}
-	return nil
+	return nil // completed, or reordered: then the loop runs its steps
 }

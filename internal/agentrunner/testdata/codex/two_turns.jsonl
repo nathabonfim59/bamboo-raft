@@ -1,0 +1,17 @@
+# hand-written: two turns of one conversation in one process (turn/start ids 3 and 4).
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_2","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_a","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_2","turn":{"id":"turn_a","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_a","clientId":null,"content":[{"type":"text","text":"first","text_elements":[]}]},"threadId":"thr_2","turnId":"turn_a"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_a","text":""},"threadId":"thr_2","turnId":"turn_a"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_2","turnId":"turn_a","itemId":"msg_a","delta":"One"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_a","text":"One"},"threadId":"thr_2","turnId":"turn_a"}}
+{"method":"turn/completed","params":{"threadId":"thr_2","turn":{"id":"turn_a","items":[],"status":"completed","error":null}}}
+{"id":4,"result":{"turn":{"id":"turn_b","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_2","turn":{"id":"turn_b","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_b","clientId":null,"content":[{"type":"text","text":"second","text_elements":[]}]},"threadId":"thr_2","turnId":"turn_b"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_b","text":""},"threadId":"thr_2","turnId":"turn_b"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_2","turnId":"turn_b","itemId":"msg_b","delta":"Two"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_b","text":"Two"},"threadId":"thr_2","turnId":"turn_b"}}
+{"method":"turn/completed","params":{"threadId":"thr_2","turn":{"id":"turn_b","items":[],"status":"completed","error":null}}}

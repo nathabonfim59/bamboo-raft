@@ -92,6 +92,7 @@ func TestPhaseExitCompiledCLI(t *testing.T) {
 	// Gate before any build: no database means a skip, and REQUIRE_ALL means a
 	// failure. The v1 API document is loaded before any process starts.
 	dbtest.PoolConfig(t)
+	t.Parallel() // mostly waits for its child processes
 	v1, extension := daemonProcessValidators(t)
 	root := compat.Root(t)
 
@@ -120,6 +121,7 @@ func TestPhaseExitCompiledCLI(t *testing.T) {
 	f.waitNodeFresh(t, time.Time{})
 
 	cli := e2eNewCLI(t, cliBinary, apiProxy.url(), f.secrets, signedProxy)
+	cli.daemons = f
 	h := &phaseExitHarness{
 		fixture:     f,
 		node:        node,
@@ -611,9 +613,11 @@ func (h *phaseExitHarness) delete(t *testing.T, id string) {
 	if err != nil || row.DeletedAt == nil {
 		t.Fatal("deleted sandbox row is still live")
 	}
+	// Released (the VM and disk erased, the reservation back); completed
+	// comes a collector grace later.
 	operation, err := h.fixture.inspection.DeletionOperation(t.Context(), h.fixture.ownerID, operationID)
-	if err != nil || operation.Status != db.DeletionCompleted {
-		t.Fatal("deletion operation row is not completed")
+	if err != nil || operation.ReleasedAt == nil {
+		t.Fatal("deletion operation row is not released")
 	}
 	h.fixture.waitFor(t, 10*time.Second, "vm directory removed", func() bool {
 		_, err := os.Stat(filepath.Join(h.fixture.nodeRoot, "vms", id))
@@ -727,7 +731,7 @@ func (h *phaseExitHarness) validateWire(t *testing.T) {
 		"command", "commandStatus", "attachCommand", "stopCommand",
 		"createFolder", "writeFile", "readFile", "getFileInfo", "listFiles",
 		"setFilePermissions", "moveFile", "deleteFile", "createDownloadUrl",
-		"bbraftDownloadReceiver",
+		"bbraftDownloadReceiver", "bbraftGetDeletionSteps",
 	} {
 		if h.apiProxy.count(op) == 0 && h.signedProxy.count(op) == 0 {
 			t.Errorf("phase-exit flow never exercised %s", op)

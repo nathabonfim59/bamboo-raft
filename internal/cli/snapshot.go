@@ -69,6 +69,7 @@ func newSnapshotCommand(a *App) *cobra.Command {
 		newSnapshotShareCommand(a),
 		newSnapshotSharesCommand(a),
 		newSnapshotUnshareCommand(a),
+		newSnapshotDeleteCommand(a),
 	)
 	return cmd
 }

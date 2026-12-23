@@ -1,4 +1,5 @@
-# Collections the roles use. Install into ./.collections (gitignored):
+# Collections the roles use. Install into ./.collections (gitignored)
+# with `make configure` in the repository root, or:
 #   ansible-galaxy collection install -r requirements.yml
 collections:
   - name: ansible.posix       # mount

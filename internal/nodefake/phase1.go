@@ -63,7 +63,7 @@ func (n *Node) StopVM(_ context.Context, req *nodev1.StopVMRequest) (*nodev1.VM,
 	}
 	switch vm.State {
 	case nodev1.VMState_VM_STATE_STOPPED:
-		out := cloneVM(vm)
+		out := n.viewLocked(vm)
 		n.mu.Unlock()
 		return out, nil
 	case nodev1.VMState_VM_STATE_BOOTING:
@@ -74,8 +74,10 @@ func (n *Node) StopVM(_ context.Context, req *nodev1.StopVMRequest) (*nodev1.VM,
 		return n.waitState(id, vm, nodev1.VMState_VM_STATE_STOPPED)
 	}
 	vm.State = nodev1.VMState_VM_STATE_STOPPING
+	n.endCommandsLocked(id, nodev1.CommandStatus_COMMAND_STATUS_STOPPED, true)
 	n.mu.Unlock()
 
+	n.endPhase3(id, true)
 	n.killProcs(id, true)
 
 	n.mu.Lock()
@@ -83,9 +85,13 @@ func (n *Node) StopVM(_ context.Context, req *nodev1.StopVMRequest) (*nodev1.VM,
 	if n.vms[id] != vm {
 		return nil, status.Errorf(codes.Aborted, "sandbox %s was deleted while stopping", id)
 	}
+	n.refreshLocked(vm)
+	n.pauseLazyLocked(id, time.Now())
 	vm.State = nodev1.VMState_VM_STATE_STOPPED
 	vm.Error = ""
-	return cloneVM(vm), nil
+	n.endRAMLocked(id)
+	delete(n.held, id)
+	return n.viewLocked(vm), nil
 }
 
 // waitState polls until vm reaches want (or is replaced or deleted).
@@ -93,13 +99,16 @@ func (n *Node) waitState(id string, vm *nodev1.VM, want nodev1.VMState) (*nodev1
 	for {
 		n.mu.Lock()
 		current := n.vms[id] == vm
-		out := cloneVM(vm)
+		out := n.viewLocked(vm)
 		n.mu.Unlock()
 		if !current {
 			return nil, status.Errorf(codes.Aborted, "sandbox %s was deleted", id)
 		}
 		if out.State == want {
 			return out, nil
+		}
+		if out.State == nodev1.VMState_VM_STATE_FAILED { // CrashNode
+			return nil, status.Errorf(codes.Unavailable, "sandbox %s failed: %s", id, out.Error)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -129,6 +138,16 @@ func (n *Node) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nodev1
 			return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s failed; stop it first", id)
 		}
 		// STOPPED
+		if n.pool[id] && !n.DisablePhase5 && req.GetHostname() != "" {
+			n.mu.Unlock()
+			return nil, status.Error(codes.InvalidArgument, "a pool VM gets its hostname through AssignVM")
+		}
+		if m := req.GetMemory(); m != nil && !n.DisablePhase5 {
+			if err := checkMemoryKey(m); err != nil {
+				n.mu.Unlock()
+				return nil, err
+			}
+		}
 		res := vm.GetResources()
 		if r := req.GetResources(); r != nil {
 			if r.GetDiskGib() < res.GetDiskGib() {
@@ -141,9 +160,19 @@ func (n *Node) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nodev1
 			n.mu.Unlock()
 			return nil, status.Error(codes.ResourceExhausted, "no room for this VM")
 		}
+		// Single use: from here on the snapshot is gone, whatever happens.
+		resume, refused := n.takeMemoryLocked(id, req.GetMemory(), res)
+		if req.GetMemory() != nil && !n.DisablePhase5 {
+			n.refused[id] = refused
+		}
 		vm.Resources = res
 		vm.State = nodev1.VMState_VM_STATE_BOOTING
+		vm.FencedAtUnixMs = 0
 		n.env[id] = maps.Clone(req.GetEnv())
+		delete(n.held, id)
+		if (req.GetHoldIngress() || n.pool[id] && !n.DisablePhase5) && !n.DisablePhase4 {
+			n.held[id] = true
+		}
 		bctx, cancel := context.WithCancel(context.Background())
 		bt := &booting{cancel: cancel, done: make(chan struct{})}
 		n.boots[id] = bt
@@ -152,8 +181,17 @@ func (n *Node) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nodev1
 		go func() {
 			defer close(bt.done)
 			defer cancel()
+			fellBack := ""
+			if resume {
+				// A memory resume skips the boot, unless its load fails.
+				if fellBack = n.loadMemory(id); fellBack != "" {
+					resume = false
+				}
+			} else {
+				n.killProcs(id, true) // what an erased snapshot still held
+			}
 			var err error
-			if n.BootDelay > 0 {
+			if n.BootDelay > 0 && !resume {
 				select {
 				case <-time.After(n.BootDelay):
 				case <-bctx.Done():
@@ -166,14 +204,27 @@ func (n *Node) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nodev1
 			if n.vms[id] != vm {
 				return
 			}
+			if fellBack != "" {
+				n.refused[id] = fellBack
+			}
 			if err != nil {
 				vm.State = nodev1.VMState_VM_STATE_FAILED
 				vm.Error = err.Error()
 				return
 			}
-			n.markLostLocked(id)
+			if !n.DisablePhase5 {
+				n.restored[id] = nodev1.RestoredFrom_RESTORED_FROM_DISK
+				if resume {
+					n.restored[id] = nodev1.RestoredFrom_RESTORED_FROM_MEMORY
+				}
+			}
+			if !resume {
+				n.markLostLocked(id)
+			}
 			vm.State = nodev1.VMState_VM_STATE_READY
-			vm.StartedAtUnixMs = time.Now().UnixMilli()
+			now := time.Now()
+			vm.StartedAtUnixMs = now.UnixMilli()
+			n.startLazyLocked(id, now)
 		}()
 		return n.waitReady(ctx, vm)
 	}
@@ -210,7 +261,8 @@ func (n *Node) markLostLocked(id string) {
 // --- Detached processes --------------------------------------------------------
 
 // commandEnv is Exec's environment: the fake's base variables, then the VM's
-// env, then the call's.
+// environment (ApplyEnvironment), then its env (CreateVM, StartVM), then the
+// call's.
 func (n *Node) commandEnv(dir, id string, extra map[string]string) []string {
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
@@ -219,11 +271,12 @@ func (n *Node) commandEnv(dir, id string, extra map[string]string) []string {
 		"LANG=C.UTF-8",
 	}
 	n.mu.Lock()
-	merged := maps.Clone(n.env[id])
-	n.mu.Unlock()
-	if merged == nil {
-		merged = map[string]string{}
+	merged := map[string]string{}
+	if e := n.environs[id]; e != nil && e.revision != 0 {
+		maps.Copy(merged, e.req.GetEnv())
 	}
+	maps.Copy(merged, n.env[id])
+	n.mu.Unlock()
 	maps.Copy(merged, extra)
 	for _, k := range slices.Sorted(maps.Keys(merged)) {
 		env = append(env, k+"="+merged[k])
@@ -245,7 +298,17 @@ func (n *Node) StartProcess(_ context.Context, req *nodev1.StartProcessRequest) 
 	if pid == 0 {
 		return nil, status.Error(codes.InvalidArgument, "process_id must be at least 1")
 	}
+	capture, err := n.wantsCapture(req.GetCommandId(), req.GetCapture())
+	if err != nil {
+		return nil, err
+	}
 	n.mu.Lock()
+	if capture {
+		if err := n.checkRepeatLocked(req); err != nil {
+			n.mu.Unlock()
+			return nil, err
+		}
+	}
 	if p, ok := n.procs[id][pid]; ok {
 		out := cloneProcess(p.rec)
 		n.mu.Unlock()
@@ -306,9 +369,32 @@ func (n *Node) StartProcess(_ context.Context, req *nodev1.StartProcessRequest) 
 		cmd.Wait()
 		return n.processOf(id, other.rec.ProcessId)
 	}
+	var j *journal
+	if capture {
+		// A process with this id may have started and been journaled since
+		// the first check; the id is then taken.
+		if j, err = n.newJournalLocked(id, req.GetCommandId(), pid, req.GetCommand(), req.GetCapture().GetMaxStreamBytes()); err == nil {
+			j.started = start.UnixMilli()
+		}
+	}
+	if err == nil {
+		err = n.startableLocked(id)
+	}
+	if err != nil {
+		if j != nil {
+			n.dropJournalLocked(j)
+		}
+		n.mu.Unlock()
+		killGroup(int32(cmd.Process.Pid))
+		cmd.Wait()
+		return nil, err
+	}
 	n.procs[id][pid] = p
 	out := cloneProcess(p.rec)
 	n.mu.Unlock()
+	if j != nil {
+		go n.follow(j, p)
+	}
 
 	go func() {
 		cmd.Wait()
@@ -432,7 +518,7 @@ func (n *Node) AttachProcess(req *nodev1.AttachProcessRequest, stream grpc.Serve
 		return err
 	}
 	n.mu.Lock()
-	done := n.procs[id][pid].done
+	done, life := n.procs[id][pid].done, n.life
 	n.mu.Unlock()
 	outRel, errRel := logNames(pid)
 	pump := func(rel string, off *int64, wrap func(*nodev1.ProcessEvent_Chunk) *nodev1.ProcessEvent) error {
@@ -476,13 +562,15 @@ func (n *Node) AttachProcess(req *nodev1.AttachProcessRequest, stream grpc.Serve
 		select {
 		case <-tick.C:
 		case <-done:
+		case <-life.Done():
+			return causeStatus(life)
 		case <-stream.Context().Done():
 			return status.FromContextError(stream.Context().Err()).Err()
 		}
 	}
 }
 
-func (n *Node) KillProcess(_ context.Context, req *nodev1.KillProcessRequest) (*nodev1.KillProcessResponse, error) {
+func (n *Node) KillProcess(ctx context.Context, req *nodev1.KillProcessRequest) (*nodev1.KillProcessResponse, error) {
 	id, pid := req.GetSandboxId(), req.GetProcessId()
 	if _, err := n.processVM(id, pid); err != nil {
 		return nil, err
@@ -492,20 +580,41 @@ func (n *Node) KillProcess(_ context.Context, req *nodev1.KillProcessRequest) (*
 	running := p.rec.State == nodev1.ProcessState_PROCESS_STATE_RUNNING
 	n.mu.Unlock()
 	if running {
-		syscall.Kill(-p.cmd.Process.Pid, syscall.SIGTERM)
-		grace := time.Duration(cmp.Or(req.GetGraceSeconds(), 5)) * time.Second
-		select {
-		case <-p.done:
-		case <-time.After(grace):
-			syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
-			<-p.done
+		// The group, not only its first process: a member may ignore TERM, or
+		// need a moment longer.
+		pgid := p.cmd.Process.Pid
+		syscall.Kill(-pgid, syscall.SIGTERM)
+		gone := groupGone(ctx, pgid, time.Duration(cmp.Or(req.GetGraceSeconds(), 5))*time.Second)
+		if !gone && ctx.Err() == nil {
+			syscall.Kill(-pgid, syscall.SIGKILL)
+			gone = groupGone(ctx, pgid, 10*time.Second)
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		if !gone {
+			return nil, status.Errorf(codes.Internal, "kill process %d: its group is still there", pid)
+		}
+		<-p.done // its first process was collected, so this follows at once
 	}
 	rec, err := n.processOf(id, pid)
 	if err != nil {
 		return nil, err
 	}
 	return &nodev1.KillProcessResponse{Process: rec, Signaled: running}, nil
+}
+
+// groupGone waits until the process group has no member left, dead ones that
+// nobody collected yet included. It gives up after d or when ctx ends.
+func groupGone(ctx context.Context, pgid int, d time.Duration) bool {
+	for deadline := time.Now().Add(d); ; time.Sleep(5 * time.Millisecond) {
+		if errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
+			return true
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return false
+		}
+	}
 }
 
 func cloneProcess(p *nodev1.Process) *nodev1.Process {

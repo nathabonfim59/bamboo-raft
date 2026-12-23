@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"os"
 	"slices"
@@ -82,6 +84,22 @@ func newSSHTestNetwork() *sshTestNetwork {
 	}
 }
 
+// IngressHeld is false: this fake holds nothing.
+func (n *sshTestNetwork) IngressHeld(string) bool { return false }
+
+// OpenIngress changes nothing: this fake holds nothing.
+func (n *sshTestNetwork) OpenIngress(context.Context, string) error { return nil }
+
+// Leftovers counts an allocation the test network still holds.
+func (n *sshTestNetwork) Leftovers(_ context.Context, sandboxID string) (int, error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.allocated[sandboxID] {
+		return 1, nil
+	}
+	return 0, nil
+}
+
 // allow publishes one endpoint for id, as a completed Setup would.
 func (n *sshTestNetwork) allow(id string, endpoint netip.AddrPort) {
 	n.mu.Lock()
@@ -90,7 +108,7 @@ func (n *sshTestNetwork) allow(id string, endpoint netip.AddrPort) {
 	n.mu.Unlock()
 }
 
-func (n *sshTestNetwork) Setup(_ context.Context, id string) (*nodenet.Lease, error) {
+func (n *sshTestNetwork) Setup(_ context.Context, id string, _ bool) (*nodenet.Lease, error) {
 	n.mu.Lock()
 	n.next++
 	// The gateway is the first host address; guests start at .2 so the fake
@@ -160,6 +178,10 @@ func (n *sshTestNetwork) SSHEndpoint(id string) (netip.AddrPort, bool) {
 	return endpoint, ok
 }
 
+func (n *sshTestNetwork) DialGuest(context.Context, string, uint32) (net.Conn, error) {
+	return nil, errors.New("ssh test network: guest dialing is not staged")
+}
+
 func (n *sshTestNetwork) Allocations() []nodenet.Allocation {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -197,7 +219,7 @@ func (n *sshTestNetwork) Reconcile(_ context.Context, live []string) (nodenet.Re
 // QEMU NIC contract, not only this package's endpoint read.
 func TestSSHTestNetworkLeaseIsLaunchReady(t *testing.T) {
 	n := newSSHTestNetwork()
-	lease, err := n.Setup(t.Context(), ids.Sandbox())
+	lease, err := n.Setup(t.Context(), ids.Sandbox(), false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}

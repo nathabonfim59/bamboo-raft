@@ -147,6 +147,13 @@
         fail_msg: "the unit does not carry the exact internal/server/config flag names and defaults"
         quiet: true
 
+    - name: Rebalancing is rendered only when opted in
+      ansible.builtin.assert:
+        that:
+          - "('-lifecycle.rebalance' in bbraft_server_unit_content) == (bbraft_server_lifecycle_rebalance | default(false) | bool)"
+        fail_msg: "-lifecycle.rebalance must be present exactly when bbraft_server_lifecycle_rebalance is true"
+        quiet: true
+
     - name: Optional public URL and gateway client flags stay omitted by default
       ansible.builtin.assert:
         that:
@@ -385,7 +392,26 @@
       vars:
         bbraft_server_lifecycle_content: "{{ bbraft_server_lifecycle_unit.content | b64decode }}"
 
-    # TLS pairs are optional; when set, every pair becomes two flags.
+    # TLS pairs are optional; when set, every pair becomes two flags. The node
+    # pair also gets stat checks, so the test creates it with the documented
+    # owner and a private key mode; the operator provides the real files.
+    - name: Create the node link TLS fixture directory
+      ansible.builtin.file:
+        path: "{{ bbraft_server_test_root.path }}/tls"
+        state: directory
+        mode: "0755"
+
+    - name: Create the node link TLS fixture pair
+      ansible.builtin.copy:
+        dest: "{{ bbraft_server_test_root.path }}/tls/{{ item.name }}"
+        content: "placeholder {{ item.name }}; never loaded by the role tests\n"
+        owner: "{{ bbraft_server_file_owner }}"
+        group: "{{ bbraft_server_file_group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { name: node.crt, mode: "0644" }
+        - { name: node.key, mode: "0640" }
+
     - name: Render with all three TLS pairs
       ansible.builtin.set_fact:
         bbraft_server_roles: all
@@ -393,8 +419,8 @@
         bbraft_server_node_tokens: "{{ bbraft_server_saved_node_tokens }}"
         bbraft_server_tls_cert_file: /etc/ssl/bbraft/server.crt
         bbraft_server_tls_key_file: /etc/ssl/bbraft/server.key
-        bbraft_server_node_tls_cert_file: /etc/ssl/bbraft/node.crt
-        bbraft_server_node_tls_key_file: /etc/ssl/bbraft/node.key
+        bbraft_server_node_tls_cert_file: "{{ bbraft_server_test_root.path }}/tls/node.crt"
+        bbraft_server_node_tls_key_file: "{{ bbraft_server_test_root.path }}/tls/node.key"
         bbraft_server_gateway_tls_cert_file: /etc/ssl/bbraft/gateway.crt
         bbraft_server_gateway_tls_key_file: /etc/ssl/bbraft/gateway.key
       no_log: true
@@ -409,19 +435,80 @@
         src: "{{ bbraft_server_unit_path }}"
       register: bbraft_server_tls_unit
 
-    - name: Every TLS pair is passed as two flags
+    - name: Every TLS pair is passed as its exact quoted flag
       ansible.builtin.assert:
         that:
-          - "'-server.tls-cert-file' in bbraft_server_tls_content"
-          - "'-server.tls-key-file' in bbraft_server_tls_content"
-          - "'-node.tls-cert-file' in bbraft_server_tls_content"
-          - "'-node.tls-key-file' in bbraft_server_tls_content"
-          - "'-node.gateway-tls-cert-file' in bbraft_server_tls_content"
-          - "'-node.gateway-tls-key-file' in bbraft_server_tls_content"
-        fail_msg: "a configured TLS pair did not reach the unit"
+          - item in bbraft_server_tls_content
+        fail_msg: "the unit does not carry the exact flag {{ item }}"
         quiet: true
+      loop: "{{ bbraft_server_tls_expected }}"
       vars:
         bbraft_server_tls_content: "{{ bbraft_server_tls_unit.content | b64decode }}"
+        bbraft_server_tls_expected:
+          - '-server.tls-cert-file "{{ bbraft_server_tls_cert_file }}"'
+          - '-server.tls-key-file "{{ bbraft_server_tls_key_file }}"'
+          - '-node.tls-cert-file "{{ bbraft_server_node_tls_cert_file }}"'
+          - '-node.tls-key-file "{{ bbraft_server_node_tls_key_file }}"'
+          - '-node.gateway-tls-cert-file "{{ bbraft_server_gateway_tls_cert_file }}"'
+          - '-node.gateway-tls-key-file "{{ bbraft_server_gateway_tls_key_file }}"'
+
+    # The node link flags are paths, and systemd must not ignore any of them;
+    # the same check covers the object-store unit above.
+    - name: Verify the TLS unit with systemd-analyze
+      ansible.builtin.command:
+        argv: [systemd-analyze, verify, "{{ bbraft_server_unit_path }}"]
+      register: bbraft_server_tls_verify
+      changed_when: false
+      failed_when: false
+      when: bbraft_server_verify_unit | bool
+
+    - name: The TLS unit has no settings systemd ignored
+      ansible.builtin.assert:
+        that:
+          - bbraft_server_tls_verify.rc == 0
+          - "'ignoring' not in bbraft_server_tls_verify_output"
+          - "'not valid' not in bbraft_server_tls_verify_output"
+          - "'not absolute' not in bbraft_server_tls_verify_output"
+        fail_msg: >-
+          systemd-analyze verify ignored a TLS unit setting; the TLS listener
+          would start without its certificate. Output:
+          {{ bbraft_server_tls_verify.stdout ~ bbraft_server_tls_verify.stderr }}
+        quiet: true
+      vars:
+        bbraft_server_tls_verify_output: "{{ (bbraft_server_tls_verify.stdout ~ '\n' ~ bbraft_server_tls_verify.stderr) | lower }}"
+      when: bbraft_server_verify_unit | bool
+
+    # The mode check must actually bite: a world-readable key is refused
+    # before the unit is rendered.
+    - name: Widen the node link TLS key
+      ansible.builtin.file:
+        path: "{{ bbraft_server_node_tls_key_file }}"
+        mode: "0644"
+
+    - name: Render with a world-readable node link TLS key
+      block:
+        - name: Render the unit with a world-readable key
+          ansible.builtin.include_role:
+            name: bbraft_server
+            tasks_from: files
+
+        - name: Fail when a world-readable key was accepted
+          ansible.builtin.fail:
+            msg: "the role rendered a unit around a world-readable node link key"
+      rescue:
+        - name: The role refused at the node link TLS key check
+          ansible.builtin.assert:
+            that:
+              - (ansible_failed_result.msg | default('')) is search('must be 0640 or stricter')
+            fail_msg: >-
+              the render failed for another reason:
+              {{ ansible_failed_result.msg | default('no message') }}
+            quiet: true
+
+    - name: Restore the private key mode
+      ansible.builtin.file:
+        path: "{{ bbraft_server_node_tls_key_file }}"
+        mode: "0640"
 
     # tailscaled sets up its addresses after network-online.target, so a
     # listener on a tailnet address starts after it and waits for the address.

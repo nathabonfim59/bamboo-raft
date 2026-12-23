@@ -25,6 +25,10 @@ type restoreStoreFake struct {
 	created []db.CreateSandboxParams
 }
 
+func (s *restoreStoreFake) StartNeedsEnvironment(context.Context, db.StartRequest) (bool, error) {
+	return false, nil
+}
+
 func (s *restoreStoreFake) NodesWithCapacity(context.Context, db.Resources, time.Duration) ([]db.Node, error) {
 	return nil, errors.New("restore must not list fresh nodes")
 }

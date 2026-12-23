@@ -4,11 +4,12 @@ import (
 	"cmp"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"errors"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
+	"github.com/nathabonfim59/bamboo-raft/internal/auth"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
 
@@ -34,20 +35,35 @@ const commandNDJSONMediaType = "application/x-ndjson"
 // The node enforces the requested timeout. The local watchdog fires only after
 // the timeout plus a small grace, so a healthy node's timeout exit frame always
 // wins; a hung node still leaves one terminal timed-out frame.
-func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, client nodev1.NodeClient, execRequest *nodev1.ExecRequest) {
+//
+// The request's API key is read again while the stream runs
+// ([auth.WatchKey]). Once it is revoked or expires the Exec RPC is
+// canceled, which ends the command as a caller that left would, and the
+// stream ends with an api_key_revoked or api_key_expired error frame.
+func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, client nodev1.NodeClient, execRequest *nodev1.ExecRequest, run *commandRun) {
 	ctx, cancel := h.executionContext(r, execRequest)
 	defer cancel()
+	ctx, stopKeyWatch := auth.WatchKey(ctx)
+	defer stopKeyWatch()
+	var counts commandOutputCounts
+	startedAt := time.Now().UTC()
 	events, err := client.Exec(ctx, execRequest)
 	if err != nil {
-		h.writeNodeError(w, r, err)
+		h.execStartFailed(w, r, run, err)
 		return
 	}
 	first, err := events.Recv()
 	if err != nil {
 		if r.Context().Err() != nil {
+			run.callerGone(r.Context(), counts)
 			return
 		}
-		h.writeNodeError(w, r, err)
+		if keyErr := auth.KeyEnded(ctx); keyErr != nil {
+			run.callerGone(r.Context(), counts)
+			apierr.WriteError(w, r, auth.KeyEndedError(keyErr, false))
+			return
+		}
+		h.execStartFailed(w, r, run, err)
 		return
 	}
 	if first.GetStarted() == nil {
@@ -57,9 +73,11 @@ func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, cl
 
 	w.Header().Set("Content-Type", commandNDJSONMediaType)
 	encoder := jsontext.NewEncoder(w)
-	controller := http.NewResponseController(w)
-	if err := writeCommandFrame(encoder, controller, CommandStreamFrame{Type: CommandFrameStarted}); err != nil {
+	controller := &frameControl{controller: http.NewResponseController(w), timeout: h.frameTimeout}
+	run.running(r.Context(), startedAt)
+	if err := writeCommandFrame(encoder, controller, CommandStreamFrame{Type: CommandFrameStarted, CommandID: run.commandID()}); err != nil {
 		cancel()
+		run.callerGone(r.Context(), counts)
 		return
 	}
 
@@ -69,14 +87,25 @@ func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, cl
 		event, recvErr := events.Recv()
 		if recvErr != nil {
 			if r.Context().Err() != nil {
+				run.callerGone(r.Context(), counts)
+				return
+			}
+			if keyErr := auth.KeyEnded(ctx); keyErr != nil {
+				run.callerGone(r.Context(), counts)
+				if err := h.flushStreamOutput(encoder, controller, &stdout, &stderr); err != nil {
+					return
+				}
+				_ = writeCommandFrame(encoder, controller, commandKeyEndedFrame(keyErr))
 				return
 			}
 			if commandWatchdogExpired(ctx) {
+				timedOut := &nodev1.ExecEvent_Exit{TimedOut: true}
+				run.exited(r.Context(), timedOut, counts)
 				if err := h.flushStreamOutput(encoder, controller, &stdout, &stderr); err != nil {
 					cancel()
 					return
 				}
-				_ = writeCommandFrame(encoder, controller, commandExitFrame(&nodev1.ExecEvent_Exit{TimedOut: true}))
+				_ = writeCommandFrame(encoder, controller, commandExitFrame(timedOut))
 				return
 			}
 			h.logger.WarnContext(r.Context(), "api: command stream failed", "error", commandErrorName(recvErr))
@@ -99,17 +128,21 @@ func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, cl
 			return
 		case *nodev1.ExecEvent_Stdout:
 			sequence++
+			counts.stdout += int64(len(e.Stdout))
 			if data := stdout.Write(e.Stdout, sequence); data != "" {
 				if err := writeCommandFrame(encoder, controller, commandOutputFrame(CommandFrameStdout, data)); err != nil {
 					cancel()
+					run.callerGone(r.Context(), counts)
 					return
 				}
 			}
 		case *nodev1.ExecEvent_Stderr:
 			sequence++
+			counts.stderr += int64(len(e.Stderr))
 			if data := stderr.Write(e.Stderr, sequence); data != "" {
 				if err := writeCommandFrame(encoder, controller, commandOutputFrame(CommandFrameStderr, data)); err != nil {
 					cancel()
+					run.callerGone(r.Context(), counts)
 					return
 				}
 			}
@@ -119,6 +152,9 @@ func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, cl
 				h.writeStreamProtocolError(encoder, controller)
 				return
 			}
+			// The row is final before the exit frame leaves, so a client
+			// that saw the exit finds the final record.
+			run.exited(r.Context(), e.Exit, counts)
 			if err := h.flushStreamOutput(encoder, controller, &stdout, &stderr); err != nil {
 				cancel()
 				return
@@ -140,7 +176,7 @@ func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, cl
 // their first bytes arrived. Complete runes were already emitted as soon as
 // their continuation arrived, so only the final invalid/incomplete bytes of
 // each stream are left here; invalid bytes become U+FFFD.
-func (h *commandsHandler) flushStreamOutput(encoder *jsontext.Encoder, controller *http.ResponseController, stdout, stderr *commandUTF8Stream) error {
+func (h *commandsHandler) flushStreamOutput(encoder *jsontext.Encoder, controller *frameControl, stdout, stderr *commandUTF8Stream) error {
 	type tail struct {
 		kind   CommandFrameType
 		stream *commandUTF8Stream
@@ -166,22 +202,45 @@ func (h *commandsHandler) flushStreamOutput(encoder *jsontext.Encoder, controlle
 
 // writeStreamProtocolError emits the single terminal error frame for a
 // malformed node stream after the started frame went out.
-func (h *commandsHandler) writeStreamProtocolError(encoder *jsontext.Encoder, controller *http.ResponseController) {
+func (h *commandsHandler) writeStreamProtocolError(encoder *jsontext.Encoder, controller *frameControl) {
 	h.logger.Warn("api: command node stream is malformed after started")
 	_ = writeCommandFrame(encoder, controller, commandProtocolErrorFrame())
 }
 
-// writeCommandFrame marshals one frame and flushes it. The encoder terminates
-// every top-level value with a newline, which is the NDJSON frame separator. A
-// failed flush is a writer failure: the caller cancels the remote RPC.
-func writeCommandFrame(encoder *jsontext.Encoder, controller *http.ResponseController, frame CommandStreamFrame) error {
-	if err := json.MarshalEncode(encoder, frame); err != nil {
+// frameControl is what a handler writes NDJSON frames through: the response
+// controller and the deadline of one frame.
+type frameControl struct {
+	controller *http.ResponseController
+	timeout    time.Duration
+}
+
+// writeCommandFrame marshals one frame and flushes it, under the deadline of one
+// frame. The encoder terminates every top-level value with a newline, which is
+// the NDJSON frame separator. A failed flush or a frame the client does not take
+// in time is a writer failure: the caller cancels the remote RPC.
+func writeCommandFrame(encoder *jsontext.Encoder, controller *frameControl, frame CommandStreamFrame) error {
+	return writeFrameDeadline(encoder, controller.controller, controller.timeout, frame)
+}
+
+// writeFrameDeadline is the one way a handler of an endless stream writes a
+// frame: the write deadline is set for this frame only (a stream may be quiet
+// for hours) and taken back after it, so the next wait and the next request on
+// the connection have none. ErrNotSupported is the standard ResponseWriter
+// behaviour for httptest and wrappers without deadlines.
+func writeFrameDeadline(encoder *jsontext.Encoder, controller *http.ResponseController, timeout time.Duration, frame any) (err error) {
+	d := &writeDeadlines{control: controller, piece: timeout}
+	if err := d.arm(); err != nil {
 		return err
 	}
-	if err := controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+	defer func() {
+		if clearErr := d.clear(); clearErr != nil && err == nil {
+			err = clearErr
+		}
+	}()
+	if err = json.MarshalEncode(encoder, frame); err != nil {
 		return err
 	}
-	return nil
+	return d.flush()
 }
 
 // commandOutputFrame is one stdout or stderr chunk.
@@ -211,6 +270,19 @@ func commandExitFrame(exit *nodev1.ExecEvent_Exit) CommandStreamFrame {
 // started frame. A command may already have run, so it is never retryable.
 func commandStreamErrorFrame(err error) CommandStreamFrame {
 	apiErr := commandNodeError(err)
+	return CommandStreamFrame{
+		Type:      CommandFrameError,
+		Error:     apiErr.Code,
+		Message:   apiErr.Message,
+		Retryable: Some(false),
+	}
+}
+
+// commandKeyEndedFrame is the terminal frame of a stream whose API key was
+// revoked or expired. The command was ended with the stream, so it is not
+// retryable with the same key.
+func commandKeyEndedFrame(keyErr error) CommandStreamFrame {
+	apiErr := auth.KeyEndedError(keyErr, true)
 	return CommandStreamFrame{
 		Type:      CommandFrameError,
 		Error:     apiErr.Code,

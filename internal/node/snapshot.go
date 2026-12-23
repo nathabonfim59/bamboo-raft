@@ -112,11 +112,29 @@ func (m *Manager) acquireSnapshotID(ctx context.Context, id string) (func(), err
 	}), nil
 }
 
+// beginStage begins the stage of snapshotID, which the caller holds
+// (acquireSnapshotID). A stage that an erase is removing (eraseStages) is
+// answered as the existing stage it is.
+func (m *Manager) beginStage(snapshotID string) (*storage.SnapshotStage, error) {
+	m.mu.Lock()
+	claimed := m.stageClaimedLocked(snapshotID)
+	m.mu.Unlock()
+	if claimed {
+		return nil, storage.ErrSnapshotExists
+	}
+	return m.store.BeginSnapshot(snapshotID)
+}
+
 // SaveSnapshot freezes the guest, strictly pauses QEMU, privately copies and
 // validates the stopped disk, resumes and thaws independently of cancellation,
 // then durably publishes. No consistency, lease or cleanup failure can publish.
-func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequest) (*nodev1.Snapshot, error) {
+func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequest) (_ *nodev1.Snapshot, err error) {
 	sandboxID, snapshotID := req.GetSandboxId(), req.GetSnapshotId()
+	// One WARN for a failure after the work began, with the error the
+	// caller gets (deferred first, so it runs last).
+	start := time.Now()
+	var trace snapshotTrace
+	defer func() { m.logSnapshotFailure("SaveSnapshot", sandboxID, snapshotID, &trace, start, err) }()
 	if snapshotID == "" {
 		return nil, status.Error(codes.InvalidArgument, "snapshot id is required")
 	}
@@ -124,6 +142,11 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 		return nil, err
 	}
 	defer m.wg.Done()
+	ctx, end, err := m.beginWork(ctx, sandboxID, "SaveSnapshot")
+	if err != nil {
+		return nil, err
+	}
+	defer end(&err)
 	opCtx, cancelOperation := context.WithCancel(ctx)
 	stopManagerCancel := context.AfterFunc(m.ctx, cancelOperation)
 	defer func() {
@@ -163,7 +186,7 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 	if v.state == nodev1.VMState_VM_STATE_STOPPED {
 		meta := v.meta
 		v.mu.Unlock()
-		return m.saveStoppedSnapshot(opCtx, sandboxID, snapshotID, meta)
+		return m.saveStoppedSnapshot(opCtx, sandboxID, snapshotID, meta, &trace)
 	}
 	if v.state != nodev1.VMState_VM_STATE_READY || v.client == nil || v.process == nil {
 		v.mu.Unlock()
@@ -183,8 +206,11 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 		return nil, status.Error(codes.Internal, "QEMU process does not support pause/resume")
 	}
 	img := m.images[meta.Image]
-	stage, err := m.store.BeginSnapshot(snapshotID)
+	stage, err := m.beginStage(snapshotID)
 	if err != nil {
+		if !errors.Is(err, storage.ErrSnapshotExists) { // that one is a refusal
+			trace.at(snapStepStage)
+		}
 		return nil, snapshotRPCError("save snapshot", err)
 	}
 	run := &snapshotRun{stage: stage, deadline: m.now().Add(m.cfg.SnapshotLease)}
@@ -199,6 +225,7 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 		return nil, snapshotRPCError("save snapshot", joined)
 	}
 
+	trace.at(snapStepFreeze)
 	if err := m.freezeSnapshotAttempt(opCtx, client, run); err != nil {
 		return fail(err)
 	}
@@ -206,6 +233,7 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 	// conservative host lease deadline as well as request/manager cancellation.
 	leaseCtx, cancelLease := context.WithDeadline(opCtx, run.deadline)
 	defer cancelLease()
+	trace.at(snapStepPause)
 	if m.cfg.afterSnapshotFreeze != nil {
 		if err := m.cfg.afterSnapshotFreeze(leaseCtx); err != nil {
 			return fail(err)
@@ -218,6 +246,7 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 	if err := leaseCtx.Err(); err != nil {
 		return fail(err)
 	}
+	trace.at(snapStepCopy)
 	virtualSize, ok := resourcesOf(meta.Resources).diskBytes()
 	if !ok {
 		return fail(errors.New("invalid VM disk size"))
@@ -231,10 +260,12 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 
 	// Resume uses an independent bounded context even when the request ended.
 	// The helper retries with a freshly verified QMP connection if necessary.
+	trace.at(snapStepResume)
 	if err := m.resumeSnapshot(v, proc, controller); err != nil {
 		return fail(err)
 	}
 	run.resumed = true
+	trace.at(snapStepVerifyLease)
 	verifyCtx, cancel := context.WithTimeout(context.Background(), m.cfg.SnapshotCleanupTimeout)
 	err = m.freezeSnapshotAttempt(verifyCtx, client, run)
 	cancel()
@@ -253,6 +284,7 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 	if err := m.checkSnapshotDeadline(run); err != nil {
 		return fail(err)
 	}
+	trace.at(snapStepThaw)
 	if err := m.thawSnapshot(client, run); err != nil {
 		return fail(err)
 	}
@@ -265,6 +297,7 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 
 	// The verification Freeze above may have shrunk run.deadline. Publishing
 	// must use the latest conservative deadline, not the earlier copy lease.
+	trace.at(snapStepPublish)
 	publishCtx, cancelPublish := context.WithDeadline(opCtx, run.deadline)
 	defer cancelPublish()
 	snap, published, err := stage.Publish(publishCtx, sandboxID, img, m.now().UnixMilli())
@@ -289,7 +322,7 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 // disk is at rest (no QEMU runs), so no guest freeze or QEMU pause exists to
 // clean up: copy, validate and publish. The operation gate held by the caller
 // excludes StartVM's growth phase and DeleteVM for the whole copy.
-func (m *Manager) saveStoppedSnapshot(ctx context.Context, sandboxID, snapshotID string, meta storage.VMMeta) (*nodev1.Snapshot, error) {
+func (m *Manager) saveStoppedSnapshot(ctx context.Context, sandboxID, snapshotID string, meta storage.VMMeta, trace *snapshotTrace) (*nodev1.Snapshot, error) {
 	img, ok := m.images[meta.Image]
 	if !ok {
 		return nil, status.Errorf(codes.Internal, "sandbox %s: image %q disappeared", sandboxID, meta.Image)
@@ -298,16 +331,21 @@ func (m *Manager) saveStoppedSnapshot(ctx context.Context, sandboxID, snapshotID
 	if !ok {
 		return nil, status.Error(codes.Internal, "invalid VM disk size")
 	}
-	stage, err := m.store.BeginSnapshot(snapshotID)
+	stage, err := m.beginStage(snapshotID)
 	if err != nil {
+		if !errors.Is(err, storage.ErrSnapshotExists) { // that one is a refusal
+			trace.at(snapStepStage)
+		}
 		return nil, snapshotRPCError("save snapshot", err)
 	}
+	trace.at(snapStepCopy)
 	if err := stage.Copy(ctx, sandboxID, img, virtualSize); err != nil {
 		return nil, snapshotRPCError("save snapshot", errors.Join(err, stage.Abort()))
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, snapshotRPCError("save snapshot", errors.Join(err, stage.Abort()))
 	}
+	trace.at(snapStepPublish)
 	snap, published, err := stage.Publish(ctx, sandboxID, img, m.now().UnixMilli())
 	if published {
 		m.mu.Lock()
@@ -375,7 +413,7 @@ func snapshotRuntimeUnsafe(run *snapshotRun) bool {
 // failures that fully recover never reach here.
 func (m *Manager) markSnapshotRuntimeFailed(v *vm, cause error) error {
 	v.mu.Lock()
-	v.state = nodev1.VMState_VM_STATE_FAILED
+	v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 	v.errMsg = "snapshot recovery failed: " + errorText(cause)
 	// Persist while holding v.mu, exactly like the death watcher: the durable
 	// manifest write is serialized per VM generation and DeleteVM cannot race

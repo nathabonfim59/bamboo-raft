@@ -1,0 +1,17 @@
+#M0-ENCODING raw
+# base URL set through: ~/.kimi-code/config.toml: [providers.mock] base_url and api_key
+# --- /home/user/.kimi-code/config.toml (after the run)
+default_model = "mock"
+
+[providers.mock]
+type = "openai_legacy"
+base_url = "http://127.0.0.1:18090/openai/v1"
+api_key = "<dummy-key>"
+
+[models.mock]
+provider = "mock"
+model = "mock-model"
+max_context_size = 128000
+protocol = "openai_responses"
+# environment set for the run (the key is a dummy):
+# command: /home/user/.kimi-code/bin/kimi -p M0 task: write the file the script wants, then report. --output-format stream-json

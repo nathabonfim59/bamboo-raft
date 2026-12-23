@@ -1,0 +1,10 @@
+# hand-written from the documented events; the compact_boundary and rate_limit_event shapes are
+# TODO(M0): confirm in a recording.
+#wait-user
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":2000,"error_status":429,"error":"rate_limit","session_id":"sess-1"}
+{"type":"system","subtype":"api_retry","attempt":2,"max_retries":10,"retry_delay_ms":4000,"error_status":500,"error":"server_error","session_id":"sess-1"}
+{"type":"system","subtype":"compact_boundary","compact_metadata":{"trigger":"auto","pre_tokens":150000},"session_id":"sess-1"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed","resetsAt":1}}
+{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":2}}
+{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"sess-1","modelUsage":{"claude-test-1":{"inputTokens":1,"outputTokens":1}}}

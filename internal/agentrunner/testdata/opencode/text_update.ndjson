@@ -1,0 +1,7 @@
+# hand-written: a text part that comes again with the same id, once extended and once replaced.
+{"type":"step_start","sessionID":"ses_h9","part":{"id":"prt_s","messageID":"msg_h9","type":"step-start"}}
+{"type":"text","sessionID":"ses_h9","part":{"id":"prt_u","messageID":"msg_h9","type":"text","text":"Hel"}}
+{"type":"text","sessionID":"ses_h9","part":{"id":"prt_u","messageID":"msg_h9","type":"text","text":"Hello"}}
+{"type":"text","sessionID":"ses_h9","part":{"id":"prt_v","messageID":"msg_h9","type":"text","text":"x"}}
+{"type":"text","sessionID":"ses_h9","part":{"id":"prt_v","messageID":"msg_h9","type":"text","text":"Y"}}
+{"type":"step_finish","sessionID":"ses_h9","part":{"id":"prt_f","messageID":"msg_h9","type":"step-finish","reason":"stop"}}

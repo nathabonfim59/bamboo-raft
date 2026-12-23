@@ -255,6 +255,7 @@ func processTestStartHandler(t *testing.T, store api.CommandStore, client nodev1
 		Lookup:  commandTestWithReadyLookup(processTestNodeID),
 		Clients: processTestFactory(client),
 		Store:   store,
+		Records: newCommandTestRecords(),
 		Logger:  commandTestLogger(),
 	}
 	for _, opt := range opts {
@@ -273,6 +274,7 @@ func processTestStatusHandler(t *testing.T, store api.CommandStore, client nodev
 		Lookup:  commandTestWithReadyLookup(processTestNodeID),
 		Clients: processTestFactory(client),
 		Store:   store,
+		Records: newCommandTestRecords(),
 		Logger:  commandTestLogger(),
 	}
 	for _, opt := range opts {

@@ -157,7 +157,7 @@ mkosi-config-check:
 # Go vet/tests for the smoke client when the guest stubs are present, and
 # verification of already built images via check-manifests.
 check: mkosi-config-check check-manifests
-	@for f in build.sh smoke.sh cpu_probe.sh cpu_probe_test.sh kvm_gate.sh kvm_gate_test.sh verify.sh publish.sh publish_test.sh stage_test.sh test_mode_test.sh pins.sh pins_test.sh check_manifests_test.sh toolchain_requirements_test.sh cpu_flag_test.sh build_preflight_test.sh go_preflight_test.sh check_kernel_modules.sh check_kernel_modules_test.sh dpkg_version.sh dpkg_version_test.sh ssh_host_key_test.sh grow_root_test.sh image_v1_test.sh smoke_cleanup_test.sh net_config_test.sh mkosi.extra/usr/local/sbin/bbraft-ssh-host-key mkosi.extra/usr/local/sbin/bbraft-grow-root mkosi.extra/usr/local/sbin/bbraft-network-config mkosi.extra/usr/local/bin/bbraft-toolchain-check mkosi.postinst.chroot; do \
+	@for f in build.sh smoke.sh cpu_probe.sh cpu_probe_test.sh kvm_gate.sh kvm_gate_test.sh verify.sh publish.sh publish_test.sh stage_test.sh test_mode_test.sh pins.sh pins_test.sh check_manifests_test.sh toolchain_requirements_test.sh cpu_flag_test.sh build_preflight_test.sh go_preflight_test.sh check_kernel_modules.sh check_kernel_modules_test.sh dpkg_version.sh dpkg_version_test.sh ssh_host_key_test.sh grow_root_test.sh image_v1_test.sh smoke_cleanup_test.sh net_config_test.sh mkosi.extra/usr/local/sbin/bbraft-ssh-host-key mkosi.extra/usr/local/sbin/bbraft-grow-root mkosi.extra/usr/local/sbin/bbraft-network-config mkosi.extra/usr/local/bin/bbraft-toolchain-check mkosi.extra/usr/local/libexec/bbraft-desktop mkosi.extra/usr/local/bin/bbraft-record-desktop mkosi.extra/usr/local/bin/chromium chromium_fetch.sh chromium_test.sh chromium_sandbox_test.sh desktop_test.sh mkosi.postinst.chroot agents/bbraft-agents agents/claude.sh agents/codex.sh agents/pi.sh agents/prime.sh agents/opencode.sh agents/mistral.sh agents/kimi.sh agents/lib/common.sh agents_test.sh mkosi.extra/usr/local/libexec/bbraft-browser bbraft_browser_test.sh; do \
 		bash -n "$$f" || exit 1; \
 	done
 	python3 -c 'compile(open("mkosi_config_check.py").read(), "mkosi_config_check.py", "exec")'
@@ -176,8 +176,12 @@ check: mkosi-config-check check-manifests
 	./ssh_host_key_test.sh
 	./grow_root_test.sh
 	./image_v1_test.sh
+	./chromium_test.sh
+	./desktop_test.sh
 	./smoke_cleanup_test.sh
 	./net_config_test.sh
+	./agents_test.sh
+	./bbraft_browser_test.sh
 	./test_mode_test.sh
 	@if [ -f smoke/main.go ] && [ -d ../internal/proto/guestv1 ]; then \
 		$(GO) vet . ./smoke && $(GO) test . ./smoke; \

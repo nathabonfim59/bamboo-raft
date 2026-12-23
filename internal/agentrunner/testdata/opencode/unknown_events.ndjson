@@ -1,0 +1,9 @@
+# hand-written from the recorded shape (run_stdout.ndjson): unknown types, a line that is not JSON, the hyphen spelling.
+{"type":"step-start","sessionID":"ses_h1","part":{"id":"prt_1","messageID":"msg_h1","type":"step-start"}}
+{"type":"reasoning","sessionID":"ses_h1","part":{"id":"prt_2","messageID":"msg_h1","type":"reasoning","text":"thinking"}}
+{"type":"future_event","sessionID":"ses_h1","anything":[1,2,3]}
+this is not json at all
+[1,2,3]
+{"type":"text","sessionID":"ses_h1","part":{"id":"prt_3","sessionID":"ses_h1","messageID":"msg_h1","type":"text","text":"Hello"}}
+{"type":"text","sessionID":"ses_h1","part":{"id":"prt_4","sessionID":"ses_h1","messageID":"msg_h1","type":"text","text":" world"}}
+{"type":"step-finish","sessionID":"ses_h1","part":{"id":"prt_f","sessionID":"ses_h1","messageID":"msg_h1","type":"step-finish","reason":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}

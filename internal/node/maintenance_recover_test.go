@@ -89,7 +89,7 @@ func maintQMPHelperConn(conn net.Conn, name string) {
 func maintLiveHelper(t *testing.T, argv []string, qmpPath, name string) (*exec.Cmd, <-chan error) {
 	t.Helper()
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), jailArgvHelperEnv+"=1", maintQMPHelperEnv+"="+qmpPath, maintQMPNameEnv+"="+name)
+	cmd.Env = append(os.Environ(), jailArgvHelperEnv+"=1", jailRaceEnv, maintQMPHelperEnv+"="+qmpPath, maintQMPNameEnv+"="+name)
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -203,7 +203,7 @@ func TestMaintenanceRecoveryPlainQuits(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := store.WriteLaunchIntent(id); err != nil {
+			if err := store.WriteLaunchIntent(id, ""); err != nil {
 				t.Fatal(err)
 			}
 			var cmd *exec.Cmd
@@ -312,7 +312,7 @@ func jailMaintFixture(t *testing.T, mutateDigest bool) (*jailedHarness, string, 
 				if mutateDigest {
 					digest = strings.Repeat("cd", 32)
 				}
-				if err := s.WriteJailedLaunchIntent(t.Context(), id, attempt, digest); err != nil {
+				if err := s.WriteJailedLaunchIntent(t.Context(), id, attempt, digest, ""); err != nil {
 					t.Fatal(err)
 				}
 				if err := s.CommitRunning(id, cmd.Process.Pid); err != nil {
@@ -366,5 +366,71 @@ func TestMaintenanceRecoveryJailedUnprovenKept(t *testing.T) {
 	}
 	if !j.unresolved(id) {
 		t.Fatal("the VM is not FAILED and unresolved")
+	}
+}
+
+// TestLazyMaintenanceArgvOwned: the non-jailed ownership proof finds the VM's
+// disk in whichever -blockdev holds it (a lazy graph names the base first),
+// and never takes a file name that merely contains the disk's path.
+func TestLazyMaintenanceArgvOwned(t *testing.T) {
+	const exe = "/usr/bin/qemu-system-x86_64"
+	const disk = "/var/lib/x/disk.qcow2"
+	workDir := t.TempDir()
+	argv := func(diskPath string) []string {
+		cfg := qemu.Config{
+			SandboxID: maintTestID, WorkDir: workDir, ImageDir: "/var/lib/x/img", DiskPath: diskPath,
+			BasePath: "/var/lib/x/img/root.qcow2", VCPUs: 1, MemoryMiB: 256, VsockCID: 7, Nested: qemu.NestedOff,
+			Lazy: &qemu.LazyBacking{SocketPath: filepath.Join(workDir, storage.LazySocketName), ReconnectSeconds: 60},
+		}
+		args, err := cfg.PlainMaintenanceArgs()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return args
+	}
+	if !maintOwnedPaths(procInfo{exe: exe, argv: argv(disk)}, maintTestID, workDir, disk, exe) {
+		t.Error("a lazy maintenance argv of the VM is not recognised")
+	}
+	for _, other := range []string{disk + ".bak", "/srv" + disk} {
+		if maintOwnedPaths(procInfo{exe: exe, argv: argv(other)}, maintTestID, workDir, disk, exe) {
+			t.Errorf("a maintenance argv on %s passes as one on %s", other, disk)
+		}
+	}
+}
+
+// TestRecoveredLazyMaintenanceArgv: restart recovery accepts a jailed
+// maintenance argv with the lazy layer only for a VM that has a lazy.json,
+// and the plain form for any VM.
+func TestRecoveredLazyMaintenanceArgv(t *testing.T) {
+	env := lazySetup(t, nil)
+	key, _ := env.manifest(t, 1, map[uint64][]byte{2: restoreChunkData(7)}, nil, nil)
+	if _, err := env.restore(t.Context(), maintTestID, key, 1); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, id       string
+		lazy, accepted bool
+	}{
+		{"lazy restore with lazy layer", maintTestID, true, true},
+		{"lazy restore with plain graph", maintTestID, false, true},
+		{"other vm with plain graph", "bx_eeeeeeee", false, true},
+		{"other vm with lazy layer", "bx_eeeeeeee", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := qemu.Config{
+				SandboxID: tc.id, WorkDir: t.TempDir(), ImageDir: t.TempDir(), DiskPath: "/var/lib/x/disk.qcow2",
+				VCPUs: 1, MemoryMiB: 256, VsockCID: 7, Nested: qemu.NestedOff,
+			}
+			if tc.lazy {
+				cfg.Lazy = &qemu.LazyBacking{ReconnectSeconds: 60}
+			}
+			args, err := cfg.MaintenanceArgs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := env.h.mg.validateRecoveredMaintenance(tc.id, args); (err == nil) != tc.accepted {
+				t.Errorf("validateRecoveredMaintenance = %v, want accepted %t", err, tc.accepted)
+			}
+		})
 	}
 }

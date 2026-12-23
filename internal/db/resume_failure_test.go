@@ -53,6 +53,7 @@ func TestFinalizeSandboxResumeFailureArchivesAndReleasesComputeOnly(t *testing.T
 	if out.State != db.StateArchived {
 		t.Fatalf("state: %s, want archived", out.State)
 	}
+	webhookWantMove(t, s, sbx.ID, "state.archived", "provisioning")
 	if out.ErrorReason != "boot_failed" {
 		t.Fatalf("error reason: %q", out.ErrorReason)
 	}
@@ -210,6 +211,7 @@ func TestFinalizeSandboxResumeMissingDiskReleasesAllOnce(t *testing.T) {
 	if out.State != db.StateError || out.ErrorReason != "vm_missing" {
 		t.Fatalf("row after missing disk: state=%s reason=%q", out.State, out.ErrorReason)
 	}
+	webhookWantMove(t, s, sbx.ID, "state.error", "provisioning")
 	if out.Reserved != (db.Resources{}) {
 		t.Fatalf("reservation not released: %+v", out.Reserved)
 	}

@@ -514,6 +514,22 @@ func (s *suite) testProcessKill(t *testing.T, id string) {
 		t.Fatalf("processes of the killed group still run: %q", r.Stdout)
 	}
 
+	// So is the rest of a group whose first process ended on TERM.
+	if _, err := s.c.StartProcess(ctx, &nodev1.StartProcessRequest{SandboxId: id, ProcessId: 105, Command: "(trap '' TERM; echo ready; while [ $SECONDS -lt 60 ]; do sleep 1; done) & wait"}); err != nil {
+		t.Fatalf("StartProcess: %v", err)
+	}
+	poll(t, 10*time.Second, "the child to ignore TERM", func() bool {
+		o, err := s.c.GetProcess(ctx, &nodev1.GetProcessRequest{SandboxId: id, ProcessId: 105})
+		return err == nil && string(o.Stdout) == "ready\n"
+	})
+	k, err = s.c.KillProcess(ctx, &nodev1.KillProcessRequest{SandboxId: id, ProcessId: 105, GraceSeconds: 1})
+	if err != nil || !k.Signaled || k.Process.State != nodev1.ProcessState_PROCESS_STATE_EXITED {
+		t.Fatalf("KillProcess with a child that ignores TERM = %v, %v; want signaled, EXITED", k, err)
+	}
+	if r := s.exec(t, id, fmt.Sprintf("pgrep -g %d || true", k.Process.Pid)); strings.TrimSpace(r.Stdout) != "" {
+		t.Fatalf("a child that ignores TERM outlived KillProcess: %q", r.Stdout)
+	}
+
 	// A process that ignores TERM is killed after the grace period.
 	if _, err := s.c.StartProcess(ctx, &nodev1.StartProcessRequest{SandboxId: id, ProcessId: 104, Command: "trap '' TERM; sleep 600"}); err != nil {
 		t.Fatalf("StartProcess: %v", err)

@@ -1,5 +1,9 @@
-# Tools for infra/ansible, the same on any distro, no sudo: `mise install`.
+# Tools for infra/ansible, the same on any distro, no sudo: `make configure`
+# in the repository root, or `mise install` here.
 # uv is listed first: mise's pypi backend installs Python tools with it.
 [tools]
 uv = "0.13.7"
 "pypi:ansible-core" = "2.22.0"
+# For aws-test-machines.yml only: the CLI, and the plugin it opens SSM sessions with.
+aws-cli = "2.43.7"
+"conda:aws-session-manager-plugin" = "1.2.896.0" # AWS ships only .deb and .rpm for Linux

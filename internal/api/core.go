@@ -34,6 +34,8 @@ type CoreStore interface {
 	AcceptSandboxDeletion(ctx context.Context, owner uuid.UUID, sandboxID string, reason db.DeletionReason) (db.DeletionOperation, db.Sandbox, error)
 	// DeletionOperation returns one operation owned by owner.
 	DeletionOperation(ctx context.Context, owner uuid.UUID, operationID string) (db.DeletionOperation, error)
+	// AccountRetention reads the account's retention settings, for GET /me.
+	AccountRetention(ctx context.Context, owner uuid.UUID) (db.AccountRetention, error)
 }
 
 // CoreStoreContract keeps the database facade inside the accepted contract.
@@ -79,6 +81,20 @@ type AdmissionRequest struct {
 	// sandbox with snapshots off is never uploaded and its stop erases the
 	// disk.
 	SnapshotsEnabled *bool
+	// Monitoring is the create's monitoring member; nil means on, or the setting
+	// of the copy of the same account the sandbox is made from.
+	Monitoring *bool
+	// CreatedByKeyID is the api_keys row of the key the request carries; nil
+	// when there is none.
+	CreatedByKeyID *uuid.UUID
+	// HostedPorts are hosted with the sandbox. Admission writes them in the
+	// create transaction and otherwise ignores them.
+	HostedPorts []db.HostedPortSpec
+	// Environment chooses the environment the sandbox is pinned to; its zero
+	// value is the account's default one. Admission resolves the name.
+	Environment db.EnvironmentChoice
+	// Setup are the files and the script of the first start.
+	Setup db.SetupInput
 }
 
 // AdmissionResult is the durable create outcome returned by admission.
@@ -150,6 +166,12 @@ type CoreOptions struct {
 	// when it implements [StopReader]; a store without it omits the stop
 	// member.
 	Stops StopReader
+	// Clients dials the node that owns a sandbox. GET uses it only to read
+	// live hydration progress; nil leaves hydration null.
+	Clients NodeClientFactory
+	// Hosting serves a create's hostedPorts. Nil, or one without an edge
+	// domain, refuses them with 409 hosting_disabled.
+	Hosting *Hosting
 }
 
 // coreHandlers serves the core v1 routes. It deliberately keeps
@@ -163,6 +185,8 @@ type coreHandlers struct {
 	now           func() time.Time
 	capacityRetry int
 	stops         StopReader
+	clients       NodeClientFactory
+	hosting       *Hosting
 }
 
 // NewCoreHandlers returns the handlers of GET /me, the sandbox CRUD subset and
@@ -199,6 +223,8 @@ func NewCoreHandlers(options CoreOptions) (Handlers, error) {
 		now:           now,
 		capacityRetry: capacityRetry,
 		stops:         stops,
+		clients:       options.Clients,
+		hosting:       options.Hosting,
 	}
 	return Handlers{
 		Me:                   handler.me,
@@ -298,17 +324,33 @@ func sandboxFromRow(row db.Sandbox) Sandbox {
 		DesktopAvailable:    false,
 		DesktopURL:          nil,
 		Snapshots:           new(row.SnapshotsEnabled),
+		Monitoring:          new(row.Monitoring),
 		SnapshotAvailable:   false,
 		SnapshotCompletedAt: nil,
+		// A sandbox that restored nothing is hydrated from the start; only a
+		// restore admission marks it pending until the watcher records the
+		// event.
+		Hydrated: !row.HydrationPending,
+		Health:   HealthOK,
 	}
 	// The SSH endpoint is connection metadata for a running machine only.
 	// The database clears the pair on every stop, resume and terminal
 	// transition; gate the export on the state as well, so a malformed row
-	// that still carries an old pair never advertises a dead boot.
+	// that still carries an old pair never advertises a dead boot. Health is
+	// about a running machine in the same way.
 	switch row.State {
 	case db.StateReady, db.StateIdle, db.StateRunning:
 		if row.SSH != nil {
 			out.SSHEndpoint = new(row.SSH.Endpoint)
+		}
+		if d := row.Degraded; d != nil {
+			out.Health = HealthDegraded
+			if d.Reason != "" {
+				out.HealthReason = new(d.Reason)
+			}
+			if !d.Since.IsZero() {
+				out.DegradedSince = new(d.Since.UTC())
+			}
 		}
 	}
 	if row.ErrorReason != "" {
@@ -348,6 +390,11 @@ func sandboxFromRow(row db.Sandbox) Sandbox {
 	// sandbox keeps reporting stoppedAt either way.
 	if row.DataExpiredAt != nil && !row.DataExpiredAt.IsZero() {
 		out.DataExpiredAt = new(row.DataExpiredAt.UTC())
+	}
+	// While a restore is pending the timestamp is null even if an older row
+	// still carries one; the watcher sets both in one transaction.
+	if !row.HydrationPending && row.HydratedAt != nil && !row.HydratedAt.IsZero() {
+		out.HydratedAt = new(row.HydratedAt.UTC())
 	}
 	return out
 }
@@ -420,6 +467,15 @@ func (h *coreHandlers) admissionFailure(ctx context.Context, failFast bool, err 
 	if apiErr, ok := errors.AsType[*apierr.Error](err); ok {
 		return apiErr
 	}
+	if apiErr := quotaFailure(err); apiErr != nil {
+		return apiErr
+	}
+	if apiErr := environmentFailure(err); apiErr != nil {
+		return apiErr
+	}
+	if apiErr := retentionFailure(err); apiErr != nil {
+		return apiErr
+	}
 	switch {
 	case errors.Is(err, ErrNoReadyMachine):
 		return coreNoReadyMachine(h.capacityRetry)
@@ -474,10 +530,11 @@ func coreInvalidName(message string) *apierr.Error {
 	return apierr.New(http.StatusBadRequest, apierr.CodeInvalidName, message)
 }
 
-// coreUnknownEnvironment is the pinned unsupported-environment 400.
+// coreUnknownEnvironment is the 400 of a name the account has no environment
+// with.
 func coreUnknownEnvironment() *apierr.Error {
 	return apierr.New(http.StatusBadRequest, apierr.CodeUnknownEnvironment,
-		"environment is not supported in Phase 0.5")
+		"there is no environment with this name")
 }
 
 // coreInvalidQuery is the pinned bad-query 400; it names the parameter, never

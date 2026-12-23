@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"io"
 	"testing"
+	"time"
 	"uuid"
 
 	"google.golang.org/grpc/codes"
@@ -21,7 +22,13 @@ import (
 type Phase2 struct {
 	Snapshots bool // SnapshotVM, CreateVM from_manifest
 	Reset     bool // ResetVM
-	Store     objstore.Store
+	// Lazy selects the Phase 2b cases (phase2b.go): lazy restore and
+	// hydration, prefetch, eager restores, recent manifests. Needs Snapshots.
+	Lazy  bool
+	Store objstore.Store
+	// HydrateTimeout bounds how long a lazy restore may take to hydrate.
+	// Default 2 minutes.
+	HydrateTimeout time.Duration
 }
 
 func (s *suite) runPhase2(t *testing.T) {
@@ -41,6 +48,7 @@ func (s *suite) runPhase2(t *testing.T) {
 		t.Run("Reset", s.testReset)
 		t.Run("ResetErrors", s.testResetErrors)
 	}
+	s.runPhase2b(t)
 }
 
 func newChain() string { return uuid.NewV7().String() }
@@ -141,12 +149,12 @@ func (s *suite) testSnapshotRestore(t *testing.T) {
 	// Restore generation 0 under a new id, with a larger disk: generation 0's
 	// files, nothing written after it.
 	res := &nodev1.Resources{Vcpus: s.opts.Resources.GetVcpus(), MemoryMib: s.opts.Resources.GetMemoryMib(), DiskGib: s.opts.Resources.GetDiskGib() + 2}
-	fork0 := s.create(t, &nodev1.CreateVMRequest{FromManifest: g0.ManifestKey, Resources: res})
+	fork0 := s.create(t, &nodev1.CreateVMRequest{FromManifest: g0.ManifestKey, Resources: res, Eager: true})
 	if fork0.FromManifest != g0.ManifestKey || fork0.Image != src.Image {
 		t.Errorf("restored VM = from_manifest %q image %q", fork0.FromManifest, fork0.Image)
 	}
 	if h := fork0.GetHydration(); !h.GetHydrated() || h.GetHydratedAtUnixMs() == 0 || h.GetChunksDone() != h.GetChunksTotal() {
-		t.Errorf("restored READY VM hydration = %+v; want hydrated (Phase 2a restores are eager)", h)
+		t.Errorf("eager restored READY VM hydration = %+v; want hydrated", h)
 	}
 	if fork0.GetResources().GetDiskGib() != res.DiskGib {
 		t.Errorf("restored disk %d GiB, want %d", fork0.GetResources().GetDiskGib(), res.DiskGib)

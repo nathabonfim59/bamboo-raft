@@ -11,7 +11,7 @@ host by hand.
 | Role | Does |
 |---|---|
 | `kvm` | persists `nested=1` for `kvm_intel`/`kvm_amd` and checks it is on |
-| `swap` | gives every swap entry in `/etc/fstab` the same `pri=` so swap is spread over both disks |
+| `swap` | [encrypts](#encrypted-swap) every swap partition in `/etc/fstab` with a random key at each boot, and gives them the same `pri=` so swap is spread over both disks |
 | `bulk_disk` | partitions and formats the bulk HDD as XFS (`bbraft-bulk`) and mounts it at `/srv/bulk`; refuses any disk that holds something else |
 | `garage` | **optional** (tag `never`): Garage as the local S3 object store, see [Object storage](#object-storage) |
 | `kernel_reboot` | reboots when a newer kernel is installed than the one running (`kernel_reboot_allowed`) |
@@ -24,13 +24,11 @@ host by hand.
 ### Setup (on your machine)
 
 Tools come from [mise](https://mise.jdx.dev), pinned in
-`ansible/mise.toml` (uv and ansible-core), so the setup is the same on any
-distro and needs no sudo:
+`ansible/mise.toml`, so the setup is the same on any distro and needs no sudo.
+In the repository root:
 
 ```sh
-cd infra/ansible
-mise trust && mise install                               # uv + ansible-core
-ansible-galaxy collection install -r requirements.yml    # into ./.collections
+make configure   # also installs the build tools; Ansible's collections go into ansible/.collections
 ```
 
 Inside `infra/ansible`, mise puts `ansible` and `ansible-playbook` on the
@@ -65,6 +63,54 @@ ansible-playbook site.yml --tags all,garage          # baseline + Garage
 
 Every role can run again with no change. A second run reporting `changed`
 is a bug.
+
+### Encrypted swap
+
+Guest memory can reach the host's swap, so the `swap` role turns each swap
+partition of `/etc/fstab` into a dm-crypt device with a new random key at each
+boot. The key is never stored: after a power-off nobody can read the old
+pages, and the host cannot hibernate.
+
+```sh
+ansible-playbook site.yml --limit node1 --tags swap --check   # what it would do, and every refusal
+ansible-playbook site.yml --limit node1 --tags swap
+```
+
+- **A host where VMs run is left as it is**, and the run says so. Convert it
+  when it is empty, or with `-e swap_convert_with_running_vms=true`: swapped
+  pages then go back into RAM first, which can take minutes and slows the
+  guests.
+- **It refuses before it changes anything** when available memory doesn't hold
+  everything in swap plus a reserve (`swap_reserve_mib`, by default the larger
+  of 1 GiB and 10% of RAM), when a VM's swapped pages would not fit below its
+  memory limit, when a device holds anything but the swap named in `fstab`, or
+  when active swap is missing from `fstab`.
+- **It refuses a swap file** that is not on an encrypted file system. dm-crypt
+  needs a loop device for a file, and a host that runs out of memory hangs on
+  that. Use a swap partition, and remove the file so that its content goes too:
+  `swapoff /swapfile && shred -n 0 -z -u /swapfile`, then delete its line in
+  `fstab`. With `-e swap_encrypt=false` the role leaves all swap plain.
+- **A marker protects the partition.** systemd formats the device named in
+  `crypttab` at every boot without looking at it. So the first MiB stays plain
+  and holds an empty file system with the old swap's UUID, and `crypttab`
+  names that. If you use the partition for something else, the marker is gone
+  and nothing is formatted.
+- **A missing disk doesn't stop the boot.** systemd waits 10 s for it, and the
+  host runs with less swap; `swapon --show` lists what is active.
+- `fstab.before-bbraft-swap` and `crypttab.before-bbraft-swap` in `/etc` are
+  the old files. The first run after a reboot with the new swap removes them.
+- **Back to plain swap:** `-e swap_encrypt=false`, with the same checks.
+
+The old plain content is overwritten once with zeros, and discarded where the
+disk supports it. Nobody who reads the disk the usual way finds it again.
+**On an SSD that is no guarantee**: it can keep old copies in spare blocks
+that no write reaches. Only the drive's own sanitize command, or destroying the
+drive, removes those. Rotate secrets that were in guests while swap was plain
+if the disk leaves your hands.
+
+The role's checks run without a host
+(`mise exec -- sh roles/swap/tests/run.sh`). The conversion, with reboots and
+crashes, is tested on VMs (`roles/swap/tests/vm.py`, needs `/dev/kvm`).
 
 ### Adding a node
 
@@ -253,7 +299,11 @@ timer; failing that, the provider's rescue system. Never
 tailscaled's tables included.
 
 Database migrations need no step: every `bbraft-server` start applies the
-embedded migrations under a Postgres lock.
+embedded migrations under a Postgres lock. Before an upgrade that brings new
+ones, try them on a copy of the database with
+[`rehearse-upgrade.sh`](rehearse-upgrade.sh): see
+[Upgrading the server](../docs/deploy.md#upgrading-the-server). Coming from 0.1.0,
+follow the [upgrade checklist](../docs/upgrade-checklist.md).
 
 ### API access: HTTPS or HTTP
 

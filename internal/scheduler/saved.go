@@ -96,12 +96,22 @@ func (s *Scheduler) admitLegacyBatch(ctx context.Context, reqs []AdmitRequest, s
 	if source.NodeID == "" {
 		return nil, db.ErrSnapshotNotFound
 	}
-	if _, err := s.probe(ctx, source.NodeID); err != nil {
+	needs, err := s.store.StartNeedsEnvironment(ctx, db.StartRequest{
+		Owner: reqs[0].Owner, Environment: reqs[0].Environment, SavedSnapshotID: new(source.RowID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	info, err := s.probe(ctx, source.NodeID)
+	if err != nil {
 		if ctx.Err() != nil {
 			return nil, errors.Join(ErrNoNode, ctx.Err())
 		}
 		s.log.Warn("restore probe failed", "node", source.NodeID, "reason", probeReason(err))
 		return nil, ErrNoNode
+	}
+	if !takesEnvironment(info, needs) {
+		return nil, errNoEnvironmentNode
 	}
 	params := make([]db.CreateSandboxParams, len(reqs))
 	for i, r := range reqs {
@@ -123,7 +133,11 @@ func (s *Scheduler) admitLegacyBatch(ctx context.Context, reqs []AdmitRequest, s
 			RequestSHA256:    r.RequestSHA256,
 			Restore:          &source,
 			SnapshotsEnabled: r.SnapshotsEnabled,
+			Monitoring:       r.Monitoring,
+			CreatedByKeyID:   r.CreatedByKeyID,
 			ShareID:          r.ShareID,
+			Environment:      r.Environment,
+			Setup:            r.Setup,
 		}
 	}
 	res, err := s.store.CreateSandboxes(ctx, params)
@@ -152,6 +166,9 @@ func generationSourceFromSnapshot(source db.SnapshotSource) *GenerationSource {
 		ManifestKey:  source.ManifestKey,
 		Image:        source.Image,
 		DiskBytes:    source.DiskBytes,
+	}
+	if source.RowID != uuid.Nil() {
+		gen.SavedSnapshotID = new(source.RowID)
 	}
 	if source.NodeID != "" {
 		gen.Prefer = []string{source.NodeID}

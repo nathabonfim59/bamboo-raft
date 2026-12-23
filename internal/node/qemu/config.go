@@ -268,6 +268,14 @@ type Config struct {
 	ImageDir string
 	// DiskPath is the writable qcow2 overlay opened as the root disk.
 	DiskPath string
+	// BasePath is the image's verified root.qcow2. Only a non-jailed launch
+	// with Lazy set uses it, because that form renders the explicit graph
+	// base, lazy, rootdisk; the jailed forms pass the base as a descriptor.
+	BasePath string
+	// Lazy, when not nil, puts the read-only NBD-backed "lazy" qcow2 node
+	// between the base and the root disk (see LazyBacking). nil is the graph
+	// without it.
+	Lazy *LazyBacking
 	// VCPUs and MemoryMiB size the VM.
 	VCPUs     uint32
 	MemoryMiB uint64
@@ -294,6 +302,20 @@ type Config struct {
 	// (systemd.hostname=...), not a QEMU device property and not a restore
 	// hook; empty leaves the image's default.
 	Hostname string
+	// MachineID is the optional machine id of the guest: 32 lowercase hex
+	// digits, not all zeros (ValidMachineID). It is a kernel parameter
+	// (systemd.machine_id=...) on every boot, so systemd writes it to
+	// /etc/machine-id before any unit runs; empty passes none.
+	MachineID string
+	// Machine is the QEMU machine type of a guest boot: the versioned name the
+	// node resolved at start ("pc-q35-10.0", see ResolveQ35Machine). Empty
+	// means the q35 alias, for tests and the dev fallback only.
+	Machine string
+	// Incoming makes the launch a memory resume's: QEMU starts with
+	// "-incoming defer" (and paused, as every launch), so it boots nothing and
+	// waits for the node's migrate-incoming of the snapshot's stream. A boot
+	// of the disk leaves it false; the jail refuses the option then.
+	Incoming bool
 	// Network selects TAP-mode networking with pre-opened descriptors. nil uses
 	// QEMU's user-mode network and is only valid for the explicit dev/test
 	// fallback (node.Config.AllowUserNetworking).
@@ -344,8 +366,14 @@ func (c Config) Validate() error {
 	if _, err := ParseCPUFeatures(strings.Join(c.CPUFeatures, ",")); err != nil {
 		return err
 	}
+	if err := c.validateMachine(); err != nil {
+		return err
+	}
 	if !validHostname(c.Hostname) {
 		return fmt.Errorf("qemu: invalid hostname %q", c.Hostname)
+	}
+	if c.MachineID != "" && !ValidMachineID(c.MachineID) {
+		return errors.New("qemu: invalid machine id")
 	}
 	if err := c.Network.Validate(); err != nil {
 		return err
@@ -401,6 +429,27 @@ func validCPUModel(s string) bool {
 // prevents a node with a different host from silently changing the guest ABI.
 func isHostDependentCPU(s string) bool {
 	return strings.EqualFold(s, "host") || strings.EqualFold(s, "max")
+}
+
+// ValidMachineID reports whether s is a machine id systemd accepts on the
+// kernel command line: exactly 32 lowercase hex digits, not all zeros. The
+// empty string is not valid here; callers treat it as "none".
+func ValidMachineID(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	zeros := true
+	for i := range len(s) {
+		c := s[i]
+		if c != '0' {
+			zeros = false
+		}
+		if c >= '0' && c <= '9' || c >= 'a' && c <= 'f' {
+			continue
+		}
+		return false
+	}
+	return !zeros
 }
 
 // validHostname accepts an empty hostname or an RFC 1123-style name up to the

@@ -145,6 +145,11 @@ type jailKVMAttempt struct {
 	// conns closes every Direct client connection this attempt opened;
 	// teardown runs them after the recovery, whatever it did.
 	conns []func() error
+	// crashes counts the host crashes of this attempt (crash); bootID is
+	// the boot id the unit sees since the last one, "" before any: the
+	// kernel's.
+	crashes int
+	bootID  string
 }
 
 // jailKVMHub is the test Hub whose TCP listener lives in nodeNS.
@@ -178,15 +183,21 @@ func (e *jailKVMEnv) attempt(t *testing.T, name string, tp *kvmNetTopology) *jai
 		t.Fatal(err)
 	}
 	a := &jailKVMAttempt{t: t, env: e, rendered: r, unit: u, tp: tp,
-		want: jailKVMBoundaryWant{NetnsPath: "/run/netns/" + tp.nodeNS, DataDir: r.DataDir, Service: r.Service}}
+		want: jailKVMBoundaryWant{NetnsPath: "/run/netns/" + tp.nodeNS, DataDir: r.DataDir, Service: r.Service, Memory: r.Memory}}
 	if _, err := jailKVMImmutable(u, a.want); err != nil {
 		t.Fatalf("rendered unit %s: %v", r.Unit, err)
 	}
-	if err := jailKVMCheckExec(u.ExecStart, jailKVMExpect{Binary: r.BinaryPath, Flags: map[string]string{
+	flags := map[string]string{
 		"-node.id": r.NodeID, "-node.data-dir": r.DataDir, "-node.image-dir": r.ImageDir,
 		"-node.token-file": r.ConfigDir + "/node.token", "-server.addr": jailKVMHubAddr,
 		"-node.jail-cgroup": a.cgroupDir() + "/vms", "-node.default-image": e.imageID,
-	}}); err != nil {
+	}
+	if r.Memory {
+		flags["-node.memory-snapshots-max"] = r.MemorySnapshotsMax
+	} else if _, on := jailKVMExecFlags(u.ExecStart)["-node.memory-snapshots-max"]; on {
+		t.Fatalf("rendered unit %s has a memory snapshot budget the manifest does not name", r.Unit)
+	}
+	if err := jailKVMCheckExec(u.ExecStart, jailKVMExpect{Binary: r.BinaryPath, Flags: flags}); err != nil {
 		t.Fatalf("rendered unit %s: %v", r.Unit, err)
 	}
 	// Refuse any existing object of this identity: never adopt or delete it.
@@ -488,7 +499,7 @@ func (a *jailKVMAttempt) assertBoundary(t *testing.T, inv string) {
 		t.Fatal(err)
 	}
 	t.Logf("main process: matched %v", proof.Matched)
-	if err := jailKVMCheckMainStatus(proof.Matched.Status); err != nil {
+	if err := jailKVMCheckMainStatusFor(proof.Matched.Status, a.want.Memory); err != nil {
 		t.Fatal(err)
 	}
 	pid := strconv.Itoa(proof.Matched.PID)

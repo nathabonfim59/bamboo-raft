@@ -10,6 +10,10 @@ bbraft_node_network_gateway: 10.42.0.1
 bbraft_node_ssh_ingress_addr: 203.0.113.1
 bbraft_node_ssh_ingress_iface: up0
 bbraft_node_ssh_port_range: 30000-30010
+# Phase 3: a raw port pool beside the SSH one, and a short probe period so
+# the health conformance group sees DEGRADED and recovery within its bound.
+bbraft_node_raw_port_range: 30020-30030
+bbraft_node_health_interval: 1s
 bbraft_node_token: placeholder-kvm-harness-token
 # Auto capacity (0): the node detects the throwaway VM's own CPUs, memory
 # and disk (minus the reserve) at ratio 1.0, so the actual main never offers
@@ -19,13 +23,13 @@ bbraft_node_capacity_memory_mib: 0
 bbraft_node_capacity_disk_gib: 0
 bbraft_node_manage_service: false
 # Phase 2 object store for the attempts that run Phase 2 conformance (link and
-# direct). The role renders the unit's EnvironmentFile=, LoadCredential= and
+# direct) and the lazy restore restart (lazy, TestKVMJailLazyRestart). The role renders the unit's EnvironmentFile=, LoadCredential= and
 # BBRAFT_S3_SECRET_ACCESS_KEY_FILE from bbraft_node_s3 exactly as in
 # production; these values only have to validate. The harness
 # (jail_kvm_infra_test.go, writeS3) writes the real files at the paths the
 # rendered unit names: the endpoint is the forwarder it listens on inside the
 # node namespace (jailKVMS3Addr) and the key is the test's own Garage key.
-kt_s3_attempts: [link, direct]
+kt_s3_attempts: [link, direct, lazy]
 kt_s3:
   endpoint: http://127.0.0.1:7702
   region: garage
@@ -33,3 +37,16 @@ kt_s3:
   path_style: true
   access_key_id: placeholder-kvm-harness-key-id
 kt_s3_secret_access_key: placeholder-kvm-harness-secret
+# The harness never tests the self-fence and its S3 attempts would otherwise
+# inherit the role's 60 s default (object store configured), which could stop
+# a VM during a long KVM test if its link goes quiet. Keep the harness units
+# exactly as they were before Phase 2b: self-fence off.
+bbraft_node_self_fence_seconds: 0
+# Phase 5 memory snapshots: the attempts that run nodetest's Phase5/Memory
+# group (link and direct, TestKVMJailAcceptance) get a budget, so their units
+# render -node.memory-snapshots-max, CAP_IPC_LOCK and LimitMEMLOCK exactly as
+# the role does in production. The throwaway VM's swap is plain (the scan
+# stage of phase5-kvm-round.sh needs no swap at all): the override is the
+# operator's explicit acceptance the role demands, test VMs only.
+kt_memory_attempts: [link, direct]
+kt_memory_snapshots_max: 68719476736

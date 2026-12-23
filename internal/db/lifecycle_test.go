@@ -447,9 +447,7 @@ func TestLifecycleActiveDeletionAndBlock(t *testing.T) {
 	if err != nil || blocked.Status != db.DeletionBlocked || blocked.Stage != db.StageRetrying {
 		t.Fatalf("blocked: %+v err=%v", blocked, err)
 	}
-	if _, err := s.CompleteDeletion(t.Context(), own, op.ID); err != nil {
-		t.Fatal(err)
-	}
+	finishDeletion(t, s, own, op.ID)
 	if _, err := s.ActiveSandboxDeletion(t.Context(), own, res.Sandbox.ID); !errors.Is(err, db.ErrNotFound) {
 		t.Fatalf("completed operation still active: %v", err)
 	}

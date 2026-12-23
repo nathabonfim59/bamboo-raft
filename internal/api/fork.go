@@ -58,6 +58,11 @@ type ForkRequest struct {
 	// A ready source is cut fresh by the fork job; a stopped source restores
 	// this one, so the job's generation is pinned at admission.
 	Latest *db.Generation
+	// Pinned is the generation the client named by id (a fork from a
+	// snapshot); nil for the v1 fork. The fork restores exactly this
+	// generation whatever the source's state, so admission pins it and the
+	// job reads it back; Latest is nil then.
+	Pinned *db.Generation
 	// MachineType and Resources are the fork's shape; Resources.DiskGiB is
 	// already grown to hold the source's disk (a fork never shrinks it).
 	MachineType string
@@ -73,6 +78,14 @@ type ForkRequest struct {
 	FailFast       bool
 	IdempotencyKey string
 	RequestSHA256  [sha256.Size]byte
+	// Environment pins the fork to another environment than its source; its
+	// zero value inherits the source's.
+	Environment db.EnvironmentChoice
+	// Monitoring is the fork's monitoring member; nil keeps the source's.
+	Monitoring *bool
+	// CreatedByKeyID is the api_keys row of the key the request carries; nil
+	// when there is none.
+	CreatedByKeyID *uuid.UUID
 }
 
 // ForkResult is one accepted fork.
@@ -113,10 +126,18 @@ type ForkOptions struct {
 	CapacityRetrySeconds int
 }
 
-// forkHandler serves POST /api/v1/sandboxes/{sandboxId}/fork.
+// forkHandler serves POST /api/v1/sandboxes/{sandboxId}/fork and, with
+// snapshots set, POST /api/bbraft/snapshots/{snapshotId}/fork: one function
+// with two ways to find the source.
 type forkHandler struct {
-	store         ForkStore
-	admission     ForkAdmission
+	store     ForkStore
+	admission ForkAdmission
+	// snapshots is nil for the v1 fork. When set, the path names one
+	// generation and that generation is the one the fork restores.
+	snapshots SnapshotLookup
+	// replayer answers a keyed duplicate on the snapshot route; set exactly
+	// when snapshots is.
+	replayer      ForkReplayer
 	objectStore   bool
 	logger        *slog.Logger
 	capacityRetry int
@@ -126,6 +147,12 @@ type forkHandler struct {
 // /api/v1/sandboxes/{sandboxId}/fork. The caller registers it with [Register]
 // on [Handlers.ForkSandbox].
 func NewForkHandler(options ForkOptions) (http.HandlerFunc, error) {
+	return newForkHandler(options, nil, nil)
+}
+
+// newForkHandler builds the fork handler; a non-nil snapshots (with its
+// replayer) serves the fork from a named snapshot.
+func newForkHandler(options ForkOptions, snapshots SnapshotLookup, replayer ForkReplayer) (http.HandlerFunc, error) {
 	if options.Store == nil {
 		return nil, errors.New("api: fork handler needs a store")
 	}
@@ -143,6 +170,8 @@ func NewForkHandler(options ForkOptions) (http.HandlerFunc, error) {
 	h := &forkHandler{
 		store:         options.Store,
 		admission:     options.Admission,
+		snapshots:     snapshots,
+		replayer:      replayer,
 		objectStore:   options.ObjectStore,
 		logger:        logger,
 		capacityRetry: capacityRetry,
@@ -160,8 +189,21 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	sourceID := r.PathValue(ParamSandboxID)
-	if sourceID == "" {
+	// The path names the source sandbox (v1) or one of its generations
+	// (extension); everything after finding the source is shared.
+	var (
+		sourceID   string
+		snapshotID uuid.UUID
+	)
+	if h.snapshots != nil {
+		id, err := uuid.Parse(r.PathValue(ParamSnapshotID))
+		if err != nil || id == uuid.Nil() {
+			// A malformed id names nothing: the same 404 as an unknown one.
+			apierr.WriteError(w, r, coreNotFound())
+			return
+		}
+		snapshotID = id
+	} else if sourceID = r.PathValue(ParamSandboxID); sourceID == "" {
 		apierr.WriteError(w, r, coreNotFound())
 		return
 	}
@@ -179,13 +221,26 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
+	if h.snapshots != nil {
+		input.requestSHA256 = forkSnapshotRequestHash(snapshotID, input.requestSHA256)
+	}
 	if !h.objectStore {
 		// No generation could be read back; answer before any source work.
 		apierr.WriteError(w, r, forkObjectStoreMissing())
 		return
 	}
 
-	source, err := h.store.Sandbox(ctx, owner, sourceID)
+	var (
+		source db.Sandbox
+		pinned *db.Generation
+		gone   bool
+		err    error
+	)
+	if h.snapshots != nil {
+		source, pinned, gone, err = h.findSnapshot(ctx, owner, snapshotID)
+	} else {
+		source, err = h.store.Sandbox(ctx, owner, sourceID)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -194,9 +249,16 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			apierr.WriteError(w, r, coreNotFound())
 			return
 		}
+		if errors.Is(err, errForkSnapshotNotCompleted) {
+			apierr.WriteError(w, r, forkNoGeneration())
+			return
+		}
 		h.logger.ErrorContext(ctx, "api: fork source lookup failed", "error", coreErrorName(err))
 		apierr.WriteError(w, r, coreInternal())
 		return
+	}
+	if h.snapshots != nil {
+		sourceID = source.ID
 	}
 	if source.ID != sourceID || source.OwnerID != owner || source.DeletedAt != nil {
 		// The store contract makes this unreachable; fail closed rather than
@@ -209,32 +271,64 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, forkSnapshotsDisabled())
 		return
 	}
-	if source.DataExpiredAt != nil {
+	if source.DataExpiredAt != nil || gone {
+		// A keyed retry of a fork that was already accepted still answers
+		// its first result after the data went away.
+		if h.snapshots != nil && h.replayAccepted(w, r, owner, input) {
+			return
+		}
+		if source.DataExpiredAt == nil {
+			// Only this snapshot was purged; the sandbox's data is not expired.
+			apierr.WriteError(w, r, forkSnapshotGone())
+			return
+		}
 		apierr.WriteError(w, r, forkDataExpired())
 		return
 	}
-	latest, hasLatest, err := h.store.LatestGeneration(ctx, owner, sourceID)
-	if err != nil {
-		if ctx.Err() != nil {
+	var latestPtr *db.Generation
+	if h.snapshots == nil {
+		latest, hasLatest, err := h.store.LatestGeneration(ctx, owner, sourceID)
+		if errors.Is(err, db.ErrNewestSnapshotDeleted) {
+			if source.State == db.StateArchived {
+				// An archived source forks from its newest snapshot, which
+				// the owner deleted: no older one stands in.
+				apierr.WriteError(w, r, forkDataExpired())
+				return
+			}
+			// A running source cuts a new snapshot for the fork.
+			hasLatest, err = false, nil
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			h.logger.ErrorContext(ctx, "api: fork source generation lookup failed", "error", coreErrorName(err))
+			apierr.WriteError(w, r, coreInternal())
 			return
 		}
-		h.logger.ErrorContext(ctx, "api: fork source generation lookup failed", "error", coreErrorName(err))
-		apierr.WriteError(w, r, coreInternal())
-		return
+		if hasLatest {
+			latestPtr = &latest
+		}
 	}
-	var latestPtr *db.Generation
-	if hasLatest {
-		latestPtr = &latest
+	var (
+		machine machinetype.Type
+		reserve db.Resources
+	)
+	if pinned != nil {
+		// A named snapshot is forkable in every source state; the disk it needs
+		// is its own, whatever the source holds now.
+		machine, reserve, apiErr = forkPinnedShape(source, input.machine, *pinned)
+	} else {
+		if apiErr := forkSourceState(source); apiErr != nil {
+			apierr.WriteError(w, r, apiErr)
+			return
+		}
+		if source.State == db.StateArchived && latestPtr == nil {
+			apierr.WriteError(w, r, forkNoGeneration())
+			return
+		}
+		machine, reserve, apiErr = forkShape(source, input.machine, latestPtr)
 	}
-	if apiErr := forkSourceState(source); apiErr != nil {
-		apierr.WriteError(w, r, apiErr)
-		return
-	}
-	if source.State == db.StateArchived && !hasLatest {
-		apierr.WriteError(w, r, forkNoGeneration())
-		return
-	}
-	machine, reserve, apiErr := forkShape(source, input.machine, latestPtr)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
@@ -246,6 +340,7 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		SourceID:       sourceID,
 		Source:         source,
 		Latest:         latestPtr,
+		Pinned:         pinned,
 		MachineType:    machine.Name,
 		Resources:      reserve,
 		Labels:         input.labels,
@@ -255,9 +350,12 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		FailFast:       input.failFast,
 		IdempotencyKey: input.idempotencyKey,
 		RequestSHA256:  input.requestSHA256,
+		Environment:    input.environment,
+		Monitoring:     input.monitoring,
+		CreatedByKeyID: requestKeyID(r),
 	})
 	if err != nil {
-		if apiErr := h.admissionFailure(ctx, input.failFast, err); apiErr != nil {
+		if apiErr := h.admissionFailure(ctx, input.failFast, pinned != nil, err); apiErr != nil {
 			apierr.WriteError(w, r, apiErr)
 		}
 		return
@@ -267,7 +365,7 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, coreInternal())
 		return
 	}
-	fork := sandboxFromRow(result.Sandbox)
+	fork := labeledSandbox(ctx, h.store, h.logger, owner, result.Sandbox)
 	apierr.Write(w, http.StatusAccepted, TypeSandboxForking,
 		NewForkActionResponse(result.Sandbox.ID, fork))
 }
@@ -282,6 +380,8 @@ type forkInput struct {
 	failFast       bool
 	idempotencyKey string
 	requestSHA256  [sha256.Size]byte
+	environment    db.EnvironmentChoice
+	monitoring     *bool
 }
 
 // ForkSandboxRequest is the pinned fork request body.
@@ -320,13 +420,9 @@ func parseForkSandbox(r *http.Request) (forkInput, *apierr.Error) {
 		hash = sha256.Sum256(raw)
 	}
 
-	if request.Environment != nil && *request.Environment != "base" {
-		return forkInput{}, coreUnknownEnvironment()
-	}
-	if request.Monitoring != nil {
-		// Same refusal create gives: monitoring is a durable per-sandbox
-		// policy this phase does not store.
-		return forkInput{}, coreInvalidJSON("monitoring is not supported in Phase 0.5")
+	environment, apiErr := environmentChoice(request.Environment, request.NoEnv)
+	if apiErr != nil {
+		return forkInput{}, apiErr
 	}
 	var machine machinetype.Type
 	if request.Type != nil {
@@ -366,6 +462,8 @@ func parseForkSandbox(r *http.Request) (forkInput, *apierr.Error) {
 		failFast:       request.FailFast != nil && *request.FailFast,
 		idempotencyKey: key,
 		requestSHA256:  hash,
+		environment:    environment,
+		monitoring:     request.Monitoring,
 	}, nil
 }
 
@@ -470,6 +568,25 @@ func forkSourceState(source db.Sandbox) *apierr.Error {
 // data is 409 type_too_small. The reservation never shrinks below the source's
 // disk or the generation's disk (A2).
 func forkShape(source db.Sandbox, requested machinetype.Type, latest *db.Generation) (machinetype.Type, db.Resources, *apierr.Error) {
+	needDisk := max(source.Reserved.DiskGiB, source.Desired.DiskGiB)
+	if latest != nil {
+		needDisk = max(needDisk, db.DiskGiBFor(latest.DiskBytes))
+	}
+	return forkReservation(source, requested, needDisk)
+}
+
+// forkPinnedShape is [forkShape] for a fork from a named snapshot: the disk
+// the fork needs, and so type_too_small, is judged by that generation's disk
+// alone. The source's own disk may have grown since the snapshot was cut and
+// does not matter to a fork that restores the older state. An omitted type
+// still inherits the source's.
+func forkPinnedShape(source db.Sandbox, requested machinetype.Type, pinned db.Generation) (machinetype.Type, db.Resources, *apierr.Error) {
+	return forkReservation(source, requested, db.DiskGiBFor(pinned.DiskBytes))
+}
+
+// forkReservation resolves the machine type (an omitted one is the source's) and
+// reserves the larger of its disk and needDisk.
+func forkReservation(source db.Sandbox, requested machinetype.Type, needDisk uint64) (machinetype.Type, db.Resources, *apierr.Error) {
 	machine := requested
 	if machine.Name == "" {
 		inherited, ok := machinetype.Lookup(source.MachineType)
@@ -477,11 +594,6 @@ func forkShape(source db.Sandbox, requested machinetype.Type, latest *db.Generat
 			return machinetype.Type{}, db.Resources{}, forkFailed("the sandbox machine type is unknown")
 		}
 		machine = inherited
-	}
-	sourceDisk := max(source.Reserved.DiskGiB, source.Desired.DiskGiB)
-	needDisk := sourceDisk
-	if latest != nil {
-		needDisk = max(needDisk, db.DiskGiBFor(latest.DiskBytes))
 	}
 	if machine.DiskGiB < needDisk {
 		return machinetype.Type{}, db.Resources{}, apierr.New(http.StatusConflict, "type_too_small",
@@ -497,11 +609,24 @@ func forkShape(source db.Sandbox, requested machinetype.Type, latest *db.Generat
 }
 
 // admissionFailure maps a fork admission failure to the pinned safe error.
-func (h *forkHandler) admissionFailure(ctx context.Context, failFast bool, err error) *apierr.Error {
+//
+// pinned is true for a fork from a named snapshot: a generation that vanished
+// under the admission transaction (purged first) is then stored data that
+// expired, 409 snapshot_data_expired, not a missing snapshot.
+func (h *forkHandler) admissionFailure(ctx context.Context, failFast, pinned bool, err error) *apierr.Error {
 	if ctx.Err() != nil {
 		return nil
 	}
 	if apiErr, ok := errors.AsType[*apierr.Error](err); ok {
+		return apiErr
+	}
+	if apiErr := quotaFailure(err); apiErr != nil {
+		return apiErr
+	}
+	if apiErr := environmentFailure(err); apiErr != nil {
+		return apiErr
+	}
+	if apiErr := retentionFailure(err); apiErr != nil {
 		return apiErr
 	}
 	switch {
@@ -518,6 +643,8 @@ func (h *forkHandler) admissionFailure(ctx context.Context, failFast bool, err e
 		return forkSnapshotsDisabled()
 	case errors.Is(err, db.ErrSnapshotDataExpired):
 		return forkDataExpired()
+	case errors.Is(err, db.ErrSnapshotNotFound) && pinned:
+		return forkSnapshotGone()
 	case errors.Is(err, db.ErrSnapshotNotFound):
 		return apierr.New(http.StatusNotFound, apierr.CodeSnapshotNotFound,
 			"the source snapshot is no longer available")
@@ -553,6 +680,14 @@ func forkSnapshotsDisabled() *apierr.Error {
 func forkDataExpired() *apierr.Error {
 	return apierr.New(http.StatusConflict, apierr.CodeSnapshotDataExpired,
 		"the sandbox data expired and can no longer be forked").Retryable(false)
+}
+
+// forkSnapshotGone is the refusal on the snapshot route for a snapshot whose
+// stored data was purged while its sandbox's data is intact. It keeps the
+// snapshot_data_expired code.
+func forkSnapshotGone() *apierr.Error {
+	return apierr.New(http.StatusConflict, apierr.CodeSnapshotDataExpired,
+		"the snapshot's data is gone and can no longer be forked").Retryable(false)
 }
 
 // forkNoGeneration is the refusal for a stopped sandbox without a completed

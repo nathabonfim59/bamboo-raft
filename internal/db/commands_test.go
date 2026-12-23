@@ -689,7 +689,6 @@ func TestCommandObservationValidation(t *testing.T) {
 		{name: "unknown status", obs: db.CommandObservation{Status: "bogus"}, want: db.ErrInvalidCommandStatus},
 		{name: "negative pid", obs: db.CommandObservation{Status: db.CommandRunning, PID: -1}, want: db.ErrInvalidCommand},
 		{name: "negative stdout", obs: db.CommandObservation{Status: db.CommandRunning, StdoutBytes: -1}, want: db.ErrInvalidCommand},
-		{name: "nul cwd", obs: db.CommandObservation{Status: db.CommandRunning, Cwd: new("/home/user/a\x00b")}, want: db.ErrInvalidCommand},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := s.ObserveCommand(t.Context(), own, sandboxID, rec.ProcessID, tc.obs); !errors.Is(err, tc.want) {
@@ -754,6 +753,10 @@ func TestCommandRecordedTextContract(t *testing.T) {
 		{name: "nul command", command: "echo\x00hi", wantErr: db.ErrInvalidCommand},
 		{name: "invalid utf8 cwd", command: "ok", cwd: new(string([]byte{0xfe})), wantErr: db.ErrInvalidCommand},
 		{name: "nul cwd", command: "ok", cwd: new("/home/user/a\x00b"), wantErr: db.ErrInvalidCommand},
+		{name: "cwd at the limit", command: "ok", cwd: new("/" + strings.Repeat("d", db.MaxCommandPathBytes-1)), wantStored: 2},
+		{name: "cwd one byte over", command: "ok", cwd: new("/" + strings.Repeat("d", db.MaxCommandPathBytes)), wantErr: db.ErrInvalidCommand},
+		{name: "cwd of two-byte characters at the limit", command: "ok", cwd: new(strings.Repeat("é", db.MaxCommandPathBytes/2)), wantStored: 2},
+		{name: "cwd of two-byte characters over", command: "ok", cwd: new(strings.Repeat("é", db.MaxCommandPathBytes/2+1)), wantErr: db.ErrInvalidCommand},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -795,20 +798,57 @@ func TestCommandRecordedTextContract(t *testing.T) {
 		})
 	}
 
-	// A cwd is stored as supplied, without an invented path-length cap.
+	// StartCommand holds the same bound as AllocateCommand.
 	s := dbtestOpen(t)
 	own, sandboxID := commandReady(t, s)
-	longCwd := "/home/user/" + strings.Repeat("d", 10000)
-	rec, err := s.AllocateCommand(t.Context(), own, db.AllocateCommandParams{
-		SandboxID: sandboxID,
-		Command:   "pwd",
-		Cwd:       &longCwd,
-	})
-	if err != nil {
-		t.Fatalf("allocate long cwd: %v", err)
+	tooLong := "/home/user/" + strings.Repeat("d", 10000)
+	if _, err := s.StartCommand(t.Context(), own, db.StartCommandParams{
+		SandboxID: sandboxID, Mode: db.CommandModeSync, Command: "pwd", Cwd: &tooLong,
+	}); !errors.Is(err, db.ErrInvalidCommand) {
+		t.Fatalf("start with a cwd of %d bytes: %v, want ErrInvalidCommand", len(tooLong), err)
 	}
-	if rec.Cwd == nil || *rec.Cwd != longCwd {
-		t.Fatalf("long cwd = %v", rec.Cwd)
+	if got := count(t, s, `SELECT count(*) FROM command_records WHERE sandbox_id = $1`, sandboxID); got != 0 {
+		t.Fatalf("records after a refused cwd = %d, want 0", got)
+	}
+}
+
+// TestCommandObservationDropsUnstorableCwd: the node reports the cwd, so one a
+// record can't hold does not refuse the observation: it is dropped and the
+// request's value stays.
+func TestCommandObservationDropsUnstorableCwd(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cwd  string
+		keep bool
+	}{
+		{"valid", "/home/user/a", true},
+		{"at the limit", "/" + strings.Repeat("d", db.MaxCommandPathBytes-1), true},
+		{"one byte over", "/" + strings.Repeat("d", db.MaxCommandPathBytes), false},
+		{"NUL", "/home/user/a\x00b", false},
+		{"not UTF-8", "/home/\xff", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := dbtestOpen(t)
+			own, sandboxID := commandReady(t, s)
+			requested := "src"
+			rec, err := s.AllocateCommand(t.Context(), own, db.AllocateCommandParams{SandboxID: sandboxID, Command: "pwd", Cwd: &requested})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.ObserveCommand(t.Context(), own, sandboxID, rec.ProcessID, db.CommandObservation{
+				Status: db.CommandRunning, PID: 7, Cwd: &tc.cwd,
+			})
+			if err != nil {
+				t.Fatalf("the observation was refused: %v", err)
+			}
+			want := requested
+			if tc.keep {
+				want = tc.cwd
+			}
+			if got.Cwd == nil || *got.Cwd != want || got.Status != db.CommandRunning {
+				t.Errorf("cwd %v status %s, want %d bytes kept and running", got.Cwd, got.Status, len(want))
+			}
+		})
 	}
 }
 
@@ -951,6 +991,10 @@ func TestCommandMigrationRollbackRefusal(t *testing.T) {
 	}
 	if got := phase1SchemaVersion(t, s); got != 5 {
 		t.Fatalf("schema version after refused rollback = %d, want 5", got)
+	}
+	// The Store reads the newest schema, so go up again before reading.
+	if err := s.Migrate(t.Context()); err != nil {
+		t.Fatalf("up after refused rollback: %v", err)
 	}
 	after, err := s.CommandRecord(t.Context(), own, sandboxID, rec.ProcessID)
 	if err != nil {

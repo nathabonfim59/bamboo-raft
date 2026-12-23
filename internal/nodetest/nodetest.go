@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,53 @@ type Options struct {
 	Phase1 Phase1
 	// Phase2 selects the Phase 2 case groups and the object store (phase2.go).
 	Phase2 Phase2
+	// Phase3 selects the Phase 3 case groups (phase3.go).
+	Phase3 Phase3
+	// Phase4 selects the Phase 4 case groups (phase4.go).
+	Phase4 Phase4
+	// Phase5 selects the Phase 5 case groups (phase5.go).
+	Phase5 Phase5
+	// Phase6 selects the Phase 6 rows no capability selects (phase6.go).
+	Phase6 Phase6
+	// Phase7 selects the Phase 7 case groups (phase7.go).
+	Phase7 Phase7
+
+	// StartListener starts an echo server in a VM for the port stream
+	// cases (Phase3.Ports, Phase3.Relay). FakeHooks sets it for nodefake.
+	StartListener StartListenerFunc
+	// GuestCall makes a guest call from inside a VM for Phase3.GuestCalls.
+	GuestCall GuestCallFunc
+	// Degrade makes a VM fail its health probes for Phase3.Health's
+	// DEGRADED case; without it that case is skipped.
+	Degrade DegradeFunc
+
+	// RestartNode restarts the node process under its running VMs for
+	// Phase4.Output; without it that case is skipped. FakeHooks sets this and
+	// the hooks below for nodefake.
+	RestartNode RestartFunc
+	// CrashHost crashes the node's host for Phase4.Output; without it that
+	// case is skipped.
+	CrashHost RestartFunc
+	// DialSSH connects to a VM's SSH port for the held ingress case of
+	// Phase4.Environment; without it only VM.ingress_held is checked.
+	DialSSH DialSSHFunc
+	// PlantOrphan leaves a quarantined disk copy for Phase4.Erase; without
+	// it EraseSandbox is tested without one.
+	PlantOrphan PlantOrphanFunc
+	// ReadOnlyDir makes a directory in a VM unwritable for
+	// Phase4.Environment; without it that case is skipped. SudoReadOnlyDir is
+	// the one for real VMs.
+	ReadOnlyDir ReadOnlyDirFunc
+	// Traces lists what the node's host still holds of a sandbox, to check
+	// Phase4.Erase and Phase5.Memory from outside the contract; optional.
+	Traces TracesFunc
+	// BreakMemory fails a step of a suspend or memory resume for
+	// Phase5.Memory; without it only the refusals the contract can cause are
+	// tested.
+	BreakMemory BreakMemoryFunc
+	// ReplaceMemoryKey gives the node a new memory key pair for
+	// Phase5.Memory; without it that case is skipped.
+	ReplaceMemoryKey ReplaceMemoryKeyFunc
 }
 
 // Run runs the suite against client.
@@ -48,6 +96,9 @@ func Run(t *testing.T, client nodev1.NodeClient, opts Options) {
 	}
 	if opts.FenceWatch <= 0 {
 		opts.FenceWatch = 3 * time.Second
+	}
+	if opts.Phase2.HydrateTimeout <= 0 {
+		opts.Phase2.HydrateTimeout = 2 * time.Minute
 	}
 	s := &suite{c: client, opts: opts}
 
@@ -75,11 +126,19 @@ func Run(t *testing.T, client nodev1.NodeClient, opts Options) {
 	t.Run("Snapshot", func(t *testing.T) { s.testSnapshot(t, id) })
 	s.runPhase1(t, id)
 	s.runPhase2(t)
+	s.runPhase3(t)
+	s.runPhase4(t)
+	s.runPhase5(t)
+	s.runPhase6(t)
+	s.runPhase7(t)
 }
 
 type suite struct {
 	c    nodev1.NodeClient
 	opts Options
+
+	mu       sync.Mutex
+	nextPort uint32 // guarded by mu (phase3.go)
 }
 
 // create boots a VM and deletes it when the test ends.

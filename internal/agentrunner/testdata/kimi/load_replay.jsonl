@@ -1,0 +1,11 @@
+# hand-written: session/load of a known session: the history is replayed as updates after the request and before its answer, then the prompt's text.
+{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true},"authMethods":[]}}
+#wait session/load
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"OLD PROMPT"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"OLD ANSWER"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"tool_call","toolCallId":"t_old","title":"Bash","kind":"execute","status":"in_progress","rawInput":{"command":"old"}}}}
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t_old","status":"completed","content":[{"type":"content","content":{"type":"text","text":"old out"}}]}}}
+{"jsonrpc":"2.0","id":2,"result":{"configOptions":[{"type":"select","id":"model","category":"model","currentValue":"mock","options":[{"value":"mock","name":"mock-model"},{"value":"other","name":"other-model"}]},{"type":"select","id":"mode","category":"mode","currentValue":"default","options":[{"value":"default","name":"Default"}]}]}}
+#wait-id 3
+{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_k1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Fresh"}}}}
+{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}

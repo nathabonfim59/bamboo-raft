@@ -33,23 +33,36 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Guest_Ping_FullMethodName          = "/bbraft.guest.v1.Guest/Ping"
-	Guest_Exec_FullMethodName          = "/bbraft.guest.v1.Guest/Exec"
-	Guest_PutFile_FullMethodName       = "/bbraft.guest.v1.Guest/PutFile"
-	Guest_Freeze_FullMethodName        = "/bbraft.guest.v1.Guest/Freeze"
-	Guest_Thaw_FullMethodName          = "/bbraft.guest.v1.Guest/Thaw"
-	Guest_StartProcess_FullMethodName  = "/bbraft.guest.v1.Guest/StartProcess"
-	Guest_GetProcess_FullMethodName    = "/bbraft.guest.v1.Guest/GetProcess"
-	Guest_AttachProcess_FullMethodName = "/bbraft.guest.v1.Guest/AttachProcess"
-	Guest_KillProcess_FullMethodName   = "/bbraft.guest.v1.Guest/KillProcess"
-	Guest_ReadFile_FullMethodName      = "/bbraft.guest.v1.Guest/ReadFile"
-	Guest_StatFile_FullMethodName      = "/bbraft.guest.v1.Guest/StatFile"
-	Guest_ListFiles_FullMethodName     = "/bbraft.guest.v1.Guest/ListFiles"
-	Guest_DeleteFile_FullMethodName    = "/bbraft.guest.v1.Guest/DeleteFile"
-	Guest_MakeDir_FullMethodName       = "/bbraft.guest.v1.Guest/MakeDir"
-	Guest_MoveFile_FullMethodName      = "/bbraft.guest.v1.Guest/MoveFile"
-	Guest_ChmodFile_FullMethodName     = "/bbraft.guest.v1.Guest/ChmodFile"
-	Guest_AddSSHKey_FullMethodName     = "/bbraft.guest.v1.Guest/AddSSHKey"
+	Guest_Ping_FullMethodName             = "/bbraft.guest.v1.Guest/Ping"
+	Guest_Exec_FullMethodName             = "/bbraft.guest.v1.Guest/Exec"
+	Guest_PutFile_FullMethodName          = "/bbraft.guest.v1.Guest/PutFile"
+	Guest_Freeze_FullMethodName           = "/bbraft.guest.v1.Guest/Freeze"
+	Guest_Thaw_FullMethodName             = "/bbraft.guest.v1.Guest/Thaw"
+	Guest_StartProcess_FullMethodName     = "/bbraft.guest.v1.Guest/StartProcess"
+	Guest_GetProcess_FullMethodName       = "/bbraft.guest.v1.Guest/GetProcess"
+	Guest_AttachProcess_FullMethodName    = "/bbraft.guest.v1.Guest/AttachProcess"
+	Guest_KillProcess_FullMethodName      = "/bbraft.guest.v1.Guest/KillProcess"
+	Guest_ReadFile_FullMethodName         = "/bbraft.guest.v1.Guest/ReadFile"
+	Guest_StatFile_FullMethodName         = "/bbraft.guest.v1.Guest/StatFile"
+	Guest_ListFiles_FullMethodName        = "/bbraft.guest.v1.Guest/ListFiles"
+	Guest_DeleteFile_FullMethodName       = "/bbraft.guest.v1.Guest/DeleteFile"
+	Guest_MakeDir_FullMethodName          = "/bbraft.guest.v1.Guest/MakeDir"
+	Guest_MoveFile_FullMethodName         = "/bbraft.guest.v1.Guest/MoveFile"
+	Guest_ChmodFile_FullMethodName        = "/bbraft.guest.v1.Guest/ChmodFile"
+	Guest_AddSSHKey_FullMethodName        = "/bbraft.guest.v1.Guest/AddSSHKey"
+	Guest_OpenPort_FullMethodName         = "/bbraft.guest.v1.Guest/OpenPort"
+	Guest_Calls_FullMethodName            = "/bbraft.guest.v1.Guest/Calls"
+	Guest_EnsureDesktop_FullMethodName    = "/bbraft.guest.v1.Guest/EnsureDesktop"
+	Guest_ApplyEnvironment_FullMethodName = "/bbraft.guest.v1.Guest/ApplyEnvironment"
+	Guest_ListProcesses_FullMethodName    = "/bbraft.guest.v1.Guest/ListProcesses"
+	Guest_Stats_FullMethodName            = "/bbraft.guest.v1.Guest/Stats"
+	Guest_PrepareSuspend_FullMethodName   = "/bbraft.guest.v1.Guest/PrepareSuspend"
+	Guest_Resumed_FullMethodName          = "/bbraft.guest.v1.Guest/Resumed"
+	Guest_SetHostname_FullMethodName      = "/bbraft.guest.v1.Guest/SetHostname"
+	Guest_SearchFiles_FullMethodName      = "/bbraft.guest.v1.Guest/SearchFiles"
+	Guest_FindInFiles_FullMethodName      = "/bbraft.guest.v1.Guest/FindInFiles"
+	Guest_ReplaceInFiles_FullMethodName   = "/bbraft.guest.v1.Guest/ReplaceInFiles"
+	Guest_RemoveSSHKeys_FullMethodName    = "/bbraft.guest.v1.Guest/RemoveSSHKeys"
 )
 
 // GuestClient is the client API for Guest service.
@@ -139,6 +152,92 @@ type GuestClient interface {
 	// key that is not one valid public key line (no options, no newlines).
 	// UNAVAILABLE while the guest's host key does not exist yet.
 	AddSSHKey(ctx context.Context, in *AddSSHKeyRequest, opts ...grpc.CallOption) (*AddSSHKeyResponse, error)
+	// OpenPort relays one TCP connection to a port on the guest's loopback
+	// (nodev1.Node.OpenPort with localhost=true). Frames and limits are
+	// nodev1's: the first node frame is `open` (its sandbox_id and localhost
+	// are ignored), the guest answers `opened` once connected, then `data`
+	// both ways (1..65536 bytes each, larger is INVALID_ARGUMENT) and the
+	// node's `close_write` half-closes toward the target; the target's EOF
+	// ends the RPC with OK after the last data. The guest dials 127.0.0.1,
+	// then ::1, and nothing else. INVALID_ARGUMENT port 0 or above 65535 or
+	// bad frame order; UNAVAILABLE refused or reset; DEADLINE_EXCEEDED the
+	// connect took more than 10 s.
+	OpenPort(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[nodev1.PortFrame, nodev1.PortFrame], error)
+	// Calls is the reverse channel for in-VM tools: the NODE opens it (the
+	// node stays the only vsock client) and keeps one open per READY guest;
+	// the guest sends one nodev1.GuestCall per request a local tool made
+	// (over the guest agent's unix socket), and the node answers each with
+	// one nodev1.GuestCallResult with the same call_id (chosen by the guest,
+	// unique per stream). The guest leaves sandbox_id empty; the node
+	// overwrites it in any case. A result with a nonzero code is a call the
+	// node could not deliver or that failed before the server answered (see
+	// nodev1.Node.GuestCalls). When the stream ends, the guest fails its
+	// calls in flight with UNAVAILABLE and waits for the node to open a new
+	// one; the guest never re-sends a call.
+	Calls(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[nodev1.GuestCallResult, nodev1.GuestCall], error)
+	// EnsureDesktop starts the desktop service (Xvfb, window manager, VNC on
+	// loopback, noVNC) if it is not running and returns at once, with
+	// nodev1.Node.EnsureDesktop's meaning: ready=false while starting, then
+	// ready=true with the noVNC port on guest loopback. UNIMPLEMENTED when the
+	// image has no desktop.
+	// view and chrome_profile_dir as in nodev1.EnsureDesktopRequest (same
+	// rules, same INVALID_ARGUMENT). A guest agent that predates them ignores
+	// both fields and starts the full desktop; the node only sends BROWSER to a
+	// guest whose PingResponse.desktop_views is true (an old guest would
+	// silently start the full desktop for a BROWSER request).
+	EnsureDesktop(ctx context.Context, in *EnsureDesktopRequest, opts ...grpc.CallOption) (*nodev1.Desktop, error)
+	// ApplyEnvironment is nodev1.Node.ApplyEnvironment without its ingress
+	// part, which is the node's: the node never sends revision 0 and answers
+	// such a request itself. The rest holds here: full replacement, the rules
+	// per revision, what a scrub removes, the limits, the skipped paths. The
+	// guest keeps the set in its unswapped tmpfs, never on the disk, and finds
+	// it there again when bbraft-guest restarts. Exec and StartProcess merge it
+	// below the env of their request.
+	ApplyEnvironment(ctx context.Context, in *ApplyEnvironmentRequest, opts ...grpc.CallOption) (*nodev1.ApplyEnvironmentResponse, error)
+	// ListProcesses is nodev1.Node.ListProcesses. The guest leaves command_id
+	// empty; the node overwrites it in any case.
+	ListProcesses(ctx context.Context, in *ListProcessesRequest, opts ...grpc.CallOption) (*nodev1.ProcessList, error)
+	// Stats samples this VM for nodev1.Node.SandboxStats. The guest leaves
+	// sandbox_id and every command_id empty; the node overwrites them in any
+	// case and may replace values it measures itself.
+	Stats(ctx context.Context, in *StatsRequest, opts ...grpc.CallOption) (*nodev1.SandboxSample, error)
+	// PrepareSuspend readies the guest for a memory snapshot, in this order:
+	// it freezes the cgroup that holds every command and service of the user
+	// (nothing of the user runs from then on), syncs, drops the page cache when
+	// asked, and freezes the file systems as Freeze does. It returns a lease
+	// token like Freeze, and reports whether the guest uses KVM itself (the
+	// node then keeps no RAM). Thaw with the token undoes all of it, the cgroup
+	// included; so does the guest's watchdog when the lease expires. The lease
+	// runs on the guest's monotonic clock, which does not count a pause of the
+	// VM, so a suspended guest thaws only through Resumed or Thaw. Idempotent
+	// as Freeze: while prepared, it returns the existing lease unchanged.
+	// INVALID_ARGUMENT lease_ms above the guest's maximum lease.
+	// FAILED_PRECONDITION while a Freeze lease is live; likewise Freeze while a
+	// PrepareSuspend lease is live (each is undone only by its own Thaw).
+	PrepareSuspend(ctx context.Context, in *PrepareSuspendRequest, opts ...grpc.CallOption) (*PrepareSuspendResponse, error)
+	// Resumed finishes a memory resume, before the node reports the VM READY,
+	// in this order: it sets the wall clock, adds random_seed to the kernel's
+	// pool and forces a reseed, moves the network to its new address and MAC
+	// and closes the sockets bound to the old address (never loopback ones),
+	// sets the hostname, and then thaws what PrepareSuspend froze. Nothing of
+	// the user runs before it returns. FAILED_PRECONDITION for a lease_token
+	// that is not the current preparation (as Thaw); INVALID_ARGUMENT for a
+	// random_seed that is not 32 bytes, a bad address or hostname.
+	Resumed(ctx context.Context, in *ResumedRequest, opts ...grpc.CallOption) (*ResumedResponse, error)
+	// SetHostname sets the guest's hostname (nodev1.Node.AssignVM): the
+	// running system's and the one systemd reports. Idempotent.
+	// INVALID_ARGUMENT for a bad hostname.
+	SetHostname(ctx context.Context, in *SetHostnameRequest, opts ...grpc.CallOption) (*SetHostnameResponse, error)
+	// SearchFiles is nodev1.Node.SearchFiles, run by the credential-dropped
+	// file helper as the sandbox user: limits, walk order, the walk guard,
+	// errors and truncation as there.
+	SearchFiles(ctx context.Context, in *SearchFilesRequest, opts ...grpc.CallOption) (*nodev1.SearchFilesResponse, error)
+	// FindInFiles is nodev1.Node.FindInFiles, as SearchFiles.
+	FindInFiles(ctx context.Context, in *FindInFilesRequest, opts ...grpc.CallOption) (*nodev1.FindInFilesResponse, error)
+	// ReplaceInFiles is nodev1.Node.ReplaceInFiles, as SearchFiles.
+	ReplaceInFiles(ctx context.Context, in *ReplaceInFilesRequest, opts ...grpc.CallOption) (*nodev1.ReplaceInFilesResponse, error)
+	// RemoveSSHKeys is nodev1.Node.RemoveSSHKeys.
+	RemoveSSHKeys(ctx context.Context, in *RemoveSSHKeysRequest, opts ...grpc.CallOption) (*nodev1.RemoveSSHKeysResponse, error)
 }
 
 type guestClient struct {
@@ -349,6 +448,142 @@ func (c *guestClient) AddSSHKey(ctx context.Context, in *AddSSHKeyRequest, opts 
 	return out, nil
 }
 
+func (c *guestClient) OpenPort(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[nodev1.PortFrame, nodev1.PortFrame], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Guest_ServiceDesc.Streams[4], Guest_OpenPort_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[nodev1.PortFrame, nodev1.PortFrame]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Guest_OpenPortClient = grpc.BidiStreamingClient[nodev1.PortFrame, nodev1.PortFrame]
+
+func (c *guestClient) Calls(ctx context.Context, opts ...grpc.CallOption) (grpc.BidiStreamingClient[nodev1.GuestCallResult, nodev1.GuestCall], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Guest_ServiceDesc.Streams[5], Guest_Calls_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[nodev1.GuestCallResult, nodev1.GuestCall]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Guest_CallsClient = grpc.BidiStreamingClient[nodev1.GuestCallResult, nodev1.GuestCall]
+
+func (c *guestClient) EnsureDesktop(ctx context.Context, in *EnsureDesktopRequest, opts ...grpc.CallOption) (*nodev1.Desktop, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.Desktop)
+	err := c.cc.Invoke(ctx, Guest_EnsureDesktop_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) ApplyEnvironment(ctx context.Context, in *ApplyEnvironmentRequest, opts ...grpc.CallOption) (*nodev1.ApplyEnvironmentResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.ApplyEnvironmentResponse)
+	err := c.cc.Invoke(ctx, Guest_ApplyEnvironment_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) ListProcesses(ctx context.Context, in *ListProcessesRequest, opts ...grpc.CallOption) (*nodev1.ProcessList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.ProcessList)
+	err := c.cc.Invoke(ctx, Guest_ListProcesses_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) Stats(ctx context.Context, in *StatsRequest, opts ...grpc.CallOption) (*nodev1.SandboxSample, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.SandboxSample)
+	err := c.cc.Invoke(ctx, Guest_Stats_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) PrepareSuspend(ctx context.Context, in *PrepareSuspendRequest, opts ...grpc.CallOption) (*PrepareSuspendResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PrepareSuspendResponse)
+	err := c.cc.Invoke(ctx, Guest_PrepareSuspend_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) Resumed(ctx context.Context, in *ResumedRequest, opts ...grpc.CallOption) (*ResumedResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResumedResponse)
+	err := c.cc.Invoke(ctx, Guest_Resumed_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) SetHostname(ctx context.Context, in *SetHostnameRequest, opts ...grpc.CallOption) (*SetHostnameResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SetHostnameResponse)
+	err := c.cc.Invoke(ctx, Guest_SetHostname_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) SearchFiles(ctx context.Context, in *SearchFilesRequest, opts ...grpc.CallOption) (*nodev1.SearchFilesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.SearchFilesResponse)
+	err := c.cc.Invoke(ctx, Guest_SearchFiles_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) FindInFiles(ctx context.Context, in *FindInFilesRequest, opts ...grpc.CallOption) (*nodev1.FindInFilesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.FindInFilesResponse)
+	err := c.cc.Invoke(ctx, Guest_FindInFiles_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) ReplaceInFiles(ctx context.Context, in *ReplaceInFilesRequest, opts ...grpc.CallOption) (*nodev1.ReplaceInFilesResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.ReplaceInFilesResponse)
+	err := c.cc.Invoke(ctx, Guest_ReplaceInFiles_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *guestClient) RemoveSSHKeys(ctx context.Context, in *RemoveSSHKeysRequest, opts ...grpc.CallOption) (*nodev1.RemoveSSHKeysResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(nodev1.RemoveSSHKeysResponse)
+	err := c.cc.Invoke(ctx, Guest_RemoveSSHKeys_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // GuestServer is the server API for Guest service.
 // All implementations must embed UnimplementedGuestServer
 // for forward compatibility.
@@ -436,6 +671,92 @@ type GuestServer interface {
 	// key that is not one valid public key line (no options, no newlines).
 	// UNAVAILABLE while the guest's host key does not exist yet.
 	AddSSHKey(context.Context, *AddSSHKeyRequest) (*AddSSHKeyResponse, error)
+	// OpenPort relays one TCP connection to a port on the guest's loopback
+	// (nodev1.Node.OpenPort with localhost=true). Frames and limits are
+	// nodev1's: the first node frame is `open` (its sandbox_id and localhost
+	// are ignored), the guest answers `opened` once connected, then `data`
+	// both ways (1..65536 bytes each, larger is INVALID_ARGUMENT) and the
+	// node's `close_write` half-closes toward the target; the target's EOF
+	// ends the RPC with OK after the last data. The guest dials 127.0.0.1,
+	// then ::1, and nothing else. INVALID_ARGUMENT port 0 or above 65535 or
+	// bad frame order; UNAVAILABLE refused or reset; DEADLINE_EXCEEDED the
+	// connect took more than 10 s.
+	OpenPort(grpc.BidiStreamingServer[nodev1.PortFrame, nodev1.PortFrame]) error
+	// Calls is the reverse channel for in-VM tools: the NODE opens it (the
+	// node stays the only vsock client) and keeps one open per READY guest;
+	// the guest sends one nodev1.GuestCall per request a local tool made
+	// (over the guest agent's unix socket), and the node answers each with
+	// one nodev1.GuestCallResult with the same call_id (chosen by the guest,
+	// unique per stream). The guest leaves sandbox_id empty; the node
+	// overwrites it in any case. A result with a nonzero code is a call the
+	// node could not deliver or that failed before the server answered (see
+	// nodev1.Node.GuestCalls). When the stream ends, the guest fails its
+	// calls in flight with UNAVAILABLE and waits for the node to open a new
+	// one; the guest never re-sends a call.
+	Calls(grpc.BidiStreamingServer[nodev1.GuestCallResult, nodev1.GuestCall]) error
+	// EnsureDesktop starts the desktop service (Xvfb, window manager, VNC on
+	// loopback, noVNC) if it is not running and returns at once, with
+	// nodev1.Node.EnsureDesktop's meaning: ready=false while starting, then
+	// ready=true with the noVNC port on guest loopback. UNIMPLEMENTED when the
+	// image has no desktop.
+	// view and chrome_profile_dir as in nodev1.EnsureDesktopRequest (same
+	// rules, same INVALID_ARGUMENT). A guest agent that predates them ignores
+	// both fields and starts the full desktop; the node only sends BROWSER to a
+	// guest whose PingResponse.desktop_views is true (an old guest would
+	// silently start the full desktop for a BROWSER request).
+	EnsureDesktop(context.Context, *EnsureDesktopRequest) (*nodev1.Desktop, error)
+	// ApplyEnvironment is nodev1.Node.ApplyEnvironment without its ingress
+	// part, which is the node's: the node never sends revision 0 and answers
+	// such a request itself. The rest holds here: full replacement, the rules
+	// per revision, what a scrub removes, the limits, the skipped paths. The
+	// guest keeps the set in its unswapped tmpfs, never on the disk, and finds
+	// it there again when bbraft-guest restarts. Exec and StartProcess merge it
+	// below the env of their request.
+	ApplyEnvironment(context.Context, *ApplyEnvironmentRequest) (*nodev1.ApplyEnvironmentResponse, error)
+	// ListProcesses is nodev1.Node.ListProcesses. The guest leaves command_id
+	// empty; the node overwrites it in any case.
+	ListProcesses(context.Context, *ListProcessesRequest) (*nodev1.ProcessList, error)
+	// Stats samples this VM for nodev1.Node.SandboxStats. The guest leaves
+	// sandbox_id and every command_id empty; the node overwrites them in any
+	// case and may replace values it measures itself.
+	Stats(context.Context, *StatsRequest) (*nodev1.SandboxSample, error)
+	// PrepareSuspend readies the guest for a memory snapshot, in this order:
+	// it freezes the cgroup that holds every command and service of the user
+	// (nothing of the user runs from then on), syncs, drops the page cache when
+	// asked, and freezes the file systems as Freeze does. It returns a lease
+	// token like Freeze, and reports whether the guest uses KVM itself (the
+	// node then keeps no RAM). Thaw with the token undoes all of it, the cgroup
+	// included; so does the guest's watchdog when the lease expires. The lease
+	// runs on the guest's monotonic clock, which does not count a pause of the
+	// VM, so a suspended guest thaws only through Resumed or Thaw. Idempotent
+	// as Freeze: while prepared, it returns the existing lease unchanged.
+	// INVALID_ARGUMENT lease_ms above the guest's maximum lease.
+	// FAILED_PRECONDITION while a Freeze lease is live; likewise Freeze while a
+	// PrepareSuspend lease is live (each is undone only by its own Thaw).
+	PrepareSuspend(context.Context, *PrepareSuspendRequest) (*PrepareSuspendResponse, error)
+	// Resumed finishes a memory resume, before the node reports the VM READY,
+	// in this order: it sets the wall clock, adds random_seed to the kernel's
+	// pool and forces a reseed, moves the network to its new address and MAC
+	// and closes the sockets bound to the old address (never loopback ones),
+	// sets the hostname, and then thaws what PrepareSuspend froze. Nothing of
+	// the user runs before it returns. FAILED_PRECONDITION for a lease_token
+	// that is not the current preparation (as Thaw); INVALID_ARGUMENT for a
+	// random_seed that is not 32 bytes, a bad address or hostname.
+	Resumed(context.Context, *ResumedRequest) (*ResumedResponse, error)
+	// SetHostname sets the guest's hostname (nodev1.Node.AssignVM): the
+	// running system's and the one systemd reports. Idempotent.
+	// INVALID_ARGUMENT for a bad hostname.
+	SetHostname(context.Context, *SetHostnameRequest) (*SetHostnameResponse, error)
+	// SearchFiles is nodev1.Node.SearchFiles, run by the credential-dropped
+	// file helper as the sandbox user: limits, walk order, the walk guard,
+	// errors and truncation as there.
+	SearchFiles(context.Context, *SearchFilesRequest) (*nodev1.SearchFilesResponse, error)
+	// FindInFiles is nodev1.Node.FindInFiles, as SearchFiles.
+	FindInFiles(context.Context, *FindInFilesRequest) (*nodev1.FindInFilesResponse, error)
+	// ReplaceInFiles is nodev1.Node.ReplaceInFiles, as SearchFiles.
+	ReplaceInFiles(context.Context, *ReplaceInFilesRequest) (*nodev1.ReplaceInFilesResponse, error)
+	// RemoveSSHKeys is nodev1.Node.RemoveSSHKeys.
+	RemoveSSHKeys(context.Context, *RemoveSSHKeysRequest) (*nodev1.RemoveSSHKeysResponse, error)
 	mustEmbedUnimplementedGuestServer()
 }
 
@@ -496,6 +817,45 @@ func (UnimplementedGuestServer) ChmodFile(context.Context, *ChmodFileRequest) (*
 }
 func (UnimplementedGuestServer) AddSSHKey(context.Context, *AddSSHKeyRequest) (*AddSSHKeyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AddSSHKey not implemented")
+}
+func (UnimplementedGuestServer) OpenPort(grpc.BidiStreamingServer[nodev1.PortFrame, nodev1.PortFrame]) error {
+	return status.Error(codes.Unimplemented, "method OpenPort not implemented")
+}
+func (UnimplementedGuestServer) Calls(grpc.BidiStreamingServer[nodev1.GuestCallResult, nodev1.GuestCall]) error {
+	return status.Error(codes.Unimplemented, "method Calls not implemented")
+}
+func (UnimplementedGuestServer) EnsureDesktop(context.Context, *EnsureDesktopRequest) (*nodev1.Desktop, error) {
+	return nil, status.Error(codes.Unimplemented, "method EnsureDesktop not implemented")
+}
+func (UnimplementedGuestServer) ApplyEnvironment(context.Context, *ApplyEnvironmentRequest) (*nodev1.ApplyEnvironmentResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ApplyEnvironment not implemented")
+}
+func (UnimplementedGuestServer) ListProcesses(context.Context, *ListProcessesRequest) (*nodev1.ProcessList, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListProcesses not implemented")
+}
+func (UnimplementedGuestServer) Stats(context.Context, *StatsRequest) (*nodev1.SandboxSample, error) {
+	return nil, status.Error(codes.Unimplemented, "method Stats not implemented")
+}
+func (UnimplementedGuestServer) PrepareSuspend(context.Context, *PrepareSuspendRequest) (*PrepareSuspendResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PrepareSuspend not implemented")
+}
+func (UnimplementedGuestServer) Resumed(context.Context, *ResumedRequest) (*ResumedResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Resumed not implemented")
+}
+func (UnimplementedGuestServer) SetHostname(context.Context, *SetHostnameRequest) (*SetHostnameResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetHostname not implemented")
+}
+func (UnimplementedGuestServer) SearchFiles(context.Context, *SearchFilesRequest) (*nodev1.SearchFilesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SearchFiles not implemented")
+}
+func (UnimplementedGuestServer) FindInFiles(context.Context, *FindInFilesRequest) (*nodev1.FindInFilesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FindInFiles not implemented")
+}
+func (UnimplementedGuestServer) ReplaceInFiles(context.Context, *ReplaceInFilesRequest) (*nodev1.ReplaceInFilesResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReplaceInFiles not implemented")
+}
+func (UnimplementedGuestServer) RemoveSSHKeys(context.Context, *RemoveSSHKeysRequest) (*nodev1.RemoveSSHKeysResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RemoveSSHKeys not implemented")
 }
 func (UnimplementedGuestServer) mustEmbedUnimplementedGuestServer() {}
 func (UnimplementedGuestServer) testEmbeddedByValue()               {}
@@ -792,6 +1152,218 @@ func _Guest_AddSSHKey_Handler(srv interface{}, ctx context.Context, dec func(int
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Guest_OpenPort_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(GuestServer).OpenPort(&grpc.GenericServerStream[nodev1.PortFrame, nodev1.PortFrame]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Guest_OpenPortServer = grpc.BidiStreamingServer[nodev1.PortFrame, nodev1.PortFrame]
+
+func _Guest_Calls_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(GuestServer).Calls(&grpc.GenericServerStream[nodev1.GuestCallResult, nodev1.GuestCall]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Guest_CallsServer = grpc.BidiStreamingServer[nodev1.GuestCallResult, nodev1.GuestCall]
+
+func _Guest_EnsureDesktop_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnsureDesktopRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).EnsureDesktop(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_EnsureDesktop_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).EnsureDesktop(ctx, req.(*EnsureDesktopRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_ApplyEnvironment_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyEnvironmentRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).ApplyEnvironment(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_ApplyEnvironment_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).ApplyEnvironment(ctx, req.(*ApplyEnvironmentRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_ListProcesses_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListProcessesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).ListProcesses(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_ListProcesses_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).ListProcesses(ctx, req.(*ListProcessesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_Stats_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StatsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).Stats(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_Stats_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).Stats(ctx, req.(*StatsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_PrepareSuspend_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PrepareSuspendRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).PrepareSuspend(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_PrepareSuspend_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).PrepareSuspend(ctx, req.(*PrepareSuspendRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_Resumed_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResumedRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).Resumed(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_Resumed_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).Resumed(ctx, req.(*ResumedRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_SetHostname_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetHostnameRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).SetHostname(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_SetHostname_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).SetHostname(ctx, req.(*SetHostnameRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_SearchFiles_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SearchFilesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).SearchFiles(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_SearchFiles_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).SearchFiles(ctx, req.(*SearchFilesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_FindInFiles_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FindInFilesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).FindInFiles(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_FindInFiles_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).FindInFiles(ctx, req.(*FindInFilesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_ReplaceInFiles_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReplaceInFilesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).ReplaceInFiles(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_ReplaceInFiles_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).ReplaceInFiles(ctx, req.(*ReplaceInFilesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Guest_RemoveSSHKeys_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RemoveSSHKeysRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(GuestServer).RemoveSSHKeys(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Guest_RemoveSSHKeys_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(GuestServer).RemoveSSHKeys(ctx, req.(*RemoveSSHKeysRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Guest_ServiceDesc is the grpc.ServiceDesc for Guest service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -851,6 +1423,50 @@ var Guest_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "AddSSHKey",
 			Handler:    _Guest_AddSSHKey_Handler,
 		},
+		{
+			MethodName: "EnsureDesktop",
+			Handler:    _Guest_EnsureDesktop_Handler,
+		},
+		{
+			MethodName: "ApplyEnvironment",
+			Handler:    _Guest_ApplyEnvironment_Handler,
+		},
+		{
+			MethodName: "ListProcesses",
+			Handler:    _Guest_ListProcesses_Handler,
+		},
+		{
+			MethodName: "Stats",
+			Handler:    _Guest_Stats_Handler,
+		},
+		{
+			MethodName: "PrepareSuspend",
+			Handler:    _Guest_PrepareSuspend_Handler,
+		},
+		{
+			MethodName: "Resumed",
+			Handler:    _Guest_Resumed_Handler,
+		},
+		{
+			MethodName: "SetHostname",
+			Handler:    _Guest_SetHostname_Handler,
+		},
+		{
+			MethodName: "SearchFiles",
+			Handler:    _Guest_SearchFiles_Handler,
+		},
+		{
+			MethodName: "FindInFiles",
+			Handler:    _Guest_FindInFiles_Handler,
+		},
+		{
+			MethodName: "ReplaceInFiles",
+			Handler:    _Guest_ReplaceInFiles_Handler,
+		},
+		{
+			MethodName: "RemoveSSHKeys",
+			Handler:    _Guest_RemoveSSHKeys_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -871,6 +1487,190 @@ var Guest_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "ReadFile",
 			Handler:       _Guest_ReadFile_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "OpenPort",
+			Handler:       _Guest_OpenPort_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "Calls",
+			Handler:       _Guest_Calls_Handler,
+			ServerStreams: true,
+			ClientStreams: true,
+		},
+	},
+	Metadata: "bbraft/guest/v1/guest.proto",
+}
+
+const (
+	Inspector_Tree_FullMethodName = "/bbraft.guest.v1.Inspector/Tree"
+	Inspector_Read_FullMethodName = "/bbraft.guest.v1.Inspector/Read"
+)
+
+// InspectorClient is the client API for Inspector service.
+//
+// For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
+//
+// Inspector is served by bbraft-guest in inspector mode only, as PID 1 of an
+// inspector's initramfs (nodev1.Node "The inspector"), with Guest.Ping for
+// readiness; every other Guest RPC is UNIMPLEMENTED there, and Inspector is
+// UNIMPLEMENTED in a sandbox. The agent mounts the base image (the first
+// disk) and the snapshot (the second) read-only, without journal replay,
+// setuid, devices or exec, and serves both nodev1 halves without the
+// inspector id: one guest is one inspector. Errors and their InspectError
+// details are nodev1's; the node passes them on unchanged, after checking
+// every path, size and link target as nodev1 says.
+type InspectorClient interface {
+	// Tree is nodev1.Node.InspectTree. The guest leaves InspectEntry.system
+	// false; the node sets it.
+	Tree(ctx context.Context, in *TreeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[nodev1.InspectTreeResponse], error)
+	// Read is nodev1.Node.InspectRead.
+	Read(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[nodev1.InspectReadResponse], error)
+}
+
+type inspectorClient struct {
+	cc grpc.ClientConnInterface
+}
+
+func NewInspectorClient(cc grpc.ClientConnInterface) InspectorClient {
+	return &inspectorClient{cc}
+}
+
+func (c *inspectorClient) Tree(ctx context.Context, in *TreeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[nodev1.InspectTreeResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Inspector_ServiceDesc.Streams[0], Inspector_Tree_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[TreeRequest, nodev1.InspectTreeResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Inspector_TreeClient = grpc.ServerStreamingClient[nodev1.InspectTreeResponse]
+
+func (c *inspectorClient) Read(ctx context.Context, in *ReadRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[nodev1.InspectReadResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Inspector_ServiceDesc.Streams[1], Inspector_Read_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReadRequest, nodev1.InspectReadResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Inspector_ReadClient = grpc.ServerStreamingClient[nodev1.InspectReadResponse]
+
+// InspectorServer is the server API for Inspector service.
+// All implementations must embed UnimplementedInspectorServer
+// for forward compatibility.
+//
+// Inspector is served by bbraft-guest in inspector mode only, as PID 1 of an
+// inspector's initramfs (nodev1.Node "The inspector"), with Guest.Ping for
+// readiness; every other Guest RPC is UNIMPLEMENTED there, and Inspector is
+// UNIMPLEMENTED in a sandbox. The agent mounts the base image (the first
+// disk) and the snapshot (the second) read-only, without journal replay,
+// setuid, devices or exec, and serves both nodev1 halves without the
+// inspector id: one guest is one inspector. Errors and their InspectError
+// details are nodev1's; the node passes them on unchanged, after checking
+// every path, size and link target as nodev1 says.
+type InspectorServer interface {
+	// Tree is nodev1.Node.InspectTree. The guest leaves InspectEntry.system
+	// false; the node sets it.
+	Tree(*TreeRequest, grpc.ServerStreamingServer[nodev1.InspectTreeResponse]) error
+	// Read is nodev1.Node.InspectRead.
+	Read(*ReadRequest, grpc.ServerStreamingServer[nodev1.InspectReadResponse]) error
+	mustEmbedUnimplementedInspectorServer()
+}
+
+// UnimplementedInspectorServer must be embedded to have
+// forward compatible implementations.
+//
+// NOTE: this should be embedded by value instead of pointer to avoid a nil
+// pointer dereference when methods are called.
+type UnimplementedInspectorServer struct{}
+
+func (UnimplementedInspectorServer) Tree(*TreeRequest, grpc.ServerStreamingServer[nodev1.InspectTreeResponse]) error {
+	return status.Error(codes.Unimplemented, "method Tree not implemented")
+}
+func (UnimplementedInspectorServer) Read(*ReadRequest, grpc.ServerStreamingServer[nodev1.InspectReadResponse]) error {
+	return status.Error(codes.Unimplemented, "method Read not implemented")
+}
+func (UnimplementedInspectorServer) mustEmbedUnimplementedInspectorServer() {}
+func (UnimplementedInspectorServer) testEmbeddedByValue()                   {}
+
+// UnsafeInspectorServer may be embedded to opt out of forward compatibility for this service.
+// Use of this interface is not recommended, as added methods to InspectorServer will
+// result in compilation errors.
+type UnsafeInspectorServer interface {
+	mustEmbedUnimplementedInspectorServer()
+}
+
+func RegisterInspectorServer(s grpc.ServiceRegistrar, srv InspectorServer) {
+	// If the following call panics, it indicates UnimplementedInspectorServer was
+	// embedded by pointer and is nil.  This will cause panics if an
+	// unimplemented method is ever invoked, so we test this at initialization
+	// time to prevent it from happening at runtime later due to I/O.
+	if t, ok := srv.(interface{ testEmbeddedByValue() }); ok {
+		t.testEmbeddedByValue()
+	}
+	s.RegisterService(&Inspector_ServiceDesc, srv)
+}
+
+func _Inspector_Tree_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(TreeRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(InspectorServer).Tree(m, &grpc.GenericServerStream[TreeRequest, nodev1.InspectTreeResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Inspector_TreeServer = grpc.ServerStreamingServer[nodev1.InspectTreeResponse]
+
+func _Inspector_Read_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReadRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(InspectorServer).Read(m, &grpc.GenericServerStream[ReadRequest, nodev1.InspectReadResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Inspector_ReadServer = grpc.ServerStreamingServer[nodev1.InspectReadResponse]
+
+// Inspector_ServiceDesc is the grpc.ServiceDesc for Inspector service.
+// It's only intended for direct use with grpc.RegisterService,
+// and not to be introspected or modified (even as a copy)
+var Inspector_ServiceDesc = grpc.ServiceDesc{
+	ServiceName: "bbraft.guest.v1.Inspector",
+	HandlerType: (*InspectorServer)(nil),
+	Methods:     []grpc.MethodDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Tree",
+			Handler:       _Inspector_Tree_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "Read",
+			Handler:       _Inspector_Read_Handler,
 			ServerStreams: true,
 		},
 	},

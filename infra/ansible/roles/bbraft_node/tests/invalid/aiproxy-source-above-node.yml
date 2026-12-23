@@ -1,0 +1,4 @@
+---
+bbraft_node_aiproxy_forward: "ai.example.test:443"
+bbraft_node_aiproxy_max_conns: 4
+bbraft_node_aiproxy_max_conns_per_source: 5

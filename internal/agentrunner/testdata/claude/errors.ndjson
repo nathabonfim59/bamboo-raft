@@ -1,0 +1,10 @@
+# hand-written from the documented result subtypes; M0 replaces it with a recording.
+# Four turns that end in an error, one process.
+#wait-user
+{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":3,"modelUsage":{}}
+#wait-user
+{"type":"result","subtype":"error_max_budget_usd","is_error":true,"modelUsage":{}}
+#wait-user
+{"type":"result","subtype":"error_during_execution","is_error":true,"errors":["tool crashed","second"],"modelUsage":{}}
+#wait-user
+{"type":"result","subtype":"success","is_error":true,"result":"Invalid API key · Please run /login","modelUsage":{}}

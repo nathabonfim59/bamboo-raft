@@ -64,7 +64,7 @@ func newFixtureHelperEnv(t *testing.T, fixture string, extra ...string) *helperF
 		credential: func() (*syscall.Credential, error) {
 			return &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), NoSetGroups: true}, nil
 		},
-		extraEnv: append([]string{helperFixtureEnvName + "=" + fixture}, extra...),
+		extraEnv: append([]string{helperRaceEnv, helperFixtureEnvName + "=" + fixture}, extra...),
 	}
 }
 

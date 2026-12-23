@@ -27,6 +27,9 @@ records that argv, serves one QMP connection, and behaves per environment:
   FAKE_STAGE_FILE file to append "quit-received" to when quit arrives (lets a
                   test interrupt exactly inside the cleanup window)
 
+It answers qmp_capabilities, query-status, query-cpus-fast, query-machines
+and quit.
+
 It speaks exactly the wire protocol internal/node/qmp expects: a greeting
 line, then newline-delimited JSON replies whose id matches the request.
 """
@@ -114,6 +117,17 @@ def main() -> int:
             send({"return": result, "id": mid})
         elif command == "query-cpus-fast":
             send({"return": cpus, "id": mid})
+        elif command == "query-machines":
+            # The probe resolves the q35 alias to a versioned machine type on
+            # its connection (qemu.QueryQ35Machine). Like Ubuntu's QEMU 8.2
+            # the alias is on a distribution name and on the upstream name
+            # pc-q35-<major>.<minor> of the greeting's version (8.2.2 above).
+            send({"return": [
+                {"name": "pc-q35-noble", "alias": "q35"},
+                {"name": "pc-q35-8.2", "alias": "q35"},
+                {"name": "pc-q35-8.1"},
+                {"name": "pc-i440fx-8.2", "alias": "pc"},
+            ], "id": mid})
         elif command == "quit":
             stage = os.environ.get("FAKE_STAGE_FILE")
             if stage:

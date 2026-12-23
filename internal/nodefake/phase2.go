@@ -134,6 +134,7 @@ func (n *Node) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest) (*
 		switch err := n.Store.PutIfAbsent(ctx, snapformat.ChunkKey(h), bytes.NewReader(obj), int64(len(obj))); {
 		case err == nil:
 			gen.ChunksUploaded++
+			n.noteChunk(h)
 			gen.BytesUploaded += uint64(len(obj))
 		case errors.Is(err, objstore.ErrExists):
 		default:
@@ -152,6 +153,9 @@ func (n *Node) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest) (*
 		return nil, storeError("put manifest", err)
 	}
 	gen.BytesUploaded += uint64(len(b))
+	n.mu.Lock()
+	n.noteManifestLocked(key)
+	n.mu.Unlock()
 	return gen, nil
 }
 
@@ -172,6 +176,8 @@ func (n *Node) ResetVM(ctx context.Context, req *nodev1.ResetVMRequest) (*nodev1
 	}
 	vm.State = nodev1.VMState_VM_STATE_BOOTING
 	vm.Error = ""
+	n.endCommandsLocked(id, nodev1.CommandStatus_COMMAND_STATUS_LOST, false)
+	n.endRAMLocked(id)
 	bctx, cancel := context.WithCancel(context.Background())
 	bt := &booting{cancel: cancel, done: make(chan struct{})}
 	n.boots[id] = bt
@@ -180,6 +186,7 @@ func (n *Node) ResetVM(ctx context.Context, req *nodev1.ResetVMRequest) (*nodev1
 	go func() {
 		defer close(bt.done)
 		defer cancel()
+		n.endPhase3(id, false)
 		n.killProcs(id, true)
 		var err error
 		if n.BootDelay > 0 {
@@ -203,6 +210,9 @@ func (n *Node) ResetVM(ctx context.Context, req *nodev1.ResetVMRequest) (*nodev1
 		n.markLostLocked(id)
 		vm.State = nodev1.VMState_VM_STATE_READY
 		vm.StartedAtUnixMs = time.Now().UnixMilli()
+		if !n.DisablePhase5 {
+			n.restored[id] = nodev1.RestoredFrom_RESTORED_FROM_DISK
+		}
 	}()
 	return n.waitReady(ctx, vm)
 }
@@ -265,6 +275,7 @@ func (n *Node) restoreManifest(ctx context.Context, m *snapformat.Manifest, dir 
 		if err != nil {
 			return err
 		}
+		n.noteChunk(e.Hash)
 		stream.Write(buf)
 	}
 	return untarDir(&stream, dir)
@@ -300,6 +311,9 @@ func tarDir(dir string) ([]byte, error) {
 		rel, err := filepath.Rel(dir, p)
 		if err != nil || rel == "." {
 			return err
+		}
+		if rel == runDir {
+			return fs.SkipDir // guest RAM is not on the disk
 		}
 		info, err := d.Info()
 		if err != nil {

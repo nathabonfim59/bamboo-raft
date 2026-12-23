@@ -1,6 +1,9 @@
 package api
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // DeletionKind is the resource kind of a deletion operation.
 type DeletionKind string
@@ -78,4 +81,21 @@ func NewDeletionOperationResponse(op DeletionOperation) DeletionOperationRespons
 // /api/v1/sandboxes/{sandboxId} (type sandbox.deleting).
 func NewSandboxDeletingResponse(op DeletionOperation) DeletionOperationResponse {
 	return DeletionOperationResponse{SuccessBase: success(TypeSandboxDeleting), Operation: op}
+}
+
+// ValidDeletionOperationID reports whether s has the shape of a deletion
+// operation id: bdop_ and 32 lowercase hex digits, the pattern of
+// api/bbraft-v1.yaml and api/bbraft-ext.yaml. The database makes the ids; the
+// API and the CLI check them with this.
+func ValidDeletionOperationID(s string) bool {
+	rest, ok := strings.CutPrefix(s, "bdop_")
+	if !ok || len(rest) != 32 {
+		return false
+	}
+	for i := range len(rest) {
+		if c := rest[i]; (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
 }

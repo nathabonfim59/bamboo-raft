@@ -1,8 +1,8 @@
 package lifecycle_test
 
 // Node loss: the sandboxes of a node not observed connected for the grace
-// continue on another node from their last generation, become error
-// node_lost when there is nothing to restore, or keep only their generation
+// continue on another node from their last generation, are archived with their
+// disk kept when there is nothing to restore, or keep only their generation
 // when stopped; a returning node has its stale copies deleted first. Also the
 // stop that takes over a cross-node restore before anything exists on the new
 // node. PostgreSQL plus nodefakes sharing one memstore through nodelink and
@@ -12,14 +12,20 @@ package lifecycle_test
 // themselves (nlUp, nlDown) to stand for the observations it would make.
 
 import (
+	"errors"
 	"log/slog"
 	"os"
 	"sync"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/lifecycle"
+	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
+	"github.com/nathabonfim59/bamboo-raft/internal/scheduler"
 )
 
 // nlGrace is the node-loss grace of the test workers.
@@ -215,17 +221,42 @@ func TestNodeLossBlipMovesNothing(t *testing.T) {
 	}
 }
 
-// TestNodeLossWithoutGenerationFails: a ready sandbox with nothing to
-// restore from (no generation yet, or snapshots off) becomes error
-// node_lost with no node and nothing reserved; node-a's copy is deleted when
-// it returns and the row stays as it was.
-func TestNodeLossWithoutGenerationFails(t *testing.T) {
+// nlVM reads node-a's own view of the sandbox's VM, whatever its link state.
+func nlVM(t *testing.T, r *rsmEnv, sandboxID string) *nodev1.VM {
+	t.Helper()
+	vm, err := r.nodes["node-a"].Node.GetVM(t.Context(), &nodev1.GetVMRequest{SandboxId: sandboxID})
+	if err != nil {
+		t.Fatalf("node-a's copy: %v", err)
+	}
+	return vm
+}
+
+// nlArchiveLost loses node-a and runs the round that archives sbx, whose disk
+// is in no generation.
+func nlArchiveLost(t *testing.T, r *rsmEnv, w *lifecycle.Worker, sbx db.Sandbox) db.Sandbox {
+	t.Helper()
+	nlLoseA(t, r)
+	w.ReapOnce(t.Context())
+	got := r.sandbox(t, r.own, sbx.ID)
+	if got.State != db.StateArchived || got.ErrorReason != db.NodeLostReason {
+		t.Fatalf("state=%s reason=%q, want archived node_lost", got.State, got.ErrorReason)
+	}
+	return got
+}
+
+// TestNodeLossWithoutGenerationKeepsDisk: a ready sandbox with nothing to
+// restore from (no generation yet, or snapshots off) is archived as node_lost.
+// Its disk on node-a is the only copy: it stays the sandbox's, reserved, with
+// no eviction, and only its vCPUs and memory are released. A resume waits for
+// node-a. When node-a returns, the VM that still runs there is stopped, not
+// deleted, and a resume boots the same disk.
+func TestNodeLossWithoutGenerationKeepsDisk(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		boot func(t *testing.T, r *rsmEnv) db.Sandbox
 	}{
 		{"no generation yet", func(t *testing.T, r *rsmEnv) db.Sandbox {
-			return r.bootWithNote(t, "node-a", "never snapshotted")
+			return r.bootWithNote(t, "node-a", "")
 		}},
 		{"snapshots off", func(t *testing.T, r *rsmEnv) db.Sandbox {
 			return genCreate(t, r.lifecycleEnv, r.w, r.own, new(false))
@@ -233,38 +264,200 @@ func TestNodeLossWithoutGenerationFails(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := newRsmEnv(t, "node-a", "node-b")
+			a := r.nodes["node-a"]
 			logs := &genLogBuffer{}
 			w := nlWorker(t, r, nlGrace, logs)
 			sbx := tc.boot(t, r)
+			r.writeNote(t, a, sbx.ID, "only copy")
+			diskOnly := db.Resources{DiskGiB: sbx.Reserved.DiskGiB}
 
-			nlLoseA(t, r)
-			w.ReapOnce(t.Context())
-			got := r.sandbox(t, r.own, sbx.ID)
+			lost := nlArchiveLost(t, r, w, sbx)
 			switch {
-			case got.State != db.StateError || got.ErrorReason != db.NodeLostReason:
-				t.Fatalf("state=%s reason=%q, want error node_lost", got.State, got.ErrorReason)
-			case got.NodeID != nil || got.DiskNodeID != nil:
-				t.Fatalf("node=%v disk=%v, want none", got.NodeID, got.DiskNodeID)
-			case got.Reserved != (db.Resources{}):
-				t.Fatalf("reserved = %+v", got.Reserved)
+			case derefString(lost.NodeID) != "node-a" || derefString(lost.DiskNodeID) != "node-a" || !lost.KeptDiskUnsaved:
+				t.Fatalf("node=%v disk=%v unsaved=%v, want the only copy on node-a", lost.NodeID, lost.DiskNodeID, lost.KeptDiskUnsaved)
+			case lost.Reserved != diskOnly || lost.StoppedAt == nil:
+				t.Fatalf("reserved=%+v stopped=%v, want %+v", lost.Reserved, lost.StoppedAt, diskOnly)
 			}
-			if res := r.nodeReserved(t, "node-a"); res != (db.Resources{}) {
-				t.Fatalf("node-a still reserved: %+v", res)
+			for _, typ := range []string{"state.archived", "stop.completed"} {
+				if n := keptEventReasons(t, r.lifecycleEnv, sbx.ID, typ, db.NodeLostReason); n != 1 {
+					t.Errorf("%s events with the reason = %d, want 1", typ, n)
+				}
 			}
-			if ev := r.evictions(t, sbx.ID); len(ev) != 1 || ev[0].node != "node-a" || !ev[0].open {
-				t.Fatalf("evictions = %+v, want one open node-a row", ev)
+			_, err := r.sched.Resume(t.Context(), scheduler.ResumeRequest{Owner: r.own, SandboxID: sbx.ID})
+			if !errors.Is(err, db.ErrKeptDiskUnsaved) || !errors.Is(err, scheduler.ErrNoNode) {
+				t.Fatalf("resume with node-a away = %v, want ErrKeptDiskUnsaved with ErrNoNode", err)
 			}
 
+			// Neither more rounds without node-a nor its return change the row.
+			unchanged := func(when string) {
+				t.Helper()
+				if got := r.sandbox(t, r.own, sbx.ID); got.Version != lost.Version {
+					t.Fatalf("%s: the row changed: %s (%s) v%d, was v%d", when, got.State, got.ErrorReason, got.Version, lost.Version)
+				}
+				if res := r.nodeReserved(t, "node-a"); res != diskOnly {
+					t.Fatalf("%s: node-a reserved = %+v, want %+v", when, res, diskOnly)
+				}
+				if ev := r.evictions(t, sbx.ID); len(ev) != 0 {
+					t.Fatalf("%s: evictions = %+v, want none", when, ev)
+				}
+			}
+			nlUp(t, r, "node-b")
+			w.ReapOnce(t.Context())
+			unchanged("a later round")
+			if state := nlVM(t, r, sbx.ID).GetState(); state != nodev1.VMState_VM_STATE_READY {
+				t.Fatalf("node-a's VM is %s while the link is down (test premise: it runs)", state)
+			}
 			nlReturnA(t, r, w)
-			if r.nodes["node-a"].hasVM(t, sbx.ID) {
-				t.Fatal("node-a kept the failed sandbox's VM")
+			unchanged("node-a back")
+			if state := nlVM(t, r, sbx.ID).GetState(); state != nodev1.VMState_VM_STATE_STOPPED {
+				t.Fatalf("node-a's VM is %s after its return, want STOPPED", state)
 			}
-			if n := logs.count("unknown VM preserved") + logs.count("evicted VM is the sandbox's current VM"); n != 0 {
-				t.Fatalf("the copy was reported %d times instead of deleted", n)
+			w.ReapOnce(t.Context())
+			if n := a.stopCalls(); n != 1 {
+				t.Fatalf("StopVM calls = %d, want 1", n)
 			}
-			if after := r.sandbox(t, r.own, sbx.ID); after.State != db.StateError || after.ErrorReason != db.NodeLostReason {
-				t.Fatalf("after the return: %s (%s)", after.State, after.ErrorReason)
+			if n := logs.count("unknown VM preserved"); n != 0 {
+				t.Fatalf("the kept VM was reported unknown %d times", n)
 			}
+
+			r.resume(t, sbx.ID)
+			if !mustProcess(t, r.w) {
+				t.Fatal("resume job not claimed")
+			}
+			got := r.sandbox(t, r.own, sbx.ID)
+			if got.State != db.StateReady || derefString(got.NodeID) != "node-a" || got.KeptDiskUnsaved || got.ErrorReason != "" {
+				t.Fatalf("after the resume: %s (%s) on %v unsaved %v", got.State, got.ErrorReason, got.NodeID, got.KeptDiskUnsaved)
+			}
+			keptNote(t, a, sbx.ID, "only copy")
+			if res := r.nodeReserved(t, "node-a"); res != sbx.Reserved {
+				t.Fatalf("node-a reserved after the resume = %+v, want %+v", res, sbx.Reserved)
+			}
+		})
+	}
+}
+
+// TestNodeLossReturnedVMStopIsRetried: a StopVM that fails when node-a returns
+// changes nothing and deletes nothing; the next round stops the VM.
+func TestNodeLossReturnedVMStopIsRetried(t *testing.T) {
+	r := newRsmEnv(t, "node-a", "node-b")
+	a := r.nodes["node-a"]
+	w := nlWorker(t, r, nlGrace, nil)
+	sbx := r.bootWithNote(t, "node-a", "only copy")
+	lost := nlArchiveLost(t, r, w, sbx)
+
+	a.setStopErr(status.Error(codes.Internal, "QEMU does not answer"))
+	nlReturnA(t, r, w)
+	if n, state := a.stopCalls(), nlVM(t, r, sbx.ID).GetState(); n != 1 || state != nodev1.VMState_VM_STATE_READY {
+		t.Fatalf("StopVM calls = %d, VM %s; want one refused call and the VM as it was", n, state)
+	}
+	a.setStopErr(nil)
+	w.ReapOnce(t.Context())
+	if state := nlVM(t, r, sbx.ID).GetState(); state != nodev1.VMState_VM_STATE_STOPPED {
+		t.Fatalf("VM is %s after the next round, want STOPPED", state)
+	}
+	if got := r.sandbox(t, r.own, sbx.ID); got.Version != lost.Version {
+		t.Fatalf("the row changed: %s v%d, was v%d", got.State, got.Version, lost.Version)
+	}
+	keptNote(t, a, sbx.ID, "only copy")
+}
+
+// TestResumeStopsVMThatOutlivedNodeLoss: node-a is back and the user resumes
+// before the reaper stopped the VM that ran on. StartVM would return that VM
+// unchanged, so the resume stops it first and the requested size applies. A
+// resume that takes over a stop whose VM still runs (control) leaves it alone.
+func TestResumeStopsVMThatOutlivedNodeLoss(t *testing.T) {
+	t.Run("after node loss", func(t *testing.T) {
+		r := newRsmEnv(t, "node-a", "node-b")
+		a := r.nodes["node-a"]
+		w := nlWorker(t, r, nlGrace, nil)
+		sbx := r.bootWithNote(t, "node-a", "only copy")
+		nlArchiveLost(t, r, w, sbx)
+		a.connect(t)
+		nlUp(t, r, "node-a")
+
+		want := db.Resources{VCPUs: 2, MemoryMiB: 1024, DiskGiB: 1}
+		if _, err := r.sched.Resume(t.Context(), scheduler.ResumeRequest{
+			Owner: r.own, SandboxID: sbx.ID, MachineType: "default", Resources: want,
+		}); err != nil {
+			t.Fatalf("resume: %v", err)
+		}
+		if !mustProcess(t, r.w) {
+			t.Fatal("resume job not claimed")
+		}
+		if got := r.sandbox(t, r.own, sbx.ID); got.State != db.StateReady || got.KeptDiskUnsaved {
+			t.Fatalf("after the resume: %s (%s) unsaved %v", got.State, got.ErrorReason, got.KeptDiskUnsaved)
+		}
+		vm := nlVM(t, r, sbx.ID)
+		if vm.GetState() != nodev1.VMState_VM_STATE_READY || vm.GetResources().GetVcpus() != want.VCPUs || vm.GetResources().GetMemoryMib() != want.MemoryMiB {
+			t.Fatalf("VM = %s with %v, want READY with %+v", vm.GetState(), vm.GetResources(), want)
+		}
+		if n := a.stopCalls(); n != 1 {
+			t.Fatalf("StopVM calls = %d, want 1", n)
+		}
+		keptNote(t, a, sbx.ID, "only copy")
+		if res := r.nodeReserved(t, "node-a"); res != want {
+			t.Fatalf("node-a reserved = %+v, want %+v", res, want)
+		}
+	})
+	t.Run("taken over stop (control)", func(t *testing.T) {
+		r := newRsmEnv(t, "node-a")
+		sbx := r.bootWithNote(t, "node-a", "still running")
+		keptTakeOver(t, r, sbx, false)
+		if !mustProcess(t, r.w) {
+			t.Fatal("resume job not claimed")
+		}
+		if got := r.sandbox(t, r.own, sbx.ID); got.State != db.StateReady {
+			t.Fatalf("after the resume: %s (%s)", got.State, got.ErrorReason)
+		}
+		if n := r.nodes["node-a"].stopCalls(); n != 0 {
+			t.Fatalf("StopVM calls = %d, want 0", n)
+		}
+	})
+}
+
+// TestNodeLossKeptDiskDeletedAndExpired: the user's delete and both retentions
+// are accepted while node-a is lost. Its copy is then no longer anyone's, so
+// node-a deletes it when it returns and nothing stays reserved.
+func TestNodeLossKeptDiskDeletedAndExpired(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		accept func(t *testing.T, r *rsmEnv, id string) error
+	}{
+		{"user delete", func(t *testing.T, r *rsmEnv, id string) error {
+			_, _, err := r.store.AcceptSandboxDeletion(t.Context(), r.own, id, db.DeletionExplicit)
+			return err
+		}},
+		{"data retention", func(t *testing.T, r *rsmEnv, id string) error {
+			_, ok, err := r.store.AcceptDataExpiry(t.Context(), r.own, id, time.Now().Add(time.Minute))
+			if err == nil && !ok {
+				err = errors.New("not accepted")
+			}
+			return err
+		}},
+		{"stopped retention", func(t *testing.T, r *rsmEnv, id string) error {
+			_, _, ok, err := r.store.AcceptStoppedRetentionDeletion(t.Context(), r.own, id, time.Now().Add(time.Minute), db.DeletionExplicit)
+			if err == nil && !ok {
+				err = errors.New("not accepted")
+			}
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRsmEnv(t, "node-a", "node-b")
+			w := nlWorker(t, r, nlGrace, nil)
+			sbx := r.bootWithNote(t, "node-a", "not wanted any more")
+			nlArchiveLost(t, r, w, sbx)
+			if err := tc.accept(t, r, sbx.ID); err != nil {
+				t.Fatalf("accept: %v", err)
+			}
+			nlUp(t, r, "node-b")
+			w.ReapOnce(t.Context())
+			nlReturnA(t, r, w)
+			waitFor(t, "node-a's copy gone and nothing reserved", func() bool {
+				mustProcess(t, r.w)
+				r.w.ReapOnce(t.Context())
+				return !r.nodes["node-a"].hasVM(t, sbx.ID) && r.nodeReserved(t, "node-a") == (db.Resources{})
+			})
 		})
 	}
 }

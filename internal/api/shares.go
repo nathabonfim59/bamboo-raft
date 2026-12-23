@@ -14,6 +14,7 @@ import (
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
+	"github.com/nathabonfim59/bamboo-raft/internal/authz"
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 )
 
@@ -64,7 +65,7 @@ func NewSnapshotShareHandlers(options SnapshotShareOptions) (SnapshotShareHandle
 }
 
 // RegisterSnapshotShares maps the share routes on mux.
-func RegisterSnapshotShares(mux *http.ServeMux, handlers SnapshotShareHandlers) {
+func RegisterSnapshotShares(mux authz.Mux, handlers SnapshotShareHandlers) {
 	handle := func(pattern string, handler http.HandlerFunc) {
 		if handler != nil {
 			mux.HandleFunc(pattern, handler)

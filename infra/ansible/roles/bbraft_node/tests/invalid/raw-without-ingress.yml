@@ -1,0 +1,4 @@
+# A configured raw port pool publishes on the SSH ingress, so it cannot be
+# set without the ingress address (and interface).
+bbraft_node_raw_port_range: "23000-23099"
+bbraft_node_ssh_ingress_addr: ""

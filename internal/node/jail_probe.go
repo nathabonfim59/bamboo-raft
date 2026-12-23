@@ -45,10 +45,13 @@ type JailProbeOptions struct {
 // and reports QEMUVersion.
 type CPUEvidence struct {
 	QEMUVersion string
-	Option      qemu.CPUOption
-	Host        qemu.HostCPU
-	Status      string
-	PID         int
+	// Machine is the versioned machine type the q35 alias resolved to on this
+	// QEMU ("pc-q35-10.0"), from query-machines on the probe's connection.
+	Machine string
+	Option  qemu.CPUOption
+	Host    qemu.HostCPU
+	Status  string
+	PID     int
 	// Phase2 is the probe QEMU's Phase 2 schema check, nil when the schema
 	// could not be read (the node then checks on the first VM launch).
 	Phase2 *qemu.Phase2Support
@@ -132,9 +135,14 @@ func probeJailedCPU(ctx context.Context, runner probeRunner, rc *JailReclaimer, 
 	if err != nil {
 		return CPUEvidence{}, failJailedProbe(ctx, proc, grace, fmt.Errorf("node: cpu probe %s: %w", cpu, err))
 	}
+	machine, err := qemu.QueryQ35Machine(qctx, client)
+	if err != nil {
+		return CPUEvidence{}, failJailedProbe(ctx, proc, grace, fmt.Errorf("node: cpu probe %s: %w", cpu, err))
+	}
 	ev := CPUEvidence{
 		QEMUVersion: client.Greeting().Version.String(),
 		Option:      opts.Option, Host: opts.Host, Status: status, PID: run.PID(),
+		Machine: machine,
 	}
 	// The Phase 2 capability gate reads this same binary's schema; a failed
 	// read only defers the check to the first VM launch.

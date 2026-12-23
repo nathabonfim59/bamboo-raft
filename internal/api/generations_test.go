@@ -101,7 +101,7 @@ func (s *generationFakeStore) ListGenerations(ctx context.Context, q db.Generati
 	return rows, nil, nil
 }
 
-func (s *generationFakeStore) LatestGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) (db.Generation, bool, error) {
+func (s *generationFakeStore) LatestVisibleGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) (db.Generation, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return db.Generation{}, false, err
 	}
@@ -114,7 +114,7 @@ func (s *generationFakeStore) LatestGeneration(ctx context.Context, owner uuid.U
 	var newest db.Generation
 	for _, row := range s.rows {
 		if row.OwnerID != owner || row.SandboxID != sandboxID ||
-			row.Status != db.GenerationCompleted || row.PurgedAt != nil {
+			row.Status != db.GenerationCompleted || row.PurgedAt != nil || row.DeletedAt != nil {
 			continue
 		}
 		if !found || generationOrder(row, newest) > 0 {
@@ -492,6 +492,22 @@ func TestGetLatestSandboxSnapshot(t *testing.T) {
 
 	t.Run("200 newest", func(t *testing.T) {
 		got := decodeLatest(t, generationTestServe(t, mux,
+			generationTestRequest(http.MethodGet, "/api/v1/sandboxes/bx_23456789/snapshots/latest", owner)))
+		if got.Snapshot == nil || got.Snapshot.ID != newer.ID.String() {
+			t.Fatalf("snapshot = %+v, want %s", got.Snapshot, newer.ID)
+		}
+	})
+
+	// P18: a deleted newest snapshot is skipped; the latest is the newest the
+	// owner can still see.
+	t.Run("200 skips a deleted snapshot", func(t *testing.T) {
+		gone := generationTestRow(generationTestOwner, "bx_23456789", 2, generationTestTime.Add(time.Hour))
+		gone.DeletedAt = new(generationTestTime.Add(2 * time.Hour))
+		hidden := &generationFakeStore{
+			sandboxes: map[string]bool{"bx_23456789": true},
+			rows:      []db.Generation{older, newer, gone},
+		}
+		got := decodeLatest(t, generationTestServe(t, generationTestMux(t, hidden),
 			generationTestRequest(http.MethodGet, "/api/v1/sandboxes/bx_23456789/snapshots/latest", owner)))
 		if got.Snapshot == nil || got.Snapshot.ID != newer.ID.String() {
 			t.Fatalf("snapshot = %+v, want %s", got.Snapshot, newer.ID)

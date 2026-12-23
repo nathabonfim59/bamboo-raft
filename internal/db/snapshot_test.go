@@ -216,7 +216,7 @@ func TestAccountAndAPIKeyOps(t *testing.T) {
 		t.Fatalf("second key with same prefix: %v", err)
 	}
 
-	// Lookup by digest and usage touch.
+	// Lookup by digest and recorded use.
 	got, err := s.APIKeyBySHA256(t.Context(), digest)
 	if err != nil || got.AccountID != a1.ID || got.Name != "renamed" {
 		t.Fatalf("by digest: %v %+v", err, got)
@@ -225,8 +225,8 @@ func TestAccountAndAPIKeyOps(t *testing.T) {
 	if _, err := s.APIKeyBySHA256(t.Context(), missing); err != db.ErrNotFound {
 		t.Fatalf("missing digest: %v", err)
 	}
-	if err := s.TouchAPIKeyUsed(t.Context(), k1.ID); err != nil {
-		t.Fatalf("touch: %v", err)
+	if err := s.RecordKeyUse(t.Context(), map[uuid.UUID]db.KeyUse{k1.ID: {LastUsed: time.Now(), Requests: 1}}); err != nil {
+		t.Fatalf("record use: %v", err)
 	}
 	var lastUsed *time.Time
 	if err := s.Pool().QueryRow(t.Context(),

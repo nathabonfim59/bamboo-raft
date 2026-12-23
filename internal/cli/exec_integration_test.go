@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/api"
 	"github.com/nathabonfim59/bamboo-raft/internal/auth"
+	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodefake"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodelink"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
@@ -31,7 +33,7 @@ const (
 	execTestNodeToken    = "node-token"
 	execTestGatewayToken = "gateway-token"
 	execTestAPIKey       = "api-key-exec"
-	execTestOwner        = "acct_exec"
+	execTestOwner        = "2f6b8a52-7a41-4c1c-8f33-6a4d0b9e7c11"
 )
 
 // execTestLookup is the tiny owner-scoped lookup the command handler needs.
@@ -136,7 +138,8 @@ func execTestStartStack(t *testing.T) string {
 			}
 			return client, client.Close, nil
 		},
-		Logger: logger,
+		Records: execTestRecords{},
+		Logger:  logger,
 	})
 	if err != nil {
 		t.Fatalf("NewCommandsHandler: %v", err)
@@ -243,4 +246,24 @@ func TestExecRealStack(t *testing.T) {
 			t.Fatalf("stderr = %q, want no fallback note", stderr.String())
 		}
 	})
+}
+
+// execTestRecords is the command records of a sandbox with monitoring off: the
+// handler records and captures nothing, which is all this test needs.
+type execTestRecords struct{}
+
+func (execTestRecords) StartCommand(context.Context, uuid.UUID, db.StartCommandParams) (db.CommandRecord, error) {
+	return db.CommandRecord{}, errors.New("exec test: monitoring is off")
+}
+
+func (execTestRecords) FinalizeCommand(context.Context, uuid.UUID, string, string, db.CommandObservation) (db.CommandRecord, error) {
+	return db.CommandRecord{}, errors.New("exec test: monitoring is off")
+}
+
+func (execTestRecords) SandboxMonitoring(context.Context, uuid.UUID, string) (bool, error) {
+	return false, nil
+}
+
+func (execTestRecords) NodeHasFeature(context.Context, string, string) (bool, error) {
+	return false, nil
 }

@@ -262,6 +262,25 @@ func jailKVMDropIn(netnsPath string, direct *jailKVMDirect) (string, error) {
 var jailKVMBoundaryCaps = []string{"CAP_CHOWN", "CAP_DAC_OVERRIDE", "CAP_FOWNER", "CAP_KILL", "CAP_MKNOD", "CAP_NET_ADMIN",
 	"CAP_SETGID", "CAP_SETPCAP", "CAP_SETUID", "CAP_SYS_ADMIN", "CAP_SYS_CHROOT", "CAP_SYS_PTRACE"}
 
+// jailKVMMemoryCap is the one capability the role adds with a memory snapshot
+// budget (the helper's mlockall), and jailKVMMemoryLimit the LimitMEMLOCK it
+// renders with it (bbraft-node.service.j2).
+const (
+	jailKVMMemoryCap   = "CAP_IPC_LOCK"
+	jailKVMMemoryLimit = "167772160"
+)
+
+// jailKVMBoundaryCapsFor is jailKVMBoundaryCaps, sorted, with the memory
+// capability when the attempt has a memory budget.
+func jailKVMBoundaryCapsFor(memory bool) []string {
+	caps := slices.Clone(jailKVMBoundaryCaps)
+	if memory {
+		caps = append(caps, jailKVMMemoryCap)
+	}
+	slices.Sort(caps)
+	return caps
+}
+
 // jailKVMBoundaryDevices is the exact explicit DeviceAllow set. /dev/vsock
 // is read-only: the supervisor's one startup VM_SOCKETS_GET_LOCAL_CID ioctl
 // on an O_RDONLY fd (startupLocalCID); no jail's private /dev holds it.
@@ -289,6 +308,10 @@ type jailKVMBoundaryWant struct {
 	NetnsPath string
 	DataDir   string
 	Service   string
+	// Memory is an attempt rendered with a memory snapshot budget: the
+	// role adds CAP_IPC_LOCK to the bounding set and LimitMEMLOCK, and
+	// nothing else (jailKVMMemoryCaps, jailKVMMemoryLimit).
+	Memory bool
 }
 
 // jailKVMSetOf returns the sorted members of words, refusing duplicates.
@@ -327,9 +350,17 @@ func jailKVMImmutable(unit jailKVMUnit, want jailKVMBoundaryWant) (map[string]st
 		}
 		return nil
 	}
+	wantCaps := jailKVMBoundaryCapsFor(want.Memory)
 	caps, ok := one("CapabilityBoundingSet")
-	if !ok || !slices.Equal(slices.Sorted(slices.Values(strings.Fields(caps))), jailKVMBoundaryCaps) {
-		return nil, fmt.Errorf("boundary: CapabilityBoundingSet %q is not exactly %q", caps, jailKVMBoundaryCaps)
+	if !ok || !slices.Equal(slices.Sorted(slices.Values(strings.Fields(caps))), wantCaps) {
+		return nil, fmt.Errorf("boundary: CapabilityBoundingSet %q is not exactly %q", caps, wantCaps)
+	}
+	if want.Memory {
+		if err := require("LimitMEMLOCK", jailKVMMemoryLimit); err != nil {
+			return nil, err
+		}
+	} else if _, present := unit.Service["LimitMEMLOCK"]; present {
+		return nil, errors.New("boundary: LimitMEMLOCK is set on an attempt without a memory budget")
 	}
 	if v, ok := one("AmbientCapabilities"); !ok || v != "" {
 		return nil, fmt.Errorf("boundary: AmbientCapabilities %q must be present and empty", v)
@@ -408,11 +439,11 @@ func jailKVMImmutable(unit jailKVMUnit, want jailKVMBoundaryWant) (map[string]st
 	if wantRW := slices.Sorted(slices.Values([]string{want.DataDir, cgroup})); !slices.Equal(rw, wantRW) {
 		return nil, fmt.Errorf("boundary: ReadWritePaths %q, want exactly %q", rw, wantRW)
 	}
-	lower := make([]string, len(jailKVMBoundaryCaps))
-	for i, c := range jailKVMBoundaryCaps {
+	lower := make([]string, len(wantCaps))
+	for i, c := range wantCaps {
 		lower[i] = strings.ToLower(c)
 	}
-	return map[string]string{
+	wantShow := map[string]string{
 		"User": "", "Group": "", "DynamicUser": "no",
 		"CapabilityBoundingSet": strings.Join(lower, " "), "AmbientCapabilities": "",
 		"NoNewPrivileges": "yes", "SystemCallArchitectures": "native",
@@ -427,7 +458,11 @@ func jailKVMImmutable(unit jailKVMUnit, want jailKVMBoundaryWant) (map[string]st
 		"TasksMax": "infinity", "TimeoutStopUSec": "30s",
 		"RestrictNamespaces": "no", "SystemCallFilter": "",
 		"NetworkNamespacePath": want.NetnsPath,
-	}, nil
+	}
+	if want.Memory {
+		wantShow["LimitMEMLOCK"] = jailKVMMemoryLimit
+	}
+	return wantShow, nil
 }
 
 // jailKVMSetProperties compare as sets: word sets for the capability,
@@ -1260,12 +1295,16 @@ func jailKVMParseStatus(s string) map[string]string {
 	return out
 }
 
-// jailKVMBoundaryCapMask is jailKVMBoundaryCaps as a capability bit mask.
-func jailKVMBoundaryCapMask() uint64 {
+// jailKVMBoundaryCapMaskFor is jailKVMBoundaryCaps as a capability bit mask,
+// with CAP_IPC_LOCK for an attempt with a memory snapshot budget.
+func jailKVMBoundaryCapMaskFor(memory bool) uint64 {
 	var mask uint64
 	for _, c := range []int{unix.CAP_CHOWN, unix.CAP_DAC_OVERRIDE, unix.CAP_FOWNER, unix.CAP_KILL, unix.CAP_MKNOD, unix.CAP_NET_ADMIN,
 		unix.CAP_SETGID, unix.CAP_SETPCAP, unix.CAP_SETUID, unix.CAP_SYS_ADMIN, unix.CAP_SYS_CHROOT, unix.CAP_SYS_PTRACE} {
 		mask |= 1 << c
+	}
+	if memory {
+		mask |= 1 << unix.CAP_IPC_LOCK
 	}
 	return mask
 }
@@ -1274,8 +1313,12 @@ func jailKVMBoundaryCapMask() uint64 {
 // root process exec'ed under the bounding set holds exactly it (bounding,
 // permitted and effective; the node never drops its own), nothing
 // inheritable or ambient, NoNewPrivs set and every Uid 0.
-func jailKVMCheckMainStatus(st map[string]string) error {
-	mask := jailKVMBoundaryCapMask()
+func jailKVMCheckMainStatus(st map[string]string) error { return jailKVMCheckMainStatusFor(st, false) }
+
+// jailKVMCheckMainStatusFor is jailKVMCheckMainStatus for an attempt with (or
+// without) a memory snapshot budget, whose set holds CAP_IPC_LOCK too.
+func jailKVMCheckMainStatusFor(st map[string]string, memory bool) error {
+	mask := jailKVMBoundaryCapMaskFor(memory)
 	for key, want := range map[string]uint64{"CapBnd": mask, "CapPrm": mask, "CapEff": mask, "CapInh": 0, "CapAmb": 0} {
 		v, ok := st[key]
 		got, err := strconv.ParseUint(v, 16, 64)
@@ -1825,6 +1868,18 @@ type jailKVMDirectSettings struct {
 	// ChunkCacheBytes is the local chunk cache cap: the rendered flag, or
 	// bbraft-node's default (8 GiB) when the unit has no object store flag.
 	ChunkCacheBytes uint64
+	// The Phase 3 limits and probe period, as rendered. The port mark and the
+	// optional raw port pool are in Network.
+	PortStreamsPerVM, PortStreams uint32
+	HealthInterval                time.Duration
+	// The Phase 2b lazy restore settings, as rendered.
+	LazyFetchParallel                 int
+	LazyFetchTimeout, ReadOrderWindow time.Duration
+	LazyReconnectSeconds              uint32
+	// The Phase 4 output journal bounds, as rendered.
+	OutputJournalMax, OutputJournalMaxPerSandbox uint64
+	// MemorySnapshotsMax is Phase 5's budget, 0 (off) when not rendered.
+	MemorySnapshotsMax uint64
 }
 
 // jailKVMDirectFlags is every flag the role renders and what the Direct
@@ -1848,6 +1903,16 @@ func jailKVMDirectFlags() map[string]string {
 		"-node.jail-io-read-iops": "optional", "-node.jail-io-write-iops": "optional",
 		// Rendered only when the object store is configured (Phase 2).
 		"-node.chunk-cache-bytes": "optional",
+		// Phase 3; the raw port pool only when the role sets one.
+		"-node.raw-port-range": "optional", "-node.port-streams-per-vm": "required", "-node.port-streams": "required",
+		"-node.port-mark": "required", "-node.health-interval": "required",
+		// Phase 2b.
+		"-node.self-fence-seconds": "required", "-node.read-order-window": "required", "-node.lazy-fetch-parallel": "required",
+		"-node.lazy-fetch-timeout": "required", "-node.lazy-reconnect-seconds": "required",
+		// Phase 4, always rendered.
+		"-node.output-journal-max": "required", "-node.output-journal-max-per-sandbox": "required",
+		// Phase 5, only on the attempts with a memory snapshot budget.
+		"-node.memory-snapshots-max": "optional",
 	}
 }
 
@@ -1962,7 +2027,11 @@ func jailKVMDirectPlan(cfg jailKVMDirectConfig, facts jailKVMHostFacts) (jailKVM
 	if f["-node.network-mode"] != "tap" {
 		return s, fmt.Errorf("direct: -node.network-mode %q: only tap", f["-node.network-mode"])
 	}
-	n := nodenet.Config{Bridge: f["-node.network-bridge"], IngressIface: f["-node.ssh-ingress-iface"], StateDir: s.DataDir + "/net"}
+	mark, err := strconv.ParseUint(f["-node.port-mark"], 0, 32)
+	if err != nil || mark == 0 {
+		return s, fmt.Errorf("direct: -node.port-mark %q", f["-node.port-mark"])
+	}
+	n := nodenet.Config{Bridge: f["-node.network-bridge"], IngressIface: f["-node.ssh-ingress-iface"], StateDir: s.DataDir + "/net", PortMark: uint32(mark)}
 	if n.Prefix, err = netip.ParsePrefix(f["-node.network-prefix"]); err != nil {
 		return s, fmt.Errorf("direct: -node.network-prefix: %w", err)
 	}
@@ -1997,6 +2066,60 @@ func jailKVMDirectPlan(cfg jailKVMDirectConfig, facts jailKVMHostFacts) (jailKVM
 		return s, fmt.Errorf("direct: -node.ssh-port-range %q", f["-node.ssh-port-range"])
 	}
 	n.SSHPorts = nodenet.PortRange{Min: uint16(minPort), Max: uint16(maxPort)}
+	if v := f["-node.raw-port-range"]; v != "" {
+		lo, hi, ok := strings.Cut(v, "-")
+		minPort, err1 := strconv.ParseUint(lo, 10, 16)
+		maxPort, err2 := strconv.ParseUint(hi, 10, 16)
+		if !ok || err1 != nil || err2 != nil || minPort == 0 || minPort > maxPort {
+			return s, fmt.Errorf("direct: -node.raw-port-range %q", v)
+		}
+		n.RawPorts = nodenet.PortRange{Min: uint16(minPort), Max: uint16(maxPort)}
+	}
+	perVM, err1 := strconv.ParseUint(f["-node.port-streams-per-vm"], 10, 32)
+	perNode, err2 := strconv.ParseUint(f["-node.port-streams"], 10, 32)
+	if err1 != nil || err2 != nil || perVM == 0 || perNode < perVM {
+		return s, fmt.Errorf("direct: -node.port-streams-per-vm %q, -node.port-streams %q",
+			f["-node.port-streams-per-vm"], f["-node.port-streams"])
+	}
+	s.PortStreamsPerVM, s.PortStreams = uint32(perVM), uint32(perNode)
+	if s.HealthInterval, err = time.ParseDuration(f["-node.health-interval"]); err != nil || s.HealthInterval <= 0 {
+		return s, fmt.Errorf("direct: -node.health-interval %q", f["-node.health-interval"])
+	}
+	// The fence watches the server link, which Direct does not have.
+	if v := f["-node.self-fence-seconds"]; v != "0" {
+		return s, fmt.Errorf("direct: -node.self-fence-seconds %q, want 0: Direct has no link to lose", v)
+	}
+	if s.LazyFetchParallel, err = strconv.Atoi(f["-node.lazy-fetch-parallel"]); err != nil || s.LazyFetchParallel < 1 || s.LazyFetchParallel > MaxLazyFetchParallel {
+		return s, fmt.Errorf("direct: -node.lazy-fetch-parallel %q", f["-node.lazy-fetch-parallel"])
+	}
+	if s.LazyFetchTimeout, err = time.ParseDuration(f["-node.lazy-fetch-timeout"]); err != nil || s.LazyFetchTimeout < MinLazyFetchTimeout || s.LazyFetchTimeout > MaxLazyFetchTimeout {
+		return s, fmt.Errorf("direct: -node.lazy-fetch-timeout %q", f["-node.lazy-fetch-timeout"])
+	}
+	if s.ReadOrderWindow, err = time.ParseDuration(f["-node.read-order-window"]); err != nil || s.ReadOrderWindow < 0 || s.ReadOrderWindow > MaxReadOrderWindow {
+		return s, fmt.Errorf("direct: -node.read-order-window %q", f["-node.read-order-window"])
+	}
+	reconnect, err := strconv.ParseUint(f["-node.lazy-reconnect-seconds"], 10, 32)
+	if err != nil || reconnect < 1 || reconnect > MaxLazyReconnectSeconds {
+		return s, fmt.Errorf("direct: -node.lazy-reconnect-seconds %q", f["-node.lazy-reconnect-seconds"])
+	}
+	s.LazyReconnectSeconds = uint32(reconnect)
+	// The output journal bounds, with the node's own rule.
+	if s.OutputJournalMax, err = strconv.ParseUint(f["-node.output-journal-max"], 10, 64); err != nil {
+		return s, fmt.Errorf("direct: -node.output-journal-max %q", f["-node.output-journal-max"])
+	}
+	if s.OutputJournalMaxPerSandbox, err = strconv.ParseUint(f["-node.output-journal-max-per-sandbox"], 10, 64); err != nil {
+		return s, fmt.Errorf("direct: -node.output-journal-max-per-sandbox %q", f["-node.output-journal-max-per-sandbox"])
+	}
+	if err := ValidateOutputJournal(s.OutputJournalMax, s.OutputJournalMaxPerSandbox); err != nil {
+		return s, fmt.Errorf("direct: %w", err)
+	}
+	if v, ok := f["-node.memory-snapshots-max"]; ok {
+		budget, err := strconv.ParseUint(v, 10, 63)
+		if err != nil || budget == 0 {
+			return s, fmt.Errorf("direct: -node.memory-snapshots-max %q", v)
+		}
+		s.MemorySnapshotsMax = budget
+	}
 	if err := n.Validate(); err != nil {
 		return s, fmt.Errorf("direct: %w", err)
 	}

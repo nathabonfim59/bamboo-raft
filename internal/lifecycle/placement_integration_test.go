@@ -125,6 +125,7 @@ func placeStartNode(t *testing.T, e *lifecycleEnv, id string, objects objstore.S
 	fake.VCPUs = 64
 	fake.MemoryMiB = 256 << 10
 	fake.Store = objects
+	e.watch(id, fake)
 	n := &placeNode{Node: fake, root: root}
 	srv := grpc.NewServer(nodelink.ServerOptions()...)
 	nodev1.RegisterNodeServer(srv, n)

@@ -19,6 +19,7 @@ import (
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/grpc"
@@ -102,20 +103,26 @@ func readFrame(r io.Reader, v any) error {
 
 // trackedConn closes Done the first time the connection fails or is closed.
 // gRPC reads the connection continuously, so a dead peer shows up here.
+// With last set, every read that returns bytes stores the time in it (Unix
+// nanoseconds).
 type trackedConn struct {
 	net.Conn
 	done chan struct{}
 	once sync.Once
+	last *atomic.Int64
 }
 
-func track(c net.Conn) *trackedConn {
-	return &trackedConn{Conn: c, done: make(chan struct{})}
+func track(c net.Conn, last *atomic.Int64) *trackedConn {
+	return &trackedConn{Conn: c, done: make(chan struct{}), last: last}
 }
 
 func (c *trackedConn) markDone() { c.once.Do(func() { close(c.done) }) }
 
 func (c *trackedConn) Read(p []byte) (int, error) {
 	n, err := c.Conn.Read(p)
+	if n > 0 && c.last != nil {
+		c.last.Store(time.Now().UnixNano())
+	}
 	if err != nil && !isTimeout(err) {
 		c.markDone()
 	}

@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/node/storage"
+	"github.com/nathabonfim59/bamboo-raft/internal/proto/guestv1"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
 
@@ -22,7 +23,7 @@ const DefaultStopGrace = 30 * time.Second
 // grace_seconds to honor an ACPI power-off request; then QEMU is killed and
 // reaped, the disk is flushed and the STOPPED record is made durable. A
 // STOPPED VM holds no vCPU or memory capacity, only its disk.
-func (m *Manager) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (*nodev1.VM, error) {
+func (m *Manager) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (_ *nodev1.VM, err error) {
 	grace := time.Duration(req.GetGraceSeconds()) * time.Second
 	if req.GetGraceSeconds() == 0 {
 		grace = DefaultStopGrace
@@ -31,6 +32,11 @@ func (m *Manager) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (*nodev
 		return nil, err
 	}
 	defer m.wg.Done()
+	ctx, end, err := m.beginWork(ctx, req.GetSandboxId(), "StopVM")
+	if err != nil {
+		return nil, err
+	}
+	defer end(&err)
 	v, err := m.lookup(req.GetSandboxId())
 	if err != nil {
 		return nil, err
@@ -46,7 +52,7 @@ func (m *Manager) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (*nodev
 			// A record whose restart recovery could not prove ownership is
 			// never vouched for: it takes the gate and resolves first.
 			if !v.ownershipUnresolved {
-				out := v.cloneVM()
+				out := m.cloneVM(v)
 				v.mu.Unlock()
 				return out, nil
 			}
@@ -83,45 +89,71 @@ func (m *Manager) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (*nodev
 // state is re-checked after the gate: a stop, start or save may have finished
 // while this caller waited for it.
 func (m *Manager) ownStop(v *vm, grace time.Duration) (*nodev1.VM, error) {
+	c, out, err := m.claimStop(v)
+	if c == nil {
+		return out, err
+	}
+	// Nothing new starts in the VM and its guest still answers: the last
+	// chance to take its commands' output. It is bounded apart from grace.
+	m.stopCommands(v, c.guest)
+	return m.endStop(v, c, m.runStop(v, grace, nil))
+}
+
+// stopClaim is a stop attempt that owns a VM (claimStop): the VM reads
+// STOPPING and done is closed by endStop.
+type stopClaim struct {
+	done chan struct{}
+	// guest is the VM's guest connection while it was READY, else nil.
+	guest guestv1.GuestClient
+	// failed: the VM was FAILED.
+	failed bool
+}
+
+// claimStop begins one stop of v, with the VM operation gate held. It
+// re-checks the state after the gate and returns a nil claim with the
+// answer for a VM that is STOPPED (the VM), BOOTING or gone (the error);
+// otherwise the VM reads STOPPING and the caller ends the attempt with
+// endStop.
+func (m *Manager) claimStop(v *vm) (*stopClaim, *nodev1.VM, error) {
 	// An unresolved record stops only after its QEMU is proven gone or owned;
 	// otherwise a nil process would commit STOPPED while that QEMU may still
 	// be writing the disk.
 	if err := m.requireResolved(v); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	v.mu.Lock()
+	defer v.mu.Unlock()
 	switch {
 	case v.deleting:
-		v.mu.Unlock()
-		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", v.id)
+		return nil, nil, status.Errorf(codes.NotFound, "sandbox %s not found", v.id)
 	case v.state == nodev1.VMState_VM_STATE_STOPPED:
-		out := v.cloneVM()
-		v.mu.Unlock()
-		return out, nil
+		return nil, m.cloneVM(v), nil
 	case v.state == nodev1.VMState_VM_STATE_BOOTING:
-		v.mu.Unlock()
-		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is BOOTING; retry after the boot ends", v.id)
+		return nil, nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is BOOTING; retry after the boot ends", v.id)
 	case v.state == nodev1.VMState_VM_STATE_STOPPING:
-		v.mu.Unlock()
-		return nil, status.Errorf(codes.Internal, "sandbox %s: another stop holds the operation gate", v.id)
+		return nil, nil, status.Errorf(codes.Internal, "sandbox %s: another stop holds the operation gate", v.id)
 	}
 	// STOPPING is visible before any ACPI request, and stopDone exists
 	// before the state flip, so a concurrent StopVM or StartVM that observes
 	// STOPPING always has a channel to wait on. The owner closes exactly
 	// the channel it created, never whatever a later attempt installed.
-	stopDone := make(chan struct{})
-	v.stopDone = stopDone
-	v.state = nodev1.VMState_VM_STATE_STOPPING
-	v.mu.Unlock()
+	c := &stopClaim{done: make(chan struct{}), failed: v.state == nodev1.VMState_VM_STATE_FAILED}
+	v.stopDone = c.done
+	if v.state == nodev1.VMState_VM_STATE_READY {
+		c.guest = v.client
+	}
+	v.setStateLocked(nodev1.VMState_VM_STATE_STOPPING, errSessionStopped)
+	return c, nil, nil
+}
 
-	err := m.runStop(v, grace)
-
+// endStop ends a stop attempt of claimStop with the outcome of runStop.
+func (m *Manager) endStop(v *vm, c *stopClaim, err error) (*nodev1.VM, error) {
 	v.mu.Lock()
-	close(stopDone)
+	close(c.done)
 	state := v.state
 	var out *nodev1.VM
 	if state == nodev1.VMState_VM_STATE_STOPPED {
-		out = v.cloneVM()
+		out = m.cloneVM(v)
 	}
 	v.mu.Unlock()
 	if err != nil {
@@ -133,18 +165,31 @@ func (m *Manager) ownStop(v *vm, grace time.Duration) (*nodev1.VM, error) {
 	return out, nil
 }
 
+// stopOutcome is what a SuspendVM's stop records besides STOPPED (nil for
+// StopVM, which leaves the memory fields as they are): the memory snapshot
+// the VM now holds, or why it holds none.
+type stopOutcome struct {
+	memory  *storage.MemoryRecord
+	refused string
+	// quit: QEMU is paused after a save and the guest can't power off: it
+	// is quit at once, without an ACPI request or a grace.
+	quit bool
+}
+
 // runStop performs one stop. The process handles are detached under vm.mu
 // first, so the QEMU-exit watcher can no longer mark the VM FAILED once the
 // stop owns it; the guest then gets its grace window and QEMU is killed and
 // reaped. Only after the disk and manifest are durably synced does the
 // STOPPED state publish and the compute reservation release.
-func (m *Manager) runStop(v *vm, grace time.Duration) error {
+//
+// A SuspendVM passes its outcome; the durable stop record then carries it
+// (storage.Store.CommitSuspended).
+func (m *Manager) runStop(v *vm, grace time.Duration, outcome *stopOutcome) error {
 	v.mu.Lock()
 	proc := v.process
-	conn := v.conn
 	snapshotClient := v.snapshotClient
 	v.process = nil
-	v.conn, v.client = nil, nil
+	conn := v.detachGuestLocked(errSessionStopped)
 	v.snapshotClient = nil
 	v.mu.Unlock()
 	if snapshotClient != nil {
@@ -154,7 +199,11 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 		conn.Close()
 	}
 	if proc != nil {
-		if err := gracefulStop(proc, grace); err != nil {
+		stop := func() error { return gracefulStop(proc, grace) }
+		if outcome != nil && outcome.quit {
+			stop = func() error { return stopProcess(proc) }
+		}
+		if err := stop(); err != nil {
 			// Absence is unproven. The guest connection is already closed, so
 			// READY would promise a working proxy it cannot deliver; the
 			// record goes to FAILED with the process handle and the whole
@@ -163,13 +212,21 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 			msg := "stop did not complete: " + err.Error()
 			v.mu.Lock()
 			v.process = proc
-			v.state = nodev1.VMState_VM_STATE_FAILED
+			v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 			v.errMsg = msg
 			perr := m.store.SetVMError(v.id, msg)
 			v.mu.Unlock()
 			return errors.Join(err, perr)
 		}
 	}
+	saving := outcome != nil && outcome.memory != nil
+	if saving {
+		m.probeMemory(v.id, pointSuspendQuit)
+	}
+	// QEMU is proven gone (or never ran): a hydration pauses here, its
+	// recording ended and its state persisted; StartVM continues it
+	// (resumeLazy). The VM reads STOPPED with hydrated=false.
+	m.closeLazy(v, true)
 
 	// QEMU is proven gone (or never ran). The jail and then the network go
 	// before the durable stop record: a record that reads STOPPED never holds
@@ -179,7 +236,7 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 	if err := m.settleJailDetached(v, proc); err != nil {
 		msg := "stop did not release jail: " + err.Error()
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 		v.errMsg = msg
 		perr := m.store.SetVMError(v.id, msg)
 		v.mu.Unlock()
@@ -191,16 +248,16 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 	if err := m.diskHeldByTool(v.id); err != nil {
 		msg := "stop did not complete: " + err.Error()
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 		v.errMsg = msg
 		perr := m.store.SetVMError(v.id, msg)
 		v.mu.Unlock()
 		return errors.Join(err, perr)
 	}
-	if err := m.releaseNetwork(v.id); err != nil {
+	if err := m.releaseNetwork(v); err != nil {
 		msg := "stop did not release network: " + err.Error()
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 		v.errMsg = msg
 		perr := m.store.SetVMError(v.id, msg)
 		v.mu.Unlock()
@@ -215,7 +272,16 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 		persistErr = fmt.Errorf("flush disk: %w", err)
 	}
 	if persistErr == nil {
-		if err := m.store.CommitStopped(v.id, m.now().UnixMilli()); err != nil {
+		if saving {
+			m.probeMemory(v.id, pointSuspendReleased)
+		}
+		var err error
+		if outcome != nil {
+			err = m.store.CommitSuspended(v.id, m.now().UnixMilli(), outcome.memory, outcome.refused)
+		} else {
+			err = m.store.CommitStopped(v.id, m.now().UnixMilli())
+		}
+		if err != nil {
 			persistErr = fmt.Errorf("record stopped: %w", err)
 		}
 	}
@@ -225,7 +291,7 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 		// StopVM of a FAILED VM retries the whole stop.
 		msg := "stop did not persist: " + persistErr.Error()
 		v.mu.Lock()
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 		v.errMsg = msg
 		perr := m.store.SetVMError(v.id, msg)
 		v.mu.Unlock()
@@ -240,7 +306,11 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 	// a record that reads STOPPED is always fully settled.
 	m.releaseComputeLocked(v)
 	m.reserveStoppedDiskLocked(v)
-	v.state = nodev1.VMState_VM_STATE_STOPPED
+	if outcome != nil {
+		v.meta.Memory = outcome.memory
+		v.meta.MemoryRefused = outcome.refused
+	}
+	v.setStateLocked(nodev1.VMState_VM_STATE_STOPPED, errSessionStopped)
 	v.errMsg = ""
 	// A completed stop settles the record: a boot waiter arriving now is a
 	// joiner of a stopped VM, not a survivor of an aborted start.
@@ -258,12 +328,18 @@ func (m *Manager) runStop(v *vm, grace time.Duration) error {
 // The kill fallback is bounded independently of any request context: once a
 // stop owns the VM it runs to completion.
 func gracefulStop(proc VMProcess, grace time.Duration) error {
-	// Best effort: processes without a QMP control connection (test fakes,
-	// an already-dead controller) skip straight to the forced stop.
 	deadline := time.Now().Add(grace)
 	powerCtx, cancel := context.WithTimeout(context.Background(), min(grace, 5*time.Second))
-	_ = requestPowerDown(powerCtx, proc)
+	err := requestPowerDown(powerCtx, proc)
 	cancel()
+	if errors.Is(err, errNoPowerDown) {
+		// QMP never connected in this launch (or a test fake has none), so
+		// nobody can have asked the guest to power off: do not wait for it.
+		// A connection that was lost is not this case, because nothing sets
+		// a process's QMP client back to nil. Then, and after any other
+		// error, the guest may have been asked and gets its whole grace.
+		return stopProcess(proc)
+	}
 	if wait := time.Until(deadline); wait > 0 {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
@@ -291,7 +367,7 @@ func (m *Manager) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nod
 	// Register as a launch attempt before doing any work, so a concurrent
 	// DeleteVM fence drains this start before returning OK.
 	m.mu.Lock()
-	if _, fenced := m.fence[id]; fenced {
+	if m.fencedLocked(id) {
 		m.mu.Unlock()
 		return nil, status.Errorf(codes.Aborted, "sandbox %s is being deleted", id)
 	}
@@ -308,7 +384,7 @@ func (m *Manager) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nod
 		switch v.state {
 		case nodev1.VMState_VM_STATE_READY:
 			proc, client := v.process, v.client
-			out := v.cloneVM()
+			out := m.cloneVM(v)
 			v.mu.Unlock()
 			// The fast path never returns READY for a dead process: the exit
 			// watcher may be serialized behind the operation gate (its
@@ -391,7 +467,7 @@ var errStartRetry = errors.New("node: start state changed")
 // half-launched.
 func (m *Manager) ownStart(v *vm, req *nodev1.StartVMRequest) (_ *nodev1.VM, claimGen uint64, err error) {
 	m.mu.Lock()
-	if _, fenced := m.fence[v.id]; fenced {
+	if m.fencedLocked(v.id) {
 		m.mu.Unlock()
 		return nil, 0, status.Errorf(codes.Aborted, "sandbox %s is being deleted", v.id)
 	}
@@ -426,6 +502,23 @@ func (m *Manager) ownStart(v *vm, req *nodev1.StartVMRequest) (_ *nodev1.VM, cla
 		v.mu.Unlock()
 		m.mu.Unlock()
 		return nil, 0, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	// Phase 5: a malformed memory is INVALID_ARGUMENT and erases nothing; a
+	// node without memory snapshots ignores the field (node.proto).
+	var startMemory *nodev1.MemoryKey
+	if req.GetMemory() != nil && m.memoryEnabled() {
+		if err := checkMemoryKey(req.GetMemory()); err != nil {
+			v.mu.Unlock()
+			m.mu.Unlock()
+			return nil, 0, err
+		}
+		startMemory = req.GetMemory()
+	}
+	if v.meta.Pool && req.GetHostname() != "" {
+		// A pool VM has no hostname until AssignVM; nothing has changed yet.
+		v.mu.Unlock()
+		m.mu.Unlock()
+		return nil, 0, status.Error(codes.InvalidArgument, "a pool VM has no hostname: use AssignVM")
 	}
 
 	// Sizing: unchanged when the request names no resources; a smaller disk
@@ -495,10 +588,20 @@ func (m *Manager) ownStart(v *vm, req *nodev1.StartVMRequest) (_ *nodev1.VM, cla
 	bootCtx, cancel := context.WithCancel(m.ctx)
 	v.meta.Resources = res
 	v.meta.Env = maps.Clone(req.GetEnv())
+	// Starting a fenced VM resumes it: the fence mark only describes the
+	// stop that preceded this start (StartVM clears it, D12).
+	v.meta.FencedAtUnixMs = 0
+	// The start decides the hold anew: the value of its request, not only a
+	// clearing. With a network the allocation holds it, never the record.
+	// A pool VM holds its ingress whatever the request says: no one's code may
+	// run in it before AssignVM (node.proto: pool).
+	hold := req.GetHoldIngress() || v.meta.Pool
+	v.holdIngress = hold
+	v.meta.IngressHeld = hold && m.net == nil
 	if req.GetHostname() != "" {
 		v.meta.Hostname = req.GetHostname()
 	}
-	v.state = nodev1.VMState_VM_STATE_BOOTING
+	v.setStateLocked(nodev1.VMState_VM_STATE_BOOTING, errSessionStopped)
 	v.bootDone = make(chan struct{})
 	v.bootErr = nil
 	v.bootCancel = cancel
@@ -508,6 +611,7 @@ func (m *Manager) ownStart(v *vm, req *nodev1.StartVMRequest) (_ *nodev1.VM, cla
 	claimGen = v.bootGen
 	v.startKeep = true
 	v.startOriginal = original
+	v.startMemory = startMemory
 	m.reserved = total
 	v.computeHeld = true
 	v.mu.Unlock()
@@ -539,8 +643,9 @@ func (m *Manager) startDiskPhase(ctx context.Context, v *vm) (persisted bool, er
 	res := v.meta.Resources
 	env := v.meta.Env
 	hostname := v.meta.Hostname
+	held := v.meta.IngressHeld
 	v.mu.Unlock()
-	if err := m.store.PrepareStart(v.id, res, env, hostname); err != nil {
+	if err := m.store.PrepareStart(v.id, res, env, hostname, held); err != nil {
 		// A failed directory sync after a successful rename leaves the new
 		// manifest live with unproven durability: the commit's outcome is
 		// unknown, so the growth must stay reserved and nothing reverted.
@@ -588,7 +693,7 @@ func (m *Manager) settleFailedStart(v *vm, cause error, persisted bool) {
 		m.mu.Lock()
 		v.mu.Lock()
 		if m.vms[v.id] == v && !v.deleting {
-			v.state = nodev1.VMState_VM_STATE_FAILED
+			v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 			v.errMsg = "start did not complete: " + heldErr.Error()
 			if perr := m.store.SetVMError(v.id, v.errMsg); perr != nil {
 				m.log.Warn("node: persist start failure", "sandbox", v.id, "error", perr)
@@ -602,7 +707,7 @@ func (m *Manager) settleFailedStart(v *vm, cause error, persisted bool) {
 	// new start can observe the half-settled state or interleave its own
 	// manifest writes with this worker's.
 	if current && !deleting && !persisted {
-		if err := m.store.RevertStart(v.id, original.Resources, original.Env, original.Hostname); err != nil {
+		if err := m.store.RevertStart(v.id, original.Resources, original.Env, original.Hostname, original.IngressHeld); err != nil {
 			// The manifest keeps the new fields: they are validated, non-
 			// shrinking start fields and the VM stays STOPPED, so this is
 			// an accounting mismatch, not a safety problem. A retry
@@ -621,10 +726,13 @@ func (m *Manager) settleFailedStart(v *vm, cause error, persisted bool) {
 			v.meta.Resources = original.Resources
 			v.meta.Env = original.Env
 			v.meta.Hostname = original.Hostname
+			v.meta.IngressHeld = original.IngressHeld
+			// Nothing durable changed, the fence mark included.
+			v.meta.FencedAtUnixMs = original.FencedAtUnixMs
 		}
 		if v.state == nodev1.VMState_VM_STATE_BOOTING {
 			// Published last: a record that reads STOPPED is fully settled.
-			v.state = nodev1.VMState_VM_STATE_STOPPED
+			v.setStateLocked(nodev1.VMState_VM_STATE_STOPPED, errSessionStopped)
 		}
 	}
 	v.mu.Unlock()

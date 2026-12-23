@@ -1,0 +1,4 @@
+# hand-written: a turn that never ends, with a child that ignores SIGTERM.
+#child-ignore-term
+{"id":"assistant-h","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","createdAt":1,"updatedAt":1,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Busy"}],"source":"harness","outcome":null}
+#hold

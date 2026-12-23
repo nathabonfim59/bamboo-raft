@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -17,11 +18,49 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/ids"
+	"github.com/nathabonfim59/bamboo-raft/internal/memkey"
 )
 
-// manifestSchema is the version of vms/<id>/vm.json this node writes and
-// reads. Older manifests are treated as unreadable.
-const manifestSchema = 1
+// The versions of vms/<id>/vm.json. This node reads both and writes the one
+// manifestSchemaFor gives, in every manifest write (writeManifest), so the
+// version always follows the content of that same atomic write.
+//
+// Version 2 exists for nodes older than the versioned machine type. Such a
+// node reads only version 1 and rewrites a manifest through its own, shorter
+// record, silently dropping every field it does not know (machine, diskEpoch,
+// restoredFrom, memory, loading, saving, ingressHeld, pool, assigned,
+// machineId). Its restart recovery also accepts only the q35 alias in a live
+// QEMU's argv, so it can never adopt a VM booted with a versioned machine:
+// it would mark it FAILED with ownership unresolved and leave its QEMU
+// running unowned. Writing version 2 while such a QEMU may exist makes the
+// older node take the manifest for unreadable instead; with the VM's jail
+// reservation present it then refuses to start at all and touches neither
+// the QEMU nor the manifest (docs/node.md, "Rolling back").
+const (
+	// manifestSchema is the version of a manifest without a live QEMU of a
+	// versioned machine: a stopped VM, one never launched, or one launched
+	// with the q35 alias. An older node can read and boot it.
+	manifestSchema = 1
+	// manifestSchemaLive is the version of a manifest whose QEMU record
+	// (launching or running) belongs to a boot of a versioned machine.
+	manifestSchemaLive = 2
+)
+
+// aliasMachine is the unversioned machine an older node launched with
+// (qemu.DefaultMachine; TestAliasMachineMatchesQEMU keeps them equal).
+const aliasMachine = "q35"
+
+// manifestSchemaFor is the version a manifest with meta's content is
+// written with: manifestSchemaLive while a QEMU record of a versioned
+// machine exists, from the launch intent written before QEMU starts until
+// the commit written after it is proven gone (CommitStopped, CommitFenced,
+// a suspend's commit); manifestSchema otherwise.
+func manifestSchemaFor(meta VMMeta) int {
+	if meta.QEMU != nil && meta.Machine != "" && meta.Machine != aliasMachine {
+		return manifestSchemaLive
+	}
+	return manifestSchema
+}
 
 // Resources is the durable form of a VM's sizing.
 type Resources struct {
@@ -96,12 +135,85 @@ type VMMeta struct {
 	// FromManifest is the object-store manifest key the disk was restored
 	// from (CreateVM from_manifest); empty for any other VM.
 	FromManifest string `json:"fromManifest,omitzero"`
-	// RestoreChunks is the number of entries of the FromManifest manifest.
+	// RestoreChunks is the number of data (non-zero) entries of the
+	// FromManifest manifest: Hydration.chunks_total.
 	RestoreChunks uint64 `json:"restoreChunks,omitzero"`
-	// HydratedAtUnixMs is when the VM first became READY with its whole
-	// disk local (CommitReady sets it once); 0 before that and on records
-	// written before Phase 2.
+	// HydratedAtUnixMs is when the VM first had its whole disk local: its
+	// first READY, or the end of a lazy restore's hydration (CommitReady or
+	// CommitHydrated sets it once); 0 before that and on records written
+	// before Phase 2.
 	HydratedAtUnixMs int64 `json:"hydratedAtUnixMs,omitzero"`
+	// FencedAtUnixMs marks a VM the node's self-fence stopped (D12): the
+	// record is STOPPED with its disk kept and StartVM clears the field. 0
+	// means the last stop was not a fence.
+	FencedAtUnixMs int64 `json:"fencedAtUnixMs,omitzero"`
+	// IngressHeld records a hold_ingress of a node without a network
+	// (Config.Network nil: dev and test), where there is no SSH ingress to
+	// hold but the field is still reported and survives a restart. A start
+	// sets it to the value of its request; a stop clears it. It is always
+	// false when the node has a network: the allocation holds the truth then.
+	IngressHeld bool `json:"ingressHeld,omitzero"`
+	// Pool marks a VM created for the warm pool (CreateVMRequest.pool) and not
+	// assigned yet: it has no hostname. AssignVM clears it together with
+	// writing Hostname. A record written before Phase 5 reads as false.
+	Pool bool `json:"pool,omitzero"`
+	// Assigned is set by AssignVM together with Pool=false and Hostname: the
+	// VM was a pool VM and has been given to a sandbox. It tells an assigned
+	// VM (AssignVM with its hostname is idempotent) from one that never was a
+	// pool VM (FAILED_PRECONDITION even with the same hostname).
+	Assigned bool `json:"assigned,omitzero"`
+	// MachineID is the 32 lowercase hex machine id the server chose for the
+	// sandbox (CreateVMRequest.machine_id); every boot passes it as
+	// systemd.machine_id=. Empty for a VM created without one.
+	MachineID string `json:"machineId,omitzero"`
+	// Machine is the QEMU machine type of the VM's latest guest boot
+	// ("pc-q35-10.0"; the bare "q35" alias only on a node started without a
+	// resolved type: tests and the dev fallback), written in the same manifest
+	// write as that boot's launch intent (WriteGuestLaunchIntent), so it is
+	// exactly the type the boot's QEMU was started with. A memory snapshot
+	// loads only into this machine type. Empty for a VM that has not booted
+	// since this field existed; recovery then expects the q35 alias.
+	Machine string `json:"machine,omitzero"`
+	// DiskEpoch counts the guest boots of the disk (design §3: RAM and disk
+	// belong together). Every guest boot raises it by one in the same
+	// manifest write as its launch intent, so it is durable before that boot
+	// runs; a memory snapshot records the epoch it was taken at and loads
+	// only over the same one. 0 for a VM that has not booted since the field
+	// exists.
+	DiskEpoch uint64 `json:"diskEpoch,omitzero"`
+	// RestoredFrom is how the latest guest boot began (VM.restored_from):
+	// RestoredDisk for every boot of the disk, RestoredMemory after a memory
+	// resume. Empty for a VM that has not booted since the field exists.
+	RestoredFrom RestoredFrom `json:"restoredFrom,omitzero"`
+	// Memory is the memory snapshot this STOPPED VM holds (SuspendVM); nil
+	// when it holds none. It never holds a key.
+	Memory *MemoryRecord `json:"memory,omitzero"`
+	// MemoryRefused is VM.memory_refused: why the VM's RAM was not kept or not
+	// used, for the latest SuspendVM, memory resume or erase by the node.
+	MemoryRefused string `json:"memoryRefused,omitzero"`
+	// Loading marks a memory resume in flight (LoadingRecord); nil otherwise.
+	Loading *LoadingRecord `json:"loading,omitzero"`
+	// Saving marks a SuspendVM's save in flight (SavingRecord); nil otherwise.
+	Saving *SavingRecord `json:"saving,omitzero"`
+}
+
+// bootGuest applies what every guest boot writes with its launch intent: the
+// machine type it uses, the next disk epoch, and how it begins. A boot of the
+// disk (load nil) sets RestoredDisk; a memory resume (load set) sets
+// RestoredMemory and the loading record, with the new epoch. Either way the
+// boot ends any memory snapshot (its file is the caller's) and any earlier
+// loading or saving mark.
+func (m *VMMeta) bootGuest(machine string, load *LoadingRecord) {
+	m.Machine = machine
+	m.DiskEpoch++
+	m.Memory = nil
+	m.Saving = nil
+	m.Loading = nil
+	m.RestoredFrom = RestoredDisk
+	if load != nil {
+		m.Loading = &LoadingRecord{MemoryID: load.MemoryID, DiskEpoch: m.DiskEpoch}
+		m.RestoredFrom = RestoredMemory
+	}
 }
 
 // Stopped reports the durable STOPPED marker: no QEMU record exists and a
@@ -317,7 +429,32 @@ func (s *Store) CreateVMFromSnapshot(ctx context.Context, meta VMMeta, img Image
 // WriteLaunchIntent records that QEMU is about to start, before it does:
 // a crash in the window after Start but before CommitRunning is recovered
 // from this record plus QMP peer identity.
-func (s *Store) WriteLaunchIntent(id string) error {
+//
+// A guest boot passes the QEMU machine type it uses as machine; the same
+// manifest write records it in VMMeta.Machine, so a crash can never leave a
+// machine recorded that no launch was begun with, nor a launch begun without
+// it. A launch that boots no guest (the maintenance QEMU) passes "", which
+// leaves VMMeta.Machine as the last boot wrote it.
+//
+// A guest boot also raises VMMeta.DiskEpoch and sets VMMeta.RestoredFrom to
+// RestoredDisk in the same write, so the epoch is durable before the VM runs.
+func (s *Store) WriteLaunchIntent(id, machine string) error {
+	return s.writeLaunchIntent(id, machine, nil)
+}
+
+// WriteResumeLaunchIntent is WriteLaunchIntent for a memory resume of
+// snapshot mid (design D1): the same write raises the disk epoch, sets
+// RestoredMemory, records the loading mark (VMMeta.Loading) and drops the
+// memory record. The snapshot's file is still there: the caller unlinks it
+// before the first byte is loaded.
+func (s *Store) WriteResumeLaunchIntent(id, machine, mid string) error {
+	if machine == "" || !memkey.ValidMemoryID(mid) {
+		return fmt.Errorf("storage: vm %s: a resume launch needs a machine and a memory id", id)
+	}
+	return s.writeLaunchIntent(id, machine, &LoadingRecord{MemoryID: mid})
+}
+
+func (s *Store) writeLaunchIntent(id, machine string, load *LoadingRecord) error {
 	meta, err := s.ReadVM(id)
 	if err != nil {
 		return err
@@ -325,6 +462,9 @@ func (s *Store) WriteLaunchIntent(id string) error {
 	bootID, err := HostBootID()
 	if err != nil {
 		return err
+	}
+	if machine != "" {
+		meta.bootGuest(machine, load)
 	}
 	meta.QEMU = &QEMURecord{State: QEMULaunching, BootID: bootID, StartedAtUnixMs: time.Now().UnixMilli()}
 	return s.writeManifest(meta)
@@ -364,36 +504,111 @@ func (s *Store) CommitStopped(id string, nowUnixMs int64) error {
 	meta.QEMU = nil
 	meta.LastError = ""
 	meta.StoppedAtUnixMs = nowUnixMs
+	meta.IngressHeld = false
+	// QEMU is proven gone: no save or load is in flight any more.
+	meta.Saving = nil
+	meta.Loading = nil
 	return s.writeManifest(meta)
 }
 
-// CommitReady records the moment a VM became READY (CreateVM or StartVM) and
-// clears the stop marker of the boot that just completed.
-func (s *Store) CommitReady(id string, nowUnixMs int64) error {
-	if nowUnixMs <= 0 {
-		return fmt.Errorf("storage: vm %s: ready timestamp %d is invalid", id, nowUnixMs)
+// CommitRecoveredMachine records machine as VMMeta.Machine of a VM whose
+// record lost it while its QEMU of that machine runs: an older node rewrote
+// the manifest through its shorter record. The caller proved machine from the
+// live process's launched argv. Only a record with a QEMU record and no
+// machine is changed; the write makes it manifestSchemaLive again.
+func (s *Store) CommitRecoveredMachine(id, machine string) error {
+	if machine == "" || machine == aliasMachine {
+		return fmt.Errorf("storage: vm %s: %q is no versioned machine type", id, machine)
 	}
 	meta, err := s.ReadVM(id)
 	if err != nil {
 		return err
 	}
+	if meta.QEMU == nil || meta.Machine != "" {
+		return fmt.Errorf("storage: vm %s: no live record without a machine type to repair", id)
+	}
+	meta.Machine = machine
+	return s.writeManifest(meta)
+}
+
+// CommitIngressOpen durably ends the hold of a node without a network
+// (VMMeta.IngressHeld). It changes nothing, and writes nothing, for a VM that
+// is not held.
+func (s *Store) CommitIngressOpen(id string) error {
+	meta, err := s.ReadVM(id)
+	if err != nil {
+		return err
+	}
+	if !meta.IngressHeld {
+		return nil
+	}
+	meta.IngressHeld = false
+	return s.writeManifest(meta)
+}
+
+// CommitFenced durably records a VM the node's self-fence stopped: no QEMU
+// process exists, the disk is kept and the fence time is remembered until a
+// StartVM clears it. The caller must have proven the process gone.
+func (s *Store) CommitFenced(id string, nowUnixMs int64) error {
+	if nowUnixMs <= 0 {
+		return fmt.Errorf("storage: vm %s: fence timestamp %d is invalid", id, nowUnixMs)
+	}
+	meta, err := s.ReadVM(id)
+	if err != nil {
+		return err
+	}
+	meta.QEMU = nil
+	meta.LastError = ""
+	meta.StoppedAtUnixMs = nowUnixMs
+	meta.FencedAtUnixMs = nowUnixMs
+	meta.IngressHeld = false
+	return s.writeManifest(meta)
+}
+
+// CommitReady records the moment a VM became READY (CreateVM or StartVM) and
+// clears the stop marker of the boot that just completed. A READY VM is not
+// fence-stopped, so the fence mark is cleared too. It returns the hydration
+// time vm.json now holds, 0 while a lazy restore hydrates: the caller's copy
+// of the record takes that one instead of working it out again.
+func (s *Store) CommitReady(id string, nowUnixMs int64) (hydratedAtUnixMs int64, err error) {
+	if nowUnixMs <= 0 {
+		return 0, fmt.Errorf("storage: vm %s: ready timestamp %d is invalid", id, nowUnixMs)
+	}
+	meta, err := s.ReadVM(id)
+	if err != nil {
+		return 0, err
+	}
 	meta.StartedAtUnixMs = nowUnixMs
 	meta.StoppedAtUnixMs = 0
-	// Phase 2a restores are eager: the first READY is when the disk became
-	// wholly local, and it stays the hydration time across restarts.
-	if meta.HydratedAtUnixMs == 0 {
-		meta.HydratedAtUnixMs = nowUnixMs
+	meta.FencedAtUnixMs = 0
+	// The first hydration time stays across restarts. A lazy restore's is the
+	// one in its lazy.json, which is written before CommitHydrated runs; it is
+	// 0 until the VM hydrated. Any other VM has its whole disk local at its
+	// first READY. An unreadable lazy.json is an error, never "hydrated".
+	firstLocal := nowUnixMs
+	st, restoredLazily, err := s.ReadLazyState(id)
+	if err != nil {
+		return 0, err
 	}
-	return s.writeManifest(meta)
+	if restoredLazily {
+		firstLocal = st.HydratedAtUnixMs
+	}
+	meta.HydratedAtUnixMs = cmp.Or(meta.HydratedAtUnixMs, firstLocal)
+	if err := s.writeManifest(meta); err != nil {
+		return 0, err
+	}
+	return meta.HydratedAtUnixMs, nil
 }
 
 // PrepareStart durably applies a StartVM's replacement fields — resources,
 // env and hostname — to a currently stopped VM. The stop marker deliberately
 // stays set until the boot reaches READY, so a crash before the launch intent
-// recovers the VM as STOPPED rather than deleting its disk. resources must
-// already be validated (no shrink) by the caller; env replaces the previous
-// value wholesale, hostname only when non-empty (empty means unchanged).
-func (s *Store) PrepareStart(id string, res Resources, env map[string]string, hostname string) error {
+// recovers the VM as STOPPED rather than deleting its disk; a start also
+// clears the self-fence mark. resources must already be validated (no shrink)
+// by the caller; env replaces the previous value wholesale, hostname only when
+// non-empty (empty means unchanged); ingressHeld is the new value of
+// VMMeta.IngressHeld, not only a clearing.
+func (s *Store) PrepareStart(id string, res Resources, env map[string]string, hostname string, ingressHeld bool) error {
 	meta, err := s.ReadVM(id)
 	if err != nil {
 		return err
@@ -408,6 +623,8 @@ func (s *Store) PrepareStart(id string, res Resources, env map[string]string, ho
 	}
 	meta.Resources = res
 	meta.Env = maps.Clone(env)
+	meta.FencedAtUnixMs = 0
+	meta.IngressHeld = ingressHeld
 	if hostname != "" {
 		meta.Hostname = hostname
 	}
@@ -421,7 +638,7 @@ func (s *Store) PrepareStart(id string, res Resources, env map[string]string, ho
 // durably recorded (or its commit outcome is unknown), the caller keeps the
 // grown logical size instead — reverting a manifest that already promises a
 // bigger disk would undercount it and let a later request shrink it.
-func (s *Store) RevertStart(id string, res Resources, env map[string]string, hostname string) error {
+func (s *Store) RevertStart(id string, res Resources, env map[string]string, hostname string, ingressHeld bool) error {
 	meta, err := s.ReadVM(id)
 	if err != nil {
 		return err
@@ -432,6 +649,28 @@ func (s *Store) RevertStart(id string, res Resources, env map[string]string, hos
 	}
 	meta.Resources = res
 	meta.Env = maps.Clone(env)
+	meta.Hostname = hostname
+	meta.IngressHeld = ingressHeld
+	return s.writeManifest(meta)
+}
+
+// ErrNotPool is returned by CommitAssigned for a record that is no pool VM.
+var ErrNotPool = errors.New("storage: vm is not a pool VM")
+
+// CommitAssigned durably gives a pool VM its hostname and ends its pool state
+// (AssignVM). It is one manifest write: a crash leaves either the pool VM or
+// the assigned VM, never a mix. A record that is not a pool VM is refused with
+// ErrNotPool and left as it is.
+func (s *Store) CommitAssigned(id, hostname string) error {
+	meta, err := s.ReadVM(id)
+	if err != nil {
+		return err
+	}
+	if !meta.Pool {
+		return fmt.Errorf("storage: vm %s: %w", id, ErrNotPool)
+	}
+	meta.Pool = false
+	meta.Assigned = true
 	meta.Hostname = hostname
 	return s.writeManifest(meta)
 }
@@ -533,8 +772,8 @@ func (s *Store) ReadVM(id string) (VMMeta, error) {
 // valid manifest with nonsense values gets the same conservative handling as
 // corrupt JSON: it is never used to launch, kill or free capacity.
 func validateVMMeta(meta VMMeta, id string) error {
-	if meta.SchemaVersion != manifestSchema {
-		return fmt.Errorf("storage: vm %s: schemaVersion %d, want %d", id, meta.SchemaVersion, manifestSchema)
+	if meta.SchemaVersion != manifestSchema && meta.SchemaVersion != manifestSchemaLive {
+		return fmt.Errorf("storage: vm %s: schemaVersion %d, want %d or %d", id, meta.SchemaVersion, manifestSchema, manifestSchemaLive)
 	}
 	if meta.SandboxID != id {
 		return fmt.Errorf("storage: vm dir %s holds manifest for %q", id, meta.SandboxID)
@@ -561,6 +800,17 @@ func validateVMMeta(meta VMMeta, id string) error {
 	}
 	if meta.StartedAtUnixMs < 0 || meta.StoppedAtUnixMs < 0 {
 		return fmt.Errorf("storage: vm %s: negative ready/stop timestamp", id)
+	}
+	if meta.FencedAtUnixMs < 0 {
+		return fmt.Errorf("storage: vm %s: negative fence timestamp", id)
+	}
+	switch meta.RestoredFrom {
+	case "", RestoredDisk, RestoredMemory:
+	default:
+		return fmt.Errorf("storage: vm %s: unknown restoredFrom %q", id, meta.RestoredFrom)
+	}
+	if meta.Memory != nil && !memkey.ValidMemoryID(meta.Memory.MemoryID) {
+		return fmt.Errorf("storage: vm %s: memory record with a bad memory id", id)
 	}
 	if meta.QEMU != nil {
 		switch meta.QEMU.State {
@@ -593,7 +843,9 @@ func validateVMMeta(meta VMMeta, id string) error {
 }
 
 // RemoveVM deletes the VM's directory including its disk. It is called only
-// by DeleteVM and by creation cleanup before any launch intent existed.
+// by DeleteVM and by creation cleanup before any launch intent existed. The
+// directory is first set aside under removing/ in one rename, so a crash
+// leaves either the whole VM or nothing under vms/ (erase.go).
 func (s *Store) RemoveVM(id string) error {
 	if !ids.ValidSandbox(id) {
 		return fmt.Errorf("storage: %q is not a sandbox id", id)
@@ -601,10 +853,17 @@ func (s *Store) RemoveVM(id string) error {
 	if s.treeHeld(path.Join(vmsDir, id)) {
 		return fmt.Errorf("storage: vm %s: a jailed tool still holds its disk: %w", id, ErrToolRetained)
 	}
-	if err := s.root.RemoveAll(path.Join(vmsDir, id)); err != nil {
+	aside, err := s.setAside(id)
+	if err != nil {
 		return fmt.Errorf("storage: remove vm %s: %w", id, err)
 	}
-	if err := syncDir(s.root, vmsDir); err != nil {
+	if aside == "" {
+		return nil
+	}
+	if err := s.root.RemoveAll(path.Join(removingDir, aside)); err != nil {
+		return fmt.Errorf("storage: remove vm %s: %w", id, err)
+	}
+	if err := syncDir(s.root, removingDir); err != nil {
 		return fmt.Errorf("storage: remove vm %s: %w", id, err)
 	}
 	return nil
@@ -625,6 +884,9 @@ func (s *Store) writeManifest(meta VMMeta) error {
 	}
 	defer vmRoot.Close()
 
+	// The version is part of this one atomic write: a crash leaves the old
+	// manifest with its version or the new one with its own.
+	meta.SchemaVersion = manifestSchemaFor(meta)
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return fmt.Errorf("storage: vm %s: encode manifest: %w", meta.SandboxID, err)

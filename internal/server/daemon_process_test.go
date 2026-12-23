@@ -17,6 +17,7 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/compat"
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/db/dbtest"
+	"github.com/nathabonfim59/bamboo-raft/internal/server"
 )
 
 // TestDaemonProcessSmoke builds the real bbraft-server once and runs the
@@ -33,6 +34,7 @@ func TestDaemonProcessSmoke(t *testing.T) {
 	// The parent gate runs before any build: no database means a skip, and
 	// REQUIRE_ALL means a failure.
 	dbtest.PoolConfig(t)
+	t.Parallel() // mostly waits for its child processes
 	v1, extension := daemonProcessValidators(t)
 	root := compat.Root(t)
 	binary := daemonProcessBuild(t, root)
@@ -54,13 +56,16 @@ func TestDaemonProcessSmoke(t *testing.T) {
 			t.Fatalf("separate mode started %d processes", len(f.processes))
 		}
 
-		f.startNode(t)
+		disconnect := f.startNode(t)
 		f.waitNodeFresh(t, time.Time{})
 		f.exerciseSandbox(t, "initial")
 
-		mark := f.stopAPI(t)
-		// Only the api process stopped; the surviving nodehub must write a
-		// strictly newer inventory row after that observation.
+		f.stopAPI(t)
+		// Only the api process stopped; the surviving nodehub must take a
+		// new link from the node and write a strictly newer inventory row.
+		disconnect()
+		mark := time.Now()
+		f.startNode(t)
 		f.waitNodeFresh(t, mark)
 
 		f.startAPI(t, "api-restart")
@@ -246,10 +251,10 @@ func (f *daemonProcessFixture) exerciseSandbox(t *testing.T, label string) {
 		t.Fatalf("%s: node reservation is below the sandbox", label)
 	}
 
-	// Durable auth mapping and last-used.
+	// Durable auth mapping and last-used (written by the batched flush).
 	digest := sha256.Sum256([]byte(f.apiKey))
-	keyRow, err := f.inspection.APIKeyBySHA256(t.Context(), digest)
-	if err != nil || keyRow.LastUsedAt == nil || keyRow.Name != "main" {
+	keyRow := server.APIKeyUsedEventually(t, f.inspection, digest)
+	if keyRow.Name != "main" {
 		t.Fatalf("%s: api key row is not persisted/used", label)
 	}
 	if keyRow.AccountID != f.ownerID {

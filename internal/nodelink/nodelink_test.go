@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +50,13 @@ func startHub(t *testing.T, auth nodelink.Authenticator) env {
 
 func startNode(t *testing.T, addr, id, token string) context.CancelFunc {
 	t.Helper()
+	_, stop := startFake(t, addr, id, token)
+	return stop
+}
+
+// startFake is startNode that also returns the fake node.
+func startFake(t *testing.T, addr, id, token string) (*nodefake.Node, context.CancelFunc) {
+	t.Helper()
 	srv := grpc.NewServer(nodelink.ServerOptions()...)
 	fake := nodefake.New(id, t.TempDir())
 	fake.BootDelay = 200 * time.Millisecond
@@ -64,7 +72,7 @@ func startNode(t *testing.T, addr, id, token string) context.CancelFunc {
 	}()
 	stop := func() { cancel(); <-done }
 	t.Cleanup(stop)
-	return stop
+	return fake, stop
 }
 
 func waitLink(t *testing.T, hub *nodelink.Hub, id string) *nodelink.Link {
@@ -80,9 +88,9 @@ func waitLink(t *testing.T, hub *nodelink.Hub, id string) *nodelink.Link {
 
 func TestConformanceOverLink(t *testing.T) {
 	e := startHub(t, tokenAuth("s3cret"))
-	startNode(t, e.addr, "node-a", "s3cret")
+	fake, _ := startFake(t, e.addr, "node-a", "s3cret")
 	l := waitLink(t, e.hub, "node-a")
-	nodetest.Run(t, l.Client, nodetest.Options{Phase1: nodetest.AllPhase1})
+	nodetest.Run(t, l.Client, nodetest.FakeHooks(fake, nodetest.Options{Phase1: nodetest.AllPhase1, Phase3: nodetest.AllPhase3, Phase4: nodetest.AllPhase4, Phase5: nodetest.AllPhase5, Phase7: nodetest.AllPhase7()}))
 }
 
 func TestRefusedToken(t *testing.T) {
@@ -202,4 +210,43 @@ func TestChanges(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Changes not closed when the node disconnected")
 	}
+}
+
+// TestLastContact checks DialConfig.LastContact: set when the link is
+// accepted and moved forward by traffic from the server.
+func TestLastContact(t *testing.T) {
+	e := startHub(t, tokenAuth("t"))
+	srv := grpc.NewServer(nodelink.ServerOptions()...)
+	nodefake.New("node-lc", t.TempDir()).Register(srv)
+	var last atomic.Int64
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	before := time.Now().UnixNano()
+	go func() {
+		nodelink.Serve(ctx, nodelink.DialConfig{
+			Addr: e.addr, NodeID: "node-lc", Token: "t", Log: quiet(), LastContact: &last,
+			MinBackoff: 20 * time.Millisecond, MaxBackoff: 100 * time.Millisecond,
+		}, srv)
+		close(done)
+	}()
+	t.Cleanup(func() { cancel(); <-done })
+
+	l := waitLink(t, e.hub, "node-lc")
+	// The hub has the link before the node has read the welcome and stored it.
+	for deadline := time.Now().Add(5 * time.Second); last.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	connected := last.Load()
+	if connected < before {
+		t.Fatalf("LastContact %d after connecting, want >= %d", connected, before)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if _, err := l.Client.Info(t.Context(), &nodev1.InfoRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	afterRPC := last.Load()
+	if afterRPC <= connected {
+		t.Fatalf("LastContact did not move on an RPC: %d, then %d", connected, afterRPC)
+	}
+
 }

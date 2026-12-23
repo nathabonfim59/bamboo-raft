@@ -1,0 +1,172 @@
+#!/bin/sh
+# bbraft-record-desktop: records the guest desktop (display :0) to an MP4 file.
+#
+#   bbraft-record-desktop start <path.mp4>   start recording in the background
+#   bbraft-record-desktop stop               finish the recording (file is complete)
+#   bbraft-record-desktop status             print running or stopped, path, elapsed seconds
+#
+# Also installed as `ascii-record-desktop` (the name upstream examples use).
+#
+# ffmpeg x11grab at 30 fps, libx264 ultrafast, yuv420p, a fragmented MP4
+# (frag_keyframe+empty_moov, a keyframe every second) so a file that was cut
+# (a crashed VM, a missed `stop`) still plays up to the last fragment. One
+# recording at a time per user: the state (pid, path, start time, a fifo for
+# ffmpeg's stdin, its log) lives in $XDG_RUNTIME_DIR/bbraft-record-desktop, or
+# ~/.cache/bbraft-record-desktop without it. The file is the user's: an
+# existing file is overwritten, and it is downloaded through the ordinary file
+# routes. Nothing starts the desktop for you: `sudo systemctl start
+# bbraft-desktop.service`, or ask the platform's desktop route.
+#
+# Exit codes:
+#   0  done (status: 0 whether running or stopped)
+#   1  ffmpeg failed to start, died, or had to be killed on stop
+#   2  usage error
+#   3  the desktop is not running
+#   4  the path is unusable (its directory does not exist or is not writable,
+#      or it names a directory)
+#   5  a recording is already running
+#   6  stop: no recording is running
+#
+# Environment (tests): BBRAFT_RECORD_X11_DIR is the X socket directory
+# (default /tmp/.X11-unix); the display is :0 and ffmpeg comes from PATH.
+set -eu
+
+display=:0
+x11dir=${BBRAFT_RECORD_X11_DIR:-/tmp/.X11-unix}
+state=${XDG_RUNTIME_DIR:-$HOME/.cache}/bbraft-record-desktop
+
+usage() {
+	echo "usage: bbraft-record-desktop start <path.mp4> | stop | status" >&2
+	exit 2
+}
+
+# alive: the recorded pid is a live ffmpeg.
+alive() {
+	pid=$(cat "$state/pid" 2>/dev/null || :)
+	case "$pid" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	kill -0 "$pid" 2>/dev/null && grep -qa ffmpeg "/proc/$pid/cmdline" 2>/dev/null
+}
+
+# running: alive. A stale state (no pid file contents, a dead pid, or a pid
+# that is now some other program) counts as stopped and is removed.
+running() {
+	[ -f "$state/pid" ] || return 1
+	alive && return 0
+	rm -rf "$state"
+	return 1
+}
+
+cmd_start() {
+	[ $# -eq 1 ] || usage
+	out=$1
+	if running; then
+		echo "bbraft-record-desktop: already recording to $(cat "$state/path"); run: bbraft-record-desktop stop" >&2
+		exit 5
+	fi
+	if [ ! -S "$x11dir/X${display#:}" ]; then
+		echo "bbraft-record-desktop: the desktop is not running; start it with: sudo systemctl start bbraft-desktop.service" >&2
+		exit 3
+	fi
+	dir=$(dirname -- "$out")
+	if [ -d "$out" ] || [ ! -d "$dir" ] || [ ! -w "$dir" ]; then
+		echo "bbraft-record-desktop: cannot write $out (its directory must exist and be writable)" >&2
+		exit 4
+	fi
+	case "$out" in
+	*.mp4) ;;
+	*)
+		echo "bbraft-record-desktop: the file name must end in .mp4" >&2
+		exit 4
+		;;
+	esac
+	# An absolute path: the recorder outlives this command's working directory.
+	case "$out" in
+	/*) ;;
+	*) out=$(cd -- "$dir" && pwd -P)/$(basename -- "$out") ;;
+	esac
+
+	mkdir -p "$state"
+	chmod 0700 "$state"
+	rm -f "$state/stdin"
+	mkfifo "$state/stdin"
+	# Read-write on the fifo: opening never blocks, and ffmpeg never sees EOF
+	# when `stop` closes its writer. ffmpeg's `q` on stdin ends it cleanly.
+	exec 3<>"$state/stdin"
+	printf '%s\n' "$out" >"$state/path"
+	date +%s >"$state/started"
+	# A session of its own, so the recording outlives this command. $$ of the
+	# inner sh is ffmpeg's pid: exec keeps it.
+	# shellcheck disable=SC2016 # $$ and $@ belong to the inner sh: its pid is ffmpeg's after exec
+	setsid sh -c 'echo $$ >"$1"; shift; exec "$@"' sh "$state/pid" \
+		ffmpeg -nostats -loglevel warning -y \
+		-f x11grab -framerate 30 -i "$display" \
+		-c:v libx264 -preset ultrafast -crf 23 -pix_fmt yuv420p -g 30 \
+		-movflags frag_keyframe+empty_moov \
+		"$out" <&3 >"$state/log" 2>&1 &
+	exec 3<&-
+	# ffmpeg fails fast on a bad display or encoder: watch it for a second.
+	tries=0
+	while [ "$tries" -lt 10 ]; do
+		sleep 0.1
+		tries=$((tries + 1))
+		[ -f "$state/pid" ] || continue
+		alive || break
+	done
+	if [ ! -f "$state/pid" ] || ! alive; then
+		echo "bbraft-record-desktop: ffmpeg did not start:" >&2
+		tail -n 5 "$state/log" >&2 || :
+		rm -rf "$state"
+		exit 1
+	fi
+	echo "recording to $out"
+}
+
+cmd_stop() {
+	[ $# -eq 0 ] || usage
+	if ! running; then
+		echo "bbraft-record-desktop: no recording is running" >&2
+		exit 6
+	fi
+	pid=$(cat "$state/pid")
+	out=$(cat "$state/path")
+	printf 'q\n' >"$state/stdin"
+	tries=0
+	while kill -0 "$pid" 2>/dev/null; do
+		tries=$((tries + 1))
+		if [ "$tries" -eq 100 ]; then
+			kill -TERM "$pid" 2>/dev/null || :
+		fi
+		if [ "$tries" -gt 130 ]; then
+			kill -KILL "$pid" 2>/dev/null || :
+			rm -rf "$state"
+			echo "bbraft-record-desktop: ffmpeg did not stop in 13s and was killed; $out may be cut short" >&2
+			exit 1
+		fi
+		sleep 0.1
+	done
+	rm -rf "$state"
+	echo "stopped; saved $out"
+}
+
+cmd_status() {
+	[ $# -eq 0 ] || usage
+	if running; then
+		now=$(date +%s)
+		started=$(cat "$state/started" 2>/dev/null || echo "$now")
+		echo "running $(cat "$state/path") $((now - started))s"
+	else
+		echo stopped
+	fi
+}
+
+[ $# -ge 1 ] || usage
+sub=$1
+shift
+case "$sub" in
+start) cmd_start "$@" ;;
+stop) cmd_stop "$@" ;;
+status) cmd_status "$@" ;;
+*) usage ;;
+esac

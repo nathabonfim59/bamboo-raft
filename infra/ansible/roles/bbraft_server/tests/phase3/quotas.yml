@@ -1,0 +1,18 @@
+# A quota profiles file with a default profile it defines, on a host that names
+# every role.
+bbraft_server_roles: api,lifecycle,nodehub,edge,webhooks
+bbraft_server_edge_domain: on.example.test
+bbraft_server_edge_tls_mode: "off"
+bbraft_server_quota_profiles_src: "{{ playbook_dir }}/phase3/files/quota-profiles.json"
+bbraft_server_quota_default_profile: starter
+
+p3_present:
+  - '-roles "api,lifecycle,nodehub,edge,webhooks"'
+  - '-quota.profiles-file "{{ bbraft_server_config_dir }}/quota-profiles.json"'
+  - '-quota.default-profile "starter"'
+p3_absent:
+  - -edge.listen
+  - -webhooks.
+p3_files:
+  - { name: quota-profiles.json, mode: "0640" }
+p3_missing: [webhooks-ca.pem]

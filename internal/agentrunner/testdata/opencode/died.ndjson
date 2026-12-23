@@ -1,0 +1,6 @@
+# hand-written: the process dies after a tool step, before the turn finished.
+{"type":"step-start","sessionID":"ses_h3","part":{"id":"prt_s","sessionID":"ses_h3","messageID":"msg_h3","type":"step-start"}}
+{"type":"tool_use","sessionID":"ses_h3","part":{"partID":"prt_t","sessionID":"ses_h3","messageID":"msg_h3","type":"tool","id":"call_h3","tool":"shell","state":{"status":"completed","input":{"command":"ls"},"output":"a\nb","title":"shell"}}}
+{"type":"step-finish","sessionID":"ses_h3","part":{"id":"prt_f","sessionID":"ses_h3","messageID":"msg_h3","type":"step-finish","reason":"tool-calls","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}
+#stderr crashed with sk-test-canary-0123456789 and PROMPT-CANARY-do-the-secret-thing
+#exit 1

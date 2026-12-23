@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -35,6 +36,7 @@ const maxRedirects = 10
 // URL, credentials and redirect policy from this client.
 type APIClient interface {
 	Me(ctx context.Context) (api.MeResponse, error)
+	Limits(ctx context.Context) (api.LimitsResponse, error)
 	CreateSandbox(ctx context.Context, req api.CreateSandboxRequest) (api.CreateSandboxResponse, error)
 	GetSandbox(ctx context.Context, id string) (api.SandboxInfoResponse, error)
 	ListSandboxes(ctx context.Context, query url.Values) (api.SandboxListResponse, error)
@@ -48,13 +50,86 @@ type APIClient interface {
 
 	StopSandbox(ctx context.Context, id string, force bool) (api.SandboxActionResponse, error)
 	GetSandboxStop(ctx context.Context, sandboxID, stopID string) (api.StopOperationResponse, error)
+	// SuspendSandbox, SandboxMemory and EraseSandboxMemory are the memory
+	// snapshot extension routes.
+	SuspendSandbox(ctx context.Context, id string, force bool) (api.SandboxActionResponse, error)
+	SandboxMemory(ctx context.Context, id string) (api.SandboxMemoryResponse, error)
+	EraseSandboxMemory(ctx context.Context, id string) (api.SandboxMemoryResponse, error)
 	ResumeSandbox(ctx context.Context, id string, req api.ResumeSandboxRequest) (api.SandboxActionResponse, error)
 	ForkSandbox(ctx context.Context, id string, req api.ForkSandboxRequest) (api.SandboxActionResponse, error)
+	// ForkSnapshot forks from one named snapshot (the extension route).
+	ForkSnapshot(ctx context.Context, snapshotID string, req api.ForkSandboxRequest) (api.SandboxActionResponse, error)
 	RecoverSandbox(ctx context.Context, id string) (api.RecoverResponse, error)
 	UpdateSandbox(ctx context.Context, id string, req api.UpdateSandboxRequest) (api.SandboxInfoResponse, error)
 	CreateSnapshotShare(ctx context.Context, name string) (api.SnapshotShareCreatedResponse, error)
 	ListSnapshotShares(ctx context.Context, name string) (api.SnapshotShareListResponse, error)
 	RevokeSnapshotShare(ctx context.Context, name, shareID string) (api.SnapshotShareRevokedResponse, error)
+
+	HostPort(ctx context.Context, id string, req api.HostedPortRequest) (api.HostPortResponse, error)
+	ListHostedPorts(ctx context.Context, id string) (api.HostedPortListResponse, error)
+	HideHostedPort(ctx context.Context, id string, port int) (api.HostedPortHiddenResponse, error)
+	SandboxDesktop(ctx context.Context, id string, req api.DesktopRequest) (DesktopResponse, error)
+	SandboxBrowser(ctx context.Context, id string, req api.BrowserRequest) (BrowserResponse, error)
+	OpenRawPort(ctx context.Context, id string, port int, protocol string) (api.RawPortResponse, error)
+	ListRawPorts(ctx context.Context, id string) (api.RawPortListResponse, error)
+	CloseRawPort(ctx context.Context, id, protocol string, port int) (api.RawPortClosedResponse, error)
+
+	SandboxEvents(ctx context.Context, id string, query url.Values, etag string) (EventsPage, error)
+	CreateWebhook(ctx context.Context, req WebhookCreateRequest) (api.WebhookSecretResponse, error)
+	ListWebhooks(ctx context.Context) (api.WebhookListResponse, error)
+	RotateWebhookSecret(ctx context.Context, id string) (api.WebhookSecretResponse, error)
+	DeleteWebhook(ctx context.Context, id string) (api.WebhookDeleteResponse, error)
+
+	// API keys. The answers of CreateAPIKey and RotateAPIKey hold a secret: print
+	// it only where apikey.go says.
+	ListAPIKeys(ctx context.Context) (api.APIKeyListResponse, error)
+	CreateAPIKey(ctx context.Context, req APIKeyCreateRequest) (api.APIKeySecretResponse, error)
+	RotateAPIKey(ctx context.Context, id string) (api.APIKeySecretResponse, error)
+	RevokeAPIKey(ctx context.Context, id string) (api.APIKeyRevokeResponse, error)
+	APIKeyUsage(ctx context.Context, id string) (api.APIKeyUsageResponse, error)
+
+	// Environments, secrets, repositories and git credentials. Answers of the
+	// environment calls hold contents in plain text: print them only through the
+	// redaction of env.go.
+	ListEnvironments(ctx context.Context) (environmentListResponse, error)
+	CreateEnvironment(ctx context.Context, name string) (environmentListResponse, error)
+	UpdateEnvironment(ctx context.Context, id string, req environmentUpdateRequest) (api.EnvironmentResponse, error)
+	DeleteEnvironment(ctx context.Context, id string) (api.EnvironmentResponse, error)
+	UpgradeEnvironment(ctx context.Context, id string, agentIDs []string) (api.EnvironmentUpgradeResponse, error)
+	SetEnvironmentVar(ctx context.Context, id, key, value string) (api.EnvironmentChangeResponse, error)
+	DeleteEnvironmentVar(ctx context.Context, id, key string) (api.EnvironmentChangeResponse, error)
+	SetEnvironmentSecretFile(ctx context.Context, id string, file api.SecretFile) (api.EnvironmentChangeResponse, error)
+	DeleteEnvironmentSecretFile(ctx context.Context, id, path string) (api.EnvironmentChangeResponse, error)
+	AddEnvironmentRepo(ctx context.Context, id, repositoryID string, baseBranch *string) (api.EnvironmentChangeResponse, error)
+	DeleteEnvironmentRepo(ctx context.Context, id, repositoryID string) (api.EnvironmentChangeResponse, error)
+	GetSecrets(ctx context.Context) (api.SecretsResponse, error)
+	SetSecrets(ctx context.Context, req secretsRequest) (api.SecretsResponse, error)
+	ListRepos(ctx context.Context, query url.Values) (api.ReposListResponse, error)
+	ListGitCredentials(ctx context.Context) (gitCredentialListResponse, error)
+	PutGitCredential(ctx context.Context, req gitCredentialRequest) (gitCredentialSavedResponse, error)
+	DeleteGitCredential(ctx context.Context, id string) (gitCredentialDeletedResponse, error)
+	RegisterRepository(ctx context.Context, repoURL string) (repositoryRegisteredResponse, error)
+
+	// Command history, processes and telemetry. The answer of CommandHistoryLogs
+	// is the user's own output and the request of SetTelemetry holds header
+	// values: neither is printed anywhere but where the command says.
+	CommandHistory(ctx context.Context, sandboxID string, query url.Values) (api.CommandListResponse, error)
+	CommandHistoryItem(ctx context.Context, sandboxID, commandID string) (api.CommandInfoResponse, error)
+	CommandHistoryLogs(ctx context.Context, sandboxID, commandID string, query url.Values) (api.CommandLogsResponse, error)
+	SandboxProcesses(ctx context.Context, sandboxID string) (api.ProcessListResponse, error)
+	Telemetry(ctx context.Context) (api.TelemetryResponse, error)
+	SetTelemetry(ctx context.Context, req telemetryRequest) (api.TelemetrySetResponse, error)
+	DeleteTelemetry(ctx context.Context) (api.TelemetryResponse, error)
+
+	// Snapshot deletes, deletion steps and the account's data retention. The
+	// confirmation header of a delete is always the id of its target.
+	DeleteSnapshot(ctx context.Context, id string) (api.DeletionOperationResponse, error)
+	DeleteSandboxSnapshots(ctx context.Context, sandboxID string) (api.DeletionOperationListResponse, error)
+	DeletionSteps(ctx context.Context, operationID string) (api.DeletionStepsResponse, error)
+	DataRetention(ctx context.Context) (api.DataRetentionResponse, error)
+	UpdateDataRetention(ctx context.Context, req dataRetentionRequest) (api.DataRetentionResponse, error)
+	DataRetentionImpact(ctx context.Context) (api.DataRetentionImpactResponse, error)
+	DataRetentionOperations(ctx context.Context, query url.Values) (api.DataRetentionOperationsResponse, error)
 
 	// NewRequest builds an authenticated request against path (which must
 	// start with "/") with the client's base URL. The caller owns the body.
@@ -218,9 +293,27 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 // a 2xx answer whose ok or type is outside that exact set is rejected so an
 // empty or foreign object cannot be mistaken for success.
 func (c *Client) do(ctx context.Context, method, path string, query url.Values, header http.Header, body, out any, wantTypes ...string) error {
-	if c.jsonTimeout > 0 {
+	return c.doLimits(ctx, callLimits{}, method, path, query, header, body, out, wantTypes...)
+}
+
+// callLimits are the bounds of one JSON call. A zero member means the default
+// of every other call: [defaultRequestTimeout] and [maxResponseBytes].
+type callLimits struct {
+	// timeout replaces the client's JSON timeout. An injected http.Client with a
+	// timeout of its own keeps winning, as it does for every call.
+	timeout time.Duration
+	// maxBytes replaces the response cap.
+	maxBytes int
+}
+
+// doLimits is do with the bounds of lim.
+func (c *Client) doLimits(ctx context.Context, lim callLimits, method, path string, query url.Values, header http.Header, body, out any, wantTypes ...string) error {
+	if timeout := c.jsonTimeout; timeout > 0 {
+		if lim.timeout > 0 {
+			timeout = lim.timeout
+		}
 		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, c.jsonTimeout)
+		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	var reader io.Reader
@@ -252,7 +345,7 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 	defer resp.Body.Close()
 
-	raw, err := readBounded(resp.Body)
+	raw, err := readBoundedTo(resp.Body, cmp.Or(lim.maxBytes, maxResponseBytes))
 	if err != nil {
 		return fmt.Errorf("%s %s: read response: %w", method, path, err)
 	}
@@ -282,13 +375,16 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 }
 
 // readBounded reads at most maxResponseBytes and refuses a larger body.
-func readBounded(r io.Reader) ([]byte, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, maxResponseBytes+1))
+func readBounded(r io.Reader) ([]byte, error) { return readBoundedTo(r, maxResponseBytes) }
+
+// readBoundedTo reads at most limit bytes and refuses a larger body.
+func readBoundedTo(r io.Reader, limit int) ([]byte, error) {
+	raw, err := io.ReadAll(io.LimitReader(r, int64(limit)+1))
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > maxResponseBytes {
-		return nil, fmt.Errorf("response exceeds %d bytes", maxResponseBytes)
+	if len(raw) > limit {
+		return nil, fmt.Errorf("response exceeds %d bytes", limit)
 	}
 	return raw, nil
 }
@@ -480,6 +576,14 @@ func (c *Client) GetLatestSandboxSnapshot(ctx context.Context, sandboxID string)
 func (c *Client) ForkSandbox(ctx context.Context, id string, req api.ForkSandboxRequest) (api.SandboxActionResponse, error) {
 	var out api.SandboxActionResponse
 	path := "/api/v1/sandboxes/" + url.PathEscape(id) + "/fork"
+	err := c.do(ctx, http.MethodPost, path, nil, nil, req, &out, api.TypeSandboxForking)
+	return out, err
+}
+
+// ForkSnapshot implements APIClient.
+func (c *Client) ForkSnapshot(ctx context.Context, snapshotID string, req api.ForkSandboxRequest) (api.SandboxActionResponse, error) {
+	var out api.SandboxActionResponse
+	path := "/api/bbraft/snapshots/" + url.PathEscape(snapshotID) + "/fork"
 	err := c.do(ctx, http.MethodPost, path, nil, nil, req, &out, api.TypeSandboxForking)
 	return out, err
 }

@@ -59,8 +59,22 @@ type Allocation struct {
 	// SSHPort is the DNAT port on IngressAddr, or zero when SSH ingress is not
 	// configured.
 	SSHPort uint16 `json:"sshPort,omitzero"`
+	// Published are the raw port forwards on IngressAddr, ordered by protocol
+	// and then guest port.
+	Published []Publication `json:"published,omitempty"`
+	// IngressHeld marks a sandbox whose SSH ingress is held: the ruleset
+	// leaves out its DNAT, forward and reply rules until OpenIngress. Raw
+	// ports in Published are not held. It is omitted when false, so a state
+	// file written before the field existed reads as open.
+	IngressHeld bool `json:"ingressHeld,omitzero"`
 	// CreatedAt is diagnostic only and never used for policy.
 	CreatedAt time.Time `json:"createdAt"`
+}
+
+// clone returns a copy that shares no memory with a.
+func (a Allocation) clone() Allocation {
+	a.Published = slices.Clone(a.Published)
+	return a
 }
 
 // Validate checks that a persisted allocation is self-consistent. It is the
@@ -128,6 +142,17 @@ func (a Allocation) Validate() error {
 			return fmt.Errorf("nodenet: state %s: ingress interface is set without an ingress address", a.SandboxID)
 		}
 	}
+	if len(a.Published) > 0 && !a.IngressAddr.IsValid() {
+		return fmt.Errorf("nodenet: state %s: ports are published without an ingress address", a.SandboxID)
+	}
+	for i, p := range a.Published {
+		if err := p.validate(); err != nil {
+			return fmt.Errorf("nodenet: state %s: publication: %w", a.SandboxID, err)
+		}
+		if i > 0 && comparePublications(a.Published[i-1], p) >= 0 {
+			return fmt.Errorf("nodenet: state %s: publications are not unique and ordered by protocol and guest port", a.SandboxID)
+		}
+	}
 	return nil
 }
 
@@ -152,6 +177,12 @@ func (a Allocation) matchesConfig(cfg Config) error {
 		if a.SSHPort == 0 || !cfg.SSHPorts.Contains(a.SSHPort) {
 			return fmt.Errorf("%w: sandbox %s SSH port %d is outside the configured range %d-%d",
 				ErrStateMismatch, a.SandboxID, a.SSHPort, cfg.SSHPorts.Min, cfg.SSHPorts.Max)
+		}
+	}
+	for _, p := range a.Published {
+		if !cfg.RawPorts.Contains(p.HostPort) {
+			return fmt.Errorf("%w: sandbox %s raw port %d is outside the configured range %d-%d",
+				ErrStateMismatch, a.SandboxID, p.HostPort, cfg.RawPorts.Min, cfg.RawPorts.Max)
 		}
 	}
 	return nil
@@ -240,6 +271,12 @@ func checkUnique(allocs map[string]Allocation) error {
 			}
 			seenPort[a.SSHPort] = id
 		}
+		for _, p := range a.Published {
+			if other, dup := seenPort[p.HostPort]; dup {
+				return fmt.Errorf("nodenet: state: sandboxes %s and %s share host port %d", id, other, p.HostPort)
+			}
+			seenPort[p.HostPort] = id
+		}
 		if other, dup := seenTAP[a.TAPName]; dup {
 			return fmt.Errorf("nodenet: state: sandboxes %s and %s share tap %s", id, other, a.TAPName)
 		}
@@ -315,9 +352,14 @@ func writeAllocationFile(root *os.Root, a Allocation) error {
 
 // removeAllocation deletes a committed allocation and syncs the directory. A
 // missing file is success, which is what makes release idempotent.
+// removeAllocation removes the sandbox's state file and the temporary file a
+// crashed write of it left. Both are written only under the manager's mutex,
+// which the caller holds.
 func removeAllocation(root *os.Root, sandboxID string) error {
-	if err := root.Remove(stateName(sandboxID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("nodenet: remove state for %s: %w", sandboxID, err)
+	for _, name := range []string{stateName(sandboxID), tmpPrefix + stateName(sandboxID)} {
+		if err := root.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("nodenet: remove state for %s: %w", sandboxID, err)
+		}
 	}
 	return syncDir(root)
 }
@@ -339,7 +381,7 @@ func syncDir(root *os.Root) error {
 func sortedAllocations(allocs map[string]Allocation) []Allocation {
 	out := make([]Allocation, 0, len(allocs))
 	for _, a := range allocs {
-		out = append(out, a)
+		out = append(out, a.clone())
 	}
 	slices.SortFunc(out, func(a, b Allocation) int {
 		if c := a.GuestIP.Compare(b.GuestIP); c != 0 {

@@ -1,0 +1,5 @@
+#M0-ENCODING raw
+{"id":1,"method":"initialize","params":{"clientInfo":{"name":"m0","title":"m0","version":"0.0.0"}}}
+{"method":"initialized","params":{}}
+{"id":2,"method":"thread/start","params":{"cwd":"/home/user/m0repo","approvalPolicy":"never","sandbox":"danger-full-access"}}
+{"id":3,"method":"turn/start","params":{"threadId":"01a2828f-922c-7c63-b772-523c37304d1c","input":[{"type":"text","text":"M0 task: write the file the script wants, then report."}]}}

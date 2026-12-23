@@ -23,8 +23,12 @@ kver=6.8.0-test
 new_root() { # <dir>
 	local root=$1
 	mkdir -p "$root/boot" "$root/usr/lib/modules/$kver/kernel/net/vmw_vsock"
-	: >"$root/boot/config-$kver"
+	# Free page reporting and the balloon driver are required by every tree
+	# unless a test removes them.
+	printf 'CONFIG_PAGE_REPORTING=y\n' >"$root/boot/config-$kver"
 	: >"$root/usr/lib/modules/$kver/modules.builtin"
+	mkdir -p "$root/usr/lib/modules/$kver/kernel/drivers/virtio"
+	: >"$root/usr/lib/modules/$kver/kernel/drivers/virtio/virtio_balloon.ko.zst"
 	printf 'kernel/dummy.ko\n' >"$root/initrd.list"
 }
 module() { # <root> <subdir> <name>
@@ -51,7 +55,7 @@ old_boot_check() { # <root>
 # modules.builtin, vsock/transport as modules.
 root="$tmp/ubuntu"
 new_root "$root"
-printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >"$root/boot/config-$kver"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >>"$root/boot/config-$kver"
 printf '%s\n' \
 	kernel/drivers/block/virtio_blk.ko \
 	kernel/drivers/virtio/virtio_pci.ko \
@@ -119,7 +123,7 @@ fi
 # 5. vsock transport module absent and not builtin must fail.
 root="$tmp/missing-vsock"
 new_root "$root"
-printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >"$root/boot/config-$kver"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >>"$root/boot/config-$kver"
 printf '%s\n' \
 	kernel/drivers/block/virtio_blk.ko \
 	kernel/drivers/virtio/virtio_pci.ko \
@@ -139,7 +143,7 @@ fi
 # 6. Compressed module suffixes are accepted for later drivers.
 root="$tmp/compressed"
 new_root "$root"
-printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >"$root/boot/config-$kver"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >>"$root/boot/config-$kver"
 : >"$root/usr/lib/modules/$kver/kernel/net/vmw_vsock/vsock.ko.xz"
 : >"$root/usr/lib/modules/$kver/kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.gz"
 if run_check "$root"; then
@@ -151,7 +155,7 @@ fi
 # 7. A directory named vsock.ko is not a module.
 root="$tmp/module-dir"
 new_root "$root"
-printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >"$root/boot/config-$kver"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >>"$root/boot/config-$kver"
 mkdir -p "$root/usr/lib/modules/$kver/kernel/net/vmw_vsock/vsock.ko"
 : >"$root/usr/lib/modules/$kver/kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.zst"
 if run_check "$root"; then
@@ -168,13 +172,66 @@ fi
 # 8. A garbage suffix such as vsock.ko.bak is not a module.
 root="$tmp/module-garbage"
 new_root "$root"
-printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >"$root/boot/config-$kver"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >>"$root/boot/config-$kver"
 : >"$root/usr/lib/modules/$kver/kernel/net/vmw_vsock/vsock.ko.bak"
 : >"$root/usr/lib/modules/$kver/kernel/net/vmw_vsock/vmw_vsock_virtio_transport.ko.zst"
 if run_check "$root"; then
 	fail "vsock.ko.bak was accepted as a module"
 else
 	pass "garbage module suffix vsock.ko.bak rejected"
+fi
+
+# 9. No virtio_balloon anywhere must fail, naming the module.
+root="$tmp/missing-balloon"
+new_root "$root"
+rm "$root/usr/lib/modules/$kver/kernel/drivers/virtio/virtio_balloon.ko.zst"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n' >>"$root/boot/config-$kver"
+vsock_modules "$root"
+if run_check "$root"; then
+	fail "missing virtio_balloon was accepted"
+else
+	pass "missing virtio_balloon rejected"
+fi
+if grep -q 'virtio_balloon' "$tmp/check.log"; then
+	pass "missing virtio_balloon error names the module"
+else
+	fail "missing virtio_balloon error does not name the module"
+fi
+
+# 10. A builtin balloon (CONFIG_VIRTIO_BALLOON=y) is accepted.
+root="$tmp/builtin-balloon"
+new_root "$root"
+rm "$root/usr/lib/modules/$kver/kernel/drivers/virtio/virtio_balloon.ko.zst"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\nCONFIG_VIRTIO_BALLOON=y\n' >>"$root/boot/config-$kver"
+vsock_modules "$root"
+if run_check "$root"; then
+	pass "builtin virtio_balloon accepted"
+else
+	fail "builtin virtio_balloon rejected: $(tail -n 2 "$tmp/check.log" | tr '\n' ' ')"
+fi
+
+# 11. Kernel config without CONFIG_PAGE_REPORTING=y must fail.
+root="$tmp/no-page-reporting"
+new_root "$root"
+printf 'CONFIG_VIRTIO_BLK=y\nCONFIG_VIRTIO_PCI=y\nCONFIG_VIRTIO_NET=y\n# CONFIG_PAGE_REPORTING is not set\n' >"$root/boot/config-$kver"
+vsock_modules "$root"
+if run_check "$root"; then
+	fail "kernel without CONFIG_PAGE_REPORTING=y was accepted"
+else
+	pass "kernel without CONFIG_PAGE_REPORTING=y rejected"
+fi
+if grep -q 'PAGE_REPORTING' "$tmp/check.log"; then
+	pass "missing page reporting error names the option"
+else
+	fail "missing page reporting error does not name the option"
+fi
+
+# 12. The same tree with CONFIG_PAGE_REPORTING=y passes.
+printf 'CONFIG_PAGE_REPORTING=y\n' >>"$root/boot/config-$kver"
+if run_check "$root"; then
+	pass "kernel with CONFIG_PAGE_REPORTING=y accepted"
+else
+	fail "kernel with CONFIG_PAGE_REPORTING=y rejected: $(tail -n 2 "$tmp/check.log" | tr '\n' ' ')"
 fi
 
 if [ "$failures" -ne 0 ]; then

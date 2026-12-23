@@ -15,6 +15,7 @@ import (
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/ids"
+	"github.com/nathabonfim59/bamboo-raft/internal/memkey"
 )
 
 // Jailed launch layout inside vms/<id>. The control directory holds only
@@ -407,7 +408,23 @@ func (s *Store) SyncEntry(ctx context.Context, f *os.File) error {
 // WriteJailedLaunchIntent records the launch intent of a jailed QEMU before
 // the jailer is called: the attempt that will own it and the sha256 of its
 // exact argv, which a restarted node compares with the live process.
-func (s *Store) WriteJailedLaunchIntent(ctx context.Context, id, attempt, argvSHA256 string) error {
+//
+// machine is as for WriteLaunchIntent: the guest boot's machine type, "" for
+// a maintenance launch; a guest boot raises the disk epoch in the same write.
+func (s *Store) WriteJailedLaunchIntent(ctx context.Context, id, attempt, argvSHA256, machine string) error {
+	return s.writeJailedLaunchIntent(ctx, id, attempt, argvSHA256, machine, nil)
+}
+
+// WriteJailedResumeLaunchIntent is WriteJailedLaunchIntent for a memory
+// resume of snapshot mid, with WriteResumeLaunchIntent's loading mark.
+func (s *Store) WriteJailedResumeLaunchIntent(ctx context.Context, id, attempt, argvSHA256, machine, mid string) error {
+	if machine == "" || !memkey.ValidMemoryID(mid) {
+		return fmt.Errorf("storage: vm %s: a resume launch needs a machine and a memory id", id)
+	}
+	return s.writeJailedLaunchIntent(ctx, id, attempt, argvSHA256, machine, &LoadingRecord{MemoryID: mid})
+}
+
+func (s *Store) writeJailedLaunchIntent(ctx context.Context, id, attempt, argvSHA256, machine string, load *LoadingRecord) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("storage: vm %s: launch intent: %w", id, context.Cause(ctx))
 	}
@@ -424,6 +441,9 @@ func (s *Store) WriteJailedLaunchIntent(ctx context.Context, id, attempt, argvSH
 	bootID, err := HostBootID()
 	if err != nil {
 		return err
+	}
+	if machine != "" {
+		meta.bootGuest(machine, load)
 	}
 	meta.QEMU = &QEMURecord{
 		State: QEMULaunching, BootID: bootID, StartedAtUnixMs: time.Now().UnixMilli(),

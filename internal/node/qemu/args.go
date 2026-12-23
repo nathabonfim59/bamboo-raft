@@ -36,6 +36,9 @@ func (c Config) Args() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	if err := c.validateLazy(false); err != nil {
+		return nil, err
+	}
 	binary := cmp.Or(c.Binary, DefaultBinary)
 	kernel := filepath.Join(c.ImageDir, "kernel")
 	initrd := filepath.Join(c.ImageDir, "initrd")
@@ -48,14 +51,10 @@ func (c Config) Args() ([]string, error) {
 		return nil, err
 	}
 
-	blockdev := "driver=qcow2,node-name=" + rootDiskNode + ",lazy-refcounts=off," +
-		"file.driver=file,file.node-name=rootfile,file.filename=" + c.DiskPath +
-		",file.cache.direct=off,file.cache.no-flush=off"
-
-	return []string{
+	argv := []string{
 		binary,
 		"-name", "guest=" + c.SandboxID + ",process=" + c.SandboxID,
-		"-machine", "q35,accel=kvm",
+		"-machine", c.machineArg(),
 		"-cpu", cpu.String(),
 		"-nodefaults",
 		"-no-user-config",
@@ -68,21 +67,27 @@ func (c Config) Args() ([]string, error) {
 		"-kernel", kernel,
 		"-initrd", initrd,
 		"-append", c.kernelArgs(),
-		"-blockdev", blockdev,
-		"-device", "virtio-blk-pci,drive=" + rootDiskNode + ",write-cache=on,werror=stop,rerror=stop",
+	}
+	if c.Incoming {
+		// A memory resume: no boot, the RAM comes over QMP (migrate-incoming).
+		argv = append(argv, "-incoming", "defer")
+	}
+	argv = append(argv, blockdevArgs(c.plainBlockdevs())...)
+	return append(argv,
+		"-device", "virtio-blk-pci,drive="+rootDiskNode+",write-cache=on,werror=stop,rerror=stop",
 		"-netdev", netdevArgs,
 		"-device", netDeviceArgs,
-		"-device", "vhost-vsock-pci,guest-cid=" + parseCID(c.VsockCID),
+		"-device", "vhost-vsock-pci,guest-cid="+parseCID(c.VsockCID),
 		"-object", "rng-random,filename=/dev/urandom,id=rng0",
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path=" + c.SerialPath() + ",append=on",
+		"-chardev", "file,id=serial0,path="+c.SerialPath()+",append=on",
 		"-serial", "chardev:serial0",
-		"-qmp", "unix:" + c.QMPPath() + ",server=on,wait=off",
+		"-qmp", "unix:"+c.QMPPath()+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,
-	}, nil
+	), nil
 }
 
 // networkArgs renders the -netdev and virtio-net arguments. TAP-mode networking
@@ -116,6 +121,9 @@ func (c Config) kernelArgs() string {
 	}
 	if c.Hostname != "" {
 		args += " systemd.hostname=" + c.Hostname
+	}
+	if c.MachineID != "" {
+		args += " systemd.machine_id=" + c.MachineID
 	}
 	return args
 }

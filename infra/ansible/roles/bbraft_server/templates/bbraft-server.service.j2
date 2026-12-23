@@ -80,7 +80,81 @@ ExecStart={{ bbraft_server_binary_path | bbraft_systemd_exec_quote }} \
 {% endif %}
     -auth.key-prefix {{ bbraft_server_key_prefix | bbraft_systemd_exec_quote }} \
     -secrets.master-key-file {{ bbraft_server_master_key_file | bbraft_systemd_exec_quote }} \
+{% if bbraft_server_edge_domain | length > 0 %}
+    -edge.domain {{ bbraft_server_edge_domain | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_url_port | string | length > 0 %}
+    -edge.url-port {{ bbraft_server_edge_url_port | string | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_listen | length > 0 %}
+    -edge.listen {{ bbraft_server_edge_listen | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_api_host | length > 0 %}
+    -edge.api-host {{ bbraft_server_edge_api_host | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_api_upstream | length > 0 %}
+    -edge.api-upstream {{ bbraft_server_edge_api_upstream | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_tls_mode | length > 0 %}
+    -edge.tls-mode {{ bbraft_server_edge_tls_mode | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_tls_key | length > 0 %}
+    -edge.tls-cert-file {{ bbraft_server_edge_tls_cert_file | bbraft_systemd_exec_quote }} \
+    -edge.tls-key-file {{ bbraft_server_edge_tls_key_file | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_acme_directory | length > 0 %}
+    -edge.acme.directory {{ bbraft_server_edge_acme_directory | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_acme_email | length > 0 %}
+    -edge.acme.email {{ bbraft_server_edge_acme_email | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_acme_ca_src | length > 0 %}
+    -edge.acme.ca-file {{ bbraft_server_edge_acme_ca_file | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_dns_provider | length > 0 %}
+    -edge.dns-provider {{ bbraft_server_edge_dns_provider | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_dnsimple_token | length > 0 %}
+    -edge.dnsimple.token-file {{ bbraft_server_edge_dnsimple_token_file | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_challtestsrv_url | length > 0 %}
+    -edge.challtestsrv.url {{ bbraft_server_edge_challtestsrv_url | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_edge_dns_nameservers | length > 0 %}
+    -edge.dns.nameservers {{ bbraft_server_edge_dns_nameservers | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_webhooks_allow_private_targets | bool %}
+    -webhooks.allow-private-targets \
+{% endif %}
+{% if bbraft_server_webhooks_ca_src | length > 0 %}
+    -webhooks.ca-file {{ bbraft_server_webhooks_ca_file | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_telemetry_allow_private_targets | bool %}
+    -telemetry.allow-private-targets \
+{% endif %}
+{% if bbraft_server_telemetry_ca_src | length > 0 %}
+    -telemetry.ca-file {{ bbraft_server_telemetry_ca_file | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_quota_profiles_src | length > 0 %}
+    -quota.profiles-file {{ bbraft_server_quota_profiles_file | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_quota_default_profile | length > 0 %}
+    -quota.default-profile {{ bbraft_server_quota_default_profile | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_agents_catalog_src | length > 0 %}
+    -agents.catalog-file {{ bbraft_server_agents_catalog_file | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_trusted_proxies | length > 0 %}
+    -server.trusted-proxies {{ bbraft_server_trusted_proxies | join(',') | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_ip_rate_limit | string | length > 0 %}
+    -server.ip-rate-limit {{ bbraft_server_ip_rate_limit | string | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_ip_rate_limit_tracked | string | length > 0 %}
+    -server.ip-rate-limit-tracked {{ bbraft_server_ip_rate_limit_tracked | string | bbraft_systemd_exec_quote }} \
+{% endif %}
     -commands.stream-max-seconds {{ bbraft_server_stream_max_seconds_int | string | bbraft_systemd_exec_quote }} \
+    -commands.sync-memory-mib {{ bbraft_server_sync_memory_mib_int | string | bbraft_systemd_exec_quote }} \
     -lifecycle.retry-seconds {{ bbraft_server_retry_seconds_int | string | bbraft_systemd_exec_quote }} \
     -lifecycle.reaper-seconds {{ bbraft_server_reaper_seconds_int | string | bbraft_systemd_exec_quote }} \
     -lifecycle.job-poll-seconds {{ bbraft_server_job_poll_seconds_int | string | bbraft_systemd_exec_quote }} \
@@ -88,15 +162,63 @@ ExecStart={{ bbraft_server_binary_path | bbraft_systemd_exec_quote }} \
     -lifecycle.snapshot-timeout-seconds {{ bbraft_server_snapshot_timeout_seconds_int | string | bbraft_systemd_exec_quote }} \
     -lifecycle.node-lost-seconds {{ bbraft_server_node_lost_seconds_int | string | bbraft_systemd_exec_quote }} \
     -lifecycle.data-retention-seconds {{ bbraft_server_data_retention_seconds_int | string | bbraft_systemd_exec_quote }} \
+{% if bbraft_server_lifecycle_rebalance | bool %}
+    -lifecycle.rebalance \
+{% endif %}
+    -lifecycle.setup-timeout-seconds {{ bbraft_server_setup_timeout_seconds_int | string | bbraft_systemd_exec_quote }} \
+{% if bbraft_server_lifecycle_memory_snapshots | bool %}
+    -lifecycle.memory-snapshots \
+    -lifecycle.memory-expiry {{ bbraft_server_lifecycle_memory_expiry | string | bbraft_systemd_exec_quote }} \
+{% endif %}
+    -logs.hourly-budget-mib {{ bbraft_server_logs_hourly_budget_mib_int | string | bbraft_systemd_exec_quote }} \
+    -logs.spool-max-mib {{ bbraft_server_logs_spool_max_mib_int | string | bbraft_systemd_exec_quote }} \
+    -logs.command-retention-days {{ bbraft_server_logs_command_retention_days_int | string | bbraft_systemd_exec_quote }} \
+    -logs.process-retention-hours {{ bbraft_server_logs_process_retention_hours_int | string | bbraft_systemd_exec_quote }} \
+    -logs.agent-result-retention-days {{ bbraft_server_logs_agent_result_retention_days_int | string | bbraft_systemd_exec_quote }} \
+{% if bbraft_server_logs_loki_url | length > 0 %}
+    -logs.loki-url {{ bbraft_server_logs_loki_url | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_logs_loki_tenant | length > 0 %}
+    -logs.loki-tenant {{ bbraft_server_logs_loki_tenant | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_logs_loki_output | bool %}
+    -logs.loki-output \
+{% endif %}
+{% if bbraft_server_logs_loki_retention | length > 0 %}
+    -logs.loki-retention {{ bbraft_server_logs_loki_retention | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_logs_loki_queue_mib_int | int > 0 %}
+    -logs.loki-queue-mib {{ bbraft_server_logs_loki_queue_mib_int | string | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% if bbraft_server_pool_size | length > 0 %}
+    -pool.size {{ bbraft_server_pool_size | bbraft_systemd_exec_quote }} \
+    -pool.max-age {{ bbraft_server_pool_max_age | bbraft_systemd_exec_quote }} \
+    -pool.interval {{ bbraft_server_pool_interval | bbraft_systemd_exec_quote }} \
+{% if bbraft_server_pool_agents | length > 0 %}
+    -pool.agents {{ bbraft_server_pool_agents | bbraft_systemd_exec_quote }} \
+    -pool.agents-timeout {{ bbraft_server_pool_agents_timeout | bbraft_systemd_exec_quote }} \
+{% endif %}
+{% endif %}
     -lifecycle.disk-low-percent {{ bbraft_server_disk_low_percent_int | string | bbraft_systemd_exec_quote }}
 
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=65536
+# The Go runtime's soft limit, and the cgroup limit above it: a leak ends this
+# process, not the VMs on the same host (docs/deploy.md, "Planning numbers").
+Environment=GOMEMLIMIT={{ bbraft_server_gomemlimit_mib_eff }}MiB
+MemoryMax={{ bbraft_server_memory_max_mib_eff }}M
 
 NoNewPrivileges=true
+{% set bbraft_edge_runs = 'edge' in (bbraft_server_roles.split(',') | map('trim') | list) or (bbraft_server_roles == 'all' and bbraft_server_edge_domain | length > 0) %}
+{% if bbraft_edge_runs and (bbraft_server_edge_listen | default('127.0.0.1:8443', true) | bbraft_listen_port) < 1024 %}
+# The edge listens below port 1024; this is the only capability the service has.
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+{% else %}
 CapabilityBoundingSet=
 AmbientCapabilities=
+{% endif %}
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

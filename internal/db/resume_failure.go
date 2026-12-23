@@ -32,13 +32,19 @@ type FinalizeResumeFailureParams struct {
 	SandboxID  string
 	Generation int64
 	Version    int64
+	// Detail is the node's own failure message, already bounded and
+	// stripped of control characters by the caller. A non-empty Detail is
+	// recorded as the resume.failed event's "detail" (operator data that
+	// webhooks never deliver); error_reason keeps the fixed reason.
+	// FinalizeSandboxResumeMissingDisk ignores it.
+	Detail string
 }
 
 // lockResumeFailureTx validates the failing worker's claim and returns the
 // locked sandbox row a failure finalization may mutate: the job must still be
 // running under worker and token with a live lease, belong to the same owner
 // and sandbox, carry exactly the payload generation the caller names, and the
-// row must still be provisioning at that generation. Anything else fails
+// row must still be starting ([StartingState]) at that generation. Anything else fails
 // closed without touching capacity or state.
 func (s *Store) lockResumeFailureTx(ctx context.Context, tx pgx.Tx, jobID uuid.UUID, worker string, token uuid.UUID, p FinalizeResumeFailureParams) (Sandbox, error) {
 	payload, err := lockJobKindFenceTx(ctx, tx, jobID, worker, token, p.Owner, p.SandboxID, JobResume)
@@ -62,7 +68,7 @@ func (s *Store) lockResumeFailureTx(ctx context.Context, tx pgx.Tx, jobID uuid.U
 	if sbx.LifecycleGeneration != p.Generation {
 		return Sandbox{}, ErrConflict
 	}
-	if sbx.State != StateProvisioning {
+	if !StartingState(sbx.State) {
 		return Sandbox{}, ErrConflict
 	}
 	if p.Version != 0 && sbx.Version != p.Version {
@@ -90,6 +96,11 @@ func (s *Store) FinalizeSandboxResumeFailure(ctx context.Context, jobID uuid.UUI
 	}
 	var out Sandbox
 	err := s.runTx(ctx, "finalize sandbox resume failure", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		sbx, err := s.lockResumeFailureTx(ctx, tx, jobID, worker, token, p)
 		if err != nil {
 			return err
@@ -104,7 +115,7 @@ func (s *Store) FinalizeSandboxResumeFailure(ctx context.Context, jobID uuid.UUI
 				stopped_at = now(), error_reason = $3,
 				ssh_endpoint = NULL, ssh_host_key = NULL, updated_at = now()
 			WHERE id = $1 AND owner_id = $2 AND version = $4
-			  AND state = 'provisioning' AND lifecycle_generation = $5
+			  AND state IN ('provisioning', 'provisioned', 'cloning') AND lifecycle_generation = $5
 			  AND deleted_at IS NULL
 			RETURNING `+sandboxCols,
 			p.SandboxID, p.Owner, reason, sbx.Version, p.Generation)
@@ -115,10 +126,22 @@ func (s *Store) FinalizeSandboxResumeFailure(ctx context.Context, jobID uuid.UUI
 		if err != nil {
 			return fmtError("finalize resume failure transition", err)
 		}
-		return insertEventTx(ctx, tx, out, EventInput{
+		data := map[string]any{"generation": p.Generation, "reason": reason}
+		if p.Detail != "" {
+			data["detail"] = p.Detail
+		}
+		if err := insertEventTx(ctx, tx, out, EventInput{
 			Type: "resume.failed",
-			Data: mustJSON(map[string]any{"generation": p.Generation, "reason": reason}),
-		})
+			Data: mustJSON(data),
+		}); err != nil {
+			return err
+		}
+		if err := insertStateEventTx(ctx, tx, out, sbx.State, reasonEvent(reason)); err != nil {
+			return err
+		}
+		// Zero data retention: a sandbox that falls back to archived is deleted.
+		out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, err
@@ -139,6 +162,11 @@ func (s *Store) FinalizeSandboxResumeMissingDisk(ctx context.Context, jobID uuid
 	}
 	var out Sandbox
 	err := s.runTx(ctx, "finalize sandbox resume missing disk", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		sbx, err := s.lockResumeFailureTx(ctx, tx, jobID, worker, token, p)
 		if err != nil {
 			return err
@@ -150,10 +178,11 @@ func (s *Store) FinalizeSandboxResumeMissingDisk(ctx context.Context, jobID uuid
 			UPDATE sandboxes SET
 				state = 'error', version = version + 1,
 				reserved_vcpus = 0, reserved_memory_mib = 0, reserved_disk_gib = 0,
+				kept_disk_unsaved = false,
 				error_reason = 'vm_missing', ssh_endpoint = NULL, ssh_host_key = NULL,
 				updated_at = now()
 			WHERE id = $1 AND owner_id = $2 AND version = $3
-			  AND state = 'provisioning' AND lifecycle_generation = $4
+			  AND state IN ('provisioning', 'provisioned', 'cloning') AND lifecycle_generation = $4
 			  AND deleted_at IS NULL
 			RETURNING `+sandboxCols,
 			p.SandboxID, p.Owner, sbx.Version, p.Generation)
@@ -164,10 +193,18 @@ func (s *Store) FinalizeSandboxResumeMissingDisk(ctx context.Context, jobID uuid
 		if err != nil {
 			return fmtError("finalize resume missing disk transition", err)
 		}
-		return insertEventTx(ctx, tx, out, EventInput{
+		if err := insertEventTx(ctx, tx, out, EventInput{
 			Type: "resume.missing_disk",
 			Data: mustJSON(map[string]any{"generation": p.Generation}),
-		})
+		}); err != nil {
+			return err
+		}
+		if err := insertStateEventTx(ctx, tx, out, sbx.State, EventInput{}); err != nil {
+			return err
+		}
+		// Zero data retention: nothing of an errored sandbox is kept either.
+		out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, err

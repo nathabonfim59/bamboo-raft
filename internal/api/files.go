@@ -8,6 +8,7 @@ import (
 	"path"
 	"time"
 
+	"github.com/nathabonfim59/bamboo-raft/internal/authz"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
 
@@ -337,7 +338,7 @@ type FilesOptions struct {
 	ReadyPoll time.Duration
 }
 
-// FilesHandlers are the eight pinned file routes. Nothing here registers
+// FilesHandlers are the pinned file routes. Nothing here registers
 // them: server wiring chooses the mux and the middleware, exactly as it does
 // for the core Handlers struct.
 type FilesHandlers struct {
@@ -357,6 +358,12 @@ type FilesHandlers struct {
 	MoveFile http.HandlerFunc
 	// SetFilePermissions serves POST FilesPermissionsPath.
 	SetFilePermissions http.HandlerFunc
+	// SearchFiles serves GET FilesSearchPath.
+	SearchFiles http.HandlerFunc
+	// FindInFiles serves GET FilesFindPath.
+	FindInFiles http.HandlerFunc
+	// ReplaceInFiles serves POST FilesReplacePath.
+	ReplaceInFiles http.HandlerFunc
 }
 
 // filesService is the shared state behind the eight handlers. It holds no
@@ -407,6 +414,9 @@ func NewFilesHandlers(opts FilesOptions) (FilesHandlers, error) {
 		CreateFolder:       service.createFolder,
 		MoveFile:           service.moveFile,
 		SetFilePermissions: service.setFilePermissions,
+		SearchFiles:        service.searchFiles,
+		FindInFiles:        service.findInFiles,
+		ReplaceInFiles:     service.replaceInFiles,
 	}, nil
 }
 
@@ -415,7 +425,7 @@ func NewFilesHandlers(opts FilesOptions) (FilesHandlers, error) {
 // handlers rely on the server's identity middleware. A nil handler leaves its
 // route unregistered, so a partial server can start while a feature is
 // disabled. The patterns carry the /api/v1 prefix.
-func RegisterFiles(mux *http.ServeMux, h FilesHandlers) {
+func RegisterFiles(mux authz.Mux, h FilesHandlers) {
 	handle := func(pattern string, handler http.HandlerFunc) {
 		if handler != nil {
 			mux.HandleFunc(pattern, handler)
@@ -429,4 +439,7 @@ func RegisterFiles(mux *http.ServeMux, h FilesHandlers) {
 	handle("POST "+FilesFolderPath, h.CreateFolder)
 	handle("POST "+FilesMovePath, h.MoveFile)
 	handle("POST "+FilesPermissionsPath, h.SetFilePermissions)
+	handle("GET "+FilesSearchPath, h.SearchFiles)
+	handle("GET "+FilesFindPath, h.FindInFiles)
+	handle("POST "+FilesReplacePath, h.ReplaceInFiles)
 }

@@ -34,11 +34,25 @@ const (
 	JobSnapshot JobKind = "sandbox.snapshot"
 	// JobRecover power-cycles an unresponsive sandbox VM via ResetVM.
 	JobRecover JobKind = "sandbox.recover"
+	// JobUnfence starts again, with StartVM, the VM of a ready-ish sandbox
+	// that its node's self-fence stopped while the sandbox stayed on that
+	// node. The sandbox state never changes.
+	JobUnfence JobKind = "sandbox.unfence"
 
 	// JobFork takes the source generation of a fork and hands the fork
 	// sandbox to its provision job. The API cannot cut a generation (that
 	// needs the source's guard and a node call), so the fork is this job.
 	JobFork JobKind = "sandbox.fork"
+
+	// JobEnvironment puts the environment of a ready-ish sandbox in force again
+	// in a VM that lost it, and opens an ingress that was left held. The sandbox
+	// state does not change.
+	JobEnvironment JobKind = "sandbox.environment"
+
+	// JobMemoryDrop asks a node to delete the file of one memory snapshot. The
+	// key row is already gone when the job is queued: the file is unreadable
+	// either way, and this only gives its disk space back.
+	JobMemoryDrop JobKind = "sandbox.memory_drop"
 )
 
 // JobState is the queue lifecycle of one job.
@@ -106,6 +120,15 @@ type ProvisionPayload struct {
 	// The initial create writes 0; a resume increments it. A provision
 	// worker must never complete a boot for a different generation.
 	Generation int64
+	// FromPool: the create took the pool VM of the sandbox's id on NodeID
+	// (its row is taken): the job assigns it instead of creating a VM, and
+	// falls back to an ordinary CreateVM when it can't.
+	FromPool bool `json:",omitzero"`
+	// YieldPool lists the pool VMs on NodeID the create gave up for room
+	// (their rows are deleting): the job deletes each whose row is still
+	// there before its CreateVM, because the node counts them in its own
+	// admission.
+	YieldPool []string `json:",omitempty"`
 }
 
 // StopPayload is the payload of [JobStop]. Force is only a hint captured at
@@ -140,6 +163,17 @@ type ResumePayload struct {
 	FromManifest string
 	Image        string
 	EvictNode    string
+
+	// Started is set by [Store.MarkResumeStarted] before the first StartVM of
+	// this resume that can boot the disk: a VM found FAILED later failed in
+	// that boot. Without it (also a job of an older server) the VM failed
+	// before this resume. A cross-node resume does not use it.
+	Started bool
+
+	// MemoryID names the kept memory snapshot this resume took (its row is
+	// resuming); empty boots the disk. Only the attempt that sets Started
+	// sends it to the node (single use).
+	MemoryID string
 }
 
 // DeleteVMPayload is the payload of [JobDeleteVM].
@@ -178,6 +212,36 @@ type RecoverPayload struct {
 	Generation int64
 }
 
+// UnfencePayload is the payload of [JobUnfence]. NodeID and Generation
+// capture the boot whose VM was fenced, so the worker skips if the sandbox
+// moved or restarted before the job ran; FencedAtUnixMs is the fence
+// (VM.fenced_at_unix_ms) the job answers, at most one job per value.
+type UnfencePayload struct {
+	NodeID         string
+	Generation     int64
+	FencedAtUnixMs int64
+}
+
+// EnvironmentPayload is the payload of [JobEnvironment]. NodeID and Generation
+// capture the boot that lost its environment. It holds no content.
+//
+// Target and NotAfterMs make the job an upgrade: it moves the sandbox to that
+// version of its environment, but only while the database time is before
+// NotAfterMs (milliseconds since the epoch). Without a target, or after that
+// time, the job is a repair of the pin's set. A build before the fields ignores
+// them and repairs.
+//
+// Credentials makes a job without a target apply the pin's set again even
+// when the VM has it: an AI credential profile the sandbox uses changed
+// (credential_delivery.go).
+type EnvironmentPayload struct {
+	NodeID      string
+	Generation  int64
+	Target      *uuid.UUID `json:",omitzero"`
+	NotAfterMs  int64      `json:",omitzero"`
+	Credentials bool       `json:",omitzero"`
+}
+
 // ForkPayload is the payload of [JobFork]. SourceID is the sandbox whose chain
 // the fork reads; NodeID is the node the fork sandbox reserved. The worker
 // resolves the generation under the source's guard and then presents it to
@@ -185,6 +249,13 @@ type RecoverPayload struct {
 type ForkPayload struct {
 	SourceID string
 	NodeID   string
+}
+
+// MemoryDropPayload is the payload of [JobMemoryDrop]. It holds no key: the
+// snapshot's row, and with it the key, was deleted before the job was queued.
+type MemoryDropPayload struct {
+	NodeID   string
+	MemoryID string
 }
 
 // JobInput describes a job to enqueue inside a Store operation.
@@ -296,41 +367,7 @@ func enqueueJobTx(ctx context.Context, tx pgx.Tx, in JobInput) (Job, error) {
 // claiming always increments attempts. An empty queue answers [ErrNoJobs].
 // worker must be non-empty and lease positive.
 func (s *Store) ClaimJob(ctx context.Context, worker string, lease time.Duration) (Job, error) {
-	if worker == "" {
-		return Job{}, errors.New("db: claim requires a non-empty worker id")
-	}
-	if lease <= 0 {
-		return Job{}, errors.New("db: claim requires a positive lease")
-	}
-	row := s.pool.QueryRow(ctx, `
-		UPDATE jobs SET
-			state = 'running',
-			attempts = attempts + 1,
-			leased_by = $1,
-			leased_until = now() + make_interval(secs => $2::float8),
-			lease_token = $3,
-			updated_at = now()
-		WHERE id = (
-			SELECT id FROM jobs
-			WHERE attempts < max_attempts
-			  AND (
-				(state = 'queued' AND run_after <= now())
-				OR (state = 'running' AND leased_until < now())
-			  )
-			ORDER BY run_after, id
-			FOR UPDATE SKIP LOCKED
-			LIMIT 1
-		)
-		RETURNING `+jobCols,
-		worker, secondsOf(lease), uuid.NewV7())
-	j, err := scanJob(row)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return Job{}, ErrNoJobs
-	}
-	if err != nil {
-		return Job{}, fmtError("claim job", err)
-	}
-	return j, nil
+	return s.ClaimJobFiltered(ctx, worker, lease, ClaimFilter{})
 }
 
 // fenced guards a mutation of a running job: the caller must present the
@@ -350,6 +387,23 @@ func (s *Store) RenewJobLease(ctx context.Context, jobID uuid.UUID, worker strin
 		jobID, worker, token, secondsOf(lease))
 	if err != nil {
 		return fmtError("renew job lease", err)
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrJobNotLeased
+	}
+	return nil
+}
+
+// MarkResumeStarted records in the payload of a running [JobResume] that the
+// worker is about to boot the kept disk (see [ResumePayload].Started).
+// [ErrJobNotLeased] means the claim is no longer live, or is not a resume.
+func (s *Store) MarkResumeStarted(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID) error {
+	tag, err := s.pool.Exec(ctx, `
+		UPDATE jobs SET payload = payload || '{"Started": true}'::jsonb, updated_at = now()
+		WHERE id = $1 AND kind = 'sandbox.resume' AND `+jobFence,
+		jobID, worker, token)
+	if err != nil {
+		return fmtError("mark resume started", err)
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrJobNotLeased

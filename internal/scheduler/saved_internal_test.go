@@ -16,6 +16,7 @@ import (
 )
 
 type batchFromStore struct {
+	startNeeds
 	replay  []db.CreateSandboxResult
 	hit     bool
 	created []db.CreateSandboxParams

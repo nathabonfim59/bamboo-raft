@@ -358,6 +358,9 @@ func TestKVMJailDirectHelper(t *testing.T) {
 		t.Fatalf("jailed CPU probe evidence %s does not match the requested %s", ev.Option.String(), cpu.String())
 	}
 	log.Info("cpu realized", "cpu_option", cpu.String(), "status", ev.Status, "qemu", ev.QEMUVersion, "pid", ev.PID, "jailed", true)
+	if err := jm.SetMachine(ev.Machine); err != nil {
+		t.Fatalf("jailer machine %q: %v", ev.Machine, err)
+	}
 	network, err := nodenet.New(s.Network, nodenet.Deps{Logger: log})
 	if err != nil {
 		t.Fatalf("node networking: %v", err)
@@ -384,9 +387,14 @@ func TestKVMJailDirectHelper(t *testing.T) {
 		NodeID: s.NodeID, DataDir: s.DataDir, ImageDir: s.ImageDir, DefaultImage: s.DefaultImage,
 		CPUModel: s.CPUModel, Capacity: s.Capacity, HostVCPUs: s.HostVCPUs, DiskOvercommit: 1,
 		BootTimeout: s.BootTimeout, Log: log, Nested: s.Nested, CPUFeatures: cpu.Features,
-		Jailer: jm, QemuVersion: ev.QEMUVersion, HostCPU: &admitted, JailBinary: s.QEMUBinary,
+		Jailer: jm, QemuVersion: ev.QEMUVersion, Machine: ev.Machine, HostCPU: &admitted, JailBinary: s.QEMUBinary,
 		JailToolBinary: s.ToolBinary, JailIO: s.IO, Network: network,
 		Store: store, ChunkCacheBytes: int64(s.ChunkCacheBytes), Phase2: ev.Phase2,
+		PortStreamsPerVM: s.PortStreamsPerVM, PortStreams: s.PortStreams, PortMark: s.Network.PortMark,
+		HealthInterval: s.HealthInterval, LazyFetchParallel: s.LazyFetchParallel, LazyFetchTimeout: s.LazyFetchTimeout,
+		ReadOrderWindow: s.ReadOrderWindow, LazyReconnectSeconds: s.LazyReconnectSeconds,
+		OutputJournalMax: s.OutputJournalMax, OutputJournalMaxPerSandbox: s.OutputJournalMaxPerSandbox,
+		MemorySnapshotsMax: s.MemorySnapshotsMax,
 	})
 	if err != nil {
 		t.Fatalf("node: %v", err)

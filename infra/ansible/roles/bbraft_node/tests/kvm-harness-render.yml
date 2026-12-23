@@ -16,7 +16,7 @@
 # unit /run/systemd/system/bbraft-kt-<a>.service. The harness refuses any
 # existing object of these names before installing.
 #
-# The attempts in kt_s3_attempts (kvm-harness-vars.yml: link, direct) are
+# The attempts in kt_s3_attempts (kvm-harness-vars.yml: link, direct, lazy) are
 # rendered with bbraft_node_s3, so their units carry the role's object store
 # wiring (EnvironmentFile=, LoadCredential=, the chunk cache flag); the
 # harness writes the two files those lines name once it has started Garage.
@@ -27,7 +27,7 @@
   vars_files:
     - kvm-harness-vars.yml
   vars:
-    kt_attempts: [startup, link, direct, restart, snapshot]
+    kt_attempts: [startup, link, direct, restart, snapshot, lazy]
   tasks:
     - name: The harness inputs are supplied
       ansible.builtin.assert:

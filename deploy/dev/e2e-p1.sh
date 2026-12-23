@@ -12,7 +12,10 @@
 # helper deploy/dev/e2e-p1-node.sh, then drives the bbraft CLI through the
 # quickstart and the "In scripts and CI" examples plus the Phase 1 stage list.
 # Every /api/v1 response the script sees is spooled by a recording proxy and
-# validated against the v1 API spec by internal/compat. One PASS/FAIL line
+# validated against the v1 API spec by internal/compat. Every /api/bbraft call
+# (extensions; not uploads, downloads or the guest /agent/ routes) is recorded
+# and validated the same way against api/bbraft-ext.yaml; E2E_RECORD_EXT=0 is an
+# explicit off switch, kept for one release. One PASS/FAIL line
 # per stage; logs are dumped redacted on failure; teardown proves no leaks; the
 # final E2E PASS is printed by the EXIT trap only after teardown and the
 # ip_forward restoration are verified.
@@ -32,7 +35,19 @@
 # E2E_NODE_EXPECTED_MEMORY_MIB E2E_NODE_EXPECTED_DISK_GIB
 # E2E_NODE_ADMITTED_QEMU_VERSION E2E_NODE_START_EPOCH E2E_NODE_READY_EPOCH
 # appear after e2e_node_start/wait_ready and are gated there. A missing
-# required export fails - never a positive-only fallback.
+# required export fails - never a positive-only fallback.#
+# Stage bounds, seconds (e2e-p1.sh). Worst case, every wait at its limit; a run takes a fraction.
+# Derived by reading each stage: the sum of the time limits written in its code (polls, wait_ready,
+# timeout, max-time, sleep, wait_for), 300 s for each create/start/stop/snapshot/run/delete without
+# a limit of its own and 60 s for any other CLI call; helpers a stage uses are counted where they sit in
+# the file; limits kept in variables were read from their definition and added by hand (see below);
+# a stage with less than 120 s is raised to 120; each bound is rounded up to 60. A step with no limit
+# in the code (builds, the image, the dogfood check) gets an allowance, marked *.
+#   preflight 120*, build 900*, image 1800*, helpers+baseline 300*, server+proxy+node 600
+#   quickstart+scripts-ci 1620, crud-rename-extend 1200, exec-suite 1140, files 180, ssh-scp 180, stop-resume 1500
+#   snapshots 3840, dogfood-run-make-check 3600*, validate-api-v1-live 300*, delete-all+leaks 420
+#   total of the stages above: 17700 s
+
 set -euo pipefail
 set -E
 
@@ -377,6 +392,8 @@ type proxy struct {
 	frameBound int64
 	totalCap   int64
 	logger     *slog.Logger
+	// recordExt makes the proxy record /api/bbraft too (default; E2E_RECORD_EXT=0 turns it off).
+	recordExt bool
 
 	// seq/accepted/completed/failed are only ever mutated under mu so the
 	// barrier snapshot is consistent; they stay atomic for cheap reads.
@@ -414,6 +431,7 @@ func newProxy(upstream *url.URL, capDir string, logger *slog.Logger) *proxy {
 		totalCap:    envInt("E2E_TOTAL_SPOOL", 512<<20),
 		logger:      logger,
 		detachedPID: map[string]string{},
+		recordExt:   os.Getenv("E2E_RECORD_EXT") != "0",
 	}
 	p.rp = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
@@ -600,12 +618,30 @@ func (p *proxy) serveBarrier(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(append(b, '\n'))
 }
 
+// records says whether a request path is recorded and validated: /api/v1
+// always; /api/bbraft unless E2E_RECORD_EXT=0, and then not the guest-only
+// agent routes (the guest reaches the server through the node link, not here;
+// excluded anyway) nor the upload and download bytes (binary, not JSON).
+func (p *proxy) records(path string) bool {
+	if strings.HasPrefix(path, "/api/v1") {
+		return true
+	}
+	if !p.recordExt || !strings.HasPrefix(path, "/api/bbraft") {
+		return false
+	}
+	rest := strings.TrimPrefix(path, "/api/bbraft")
+	if strings.HasPrefix(rest, "/uploads/") || strings.HasPrefix(rest, "/downloads/") || strings.Contains(rest, "/agent/") {
+		return false
+	}
+	return true
+}
+
 func (p *proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == barrierPath {
 		p.serveBarrier(w, r)
 		return
 	}
-	if !strings.HasPrefix(r.URL.Path, "/api/v1") {
+	if !p.records(r.URL.Path) {
 		p.mu.Lock()
 		p.nonAPI++
 		p.mu.Unlock()
@@ -960,7 +996,7 @@ func (rec *recorder) frameLine(line string) {
 			if f.NextOff > 0 {
 				rec.lastErrOff = f.NextOff
 			}
-		case "exit", "error", "reconnect":
+		case "exit", "error", "reconnect", "done":
 			rec.terminal = true
 		}
 	}
@@ -1235,6 +1271,24 @@ func TestNDJSONCompleteStreamTerminalState(t *testing.T) {
 	}
 	if last.LastNextOff != 35 {
 		t.Fatalf("cursor: %d", last.LastNextOff)
+	}
+}
+
+// An events stream ends with a done line: it is a terminal frame, like exit.
+func TestEventsStreamDoneIsTerminal(t *testing.T) {
+	f := newFixture(t)
+	f.setHandler(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		_, _ = w.Write([]byte("{\"type\":\"text_delta\",\"text\":\"a\",\"offset\":0}\n{\"type\":\"done\"}\n"))
+	})
+	code, _, err := getBody(t, f.proxy.URL+"/api/v1/sandboxes/bx_t/events/stream?promptId=p")
+	if err != nil || code != 200 {
+		t.Fatalf("stream: code=%d err=%v", code, err)
+	}
+	ix := f.index(t)
+	last := ix[len(ix)-1]
+	if last.Class != "ndjson" || last.Frames != 2 || !last.Terminal {
+		t.Fatalf("index: %+v", last)
 	}
 }
 
@@ -1967,6 +2021,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -2013,6 +2068,9 @@ type config struct {
 	jsonBound  int64
 	frameBound int64
 	final      bool // require the drained audit
+	// ext validates the records of /api/bbraft (api/bbraft-ext.yaml); nil
+	// when the run does not record them (E2E_RECORD_EXT=0).
+	ext *compat.Validator
 }
 
 var (
@@ -2049,8 +2107,11 @@ func pathOnly(p string) string {
 	return p
 }
 
-func segments(path string) []string {
-	path = strings.TrimPrefix(pathOnly(path), "/api/v1")
+func segments(path string) []string { return segmentsAt(path, "/api/v1") }
+
+// segmentsAt is segments for the document served under prefix.
+func segmentsAt(path, prefix string) []string {
+	path = strings.TrimPrefix(pathOnly(path), prefix)
 	parts := strings.Split(strings.Trim(path, "/"), "/")
 	out := make([]string, 0, len(parts))
 	for _, s := range parts {
@@ -2136,10 +2197,15 @@ func TestE2ECompat(t *testing.T) {
 		t.Fatal("class=bad-mode")
 	}
 	v := compat.Load(t)
+	var ext *compat.Validator
+	if os.Getenv("E2E_RECORD_EXT") != "0" {
+		ext = compat.LoadFile(t, filepath.Join(compat.Root(t), "api", "bbraft-ext.yaml"))
+	}
 	checkCapture(t, v, root, config{
 		jsonBound:  envInt("E2E_JSON_BOUND", 128<<20),
 		frameBound: envInt("E2E_FRAME_BOUND", 16<<20),
 		final:      mode == "final",
+		ext:        ext,
 	})
 }
 
@@ -2222,10 +2288,18 @@ func checkCapture(t reporter, v *compat.Validator, root *os.Root, cfg config) {
 		id     string
 		segstr string
 	}
-	routes := map[string][]opRoute{}
-	for _, op := range v.Operations() {
-		segs := segments(op.Path)
-		routes[op.Method] = append(routes[op.Method], opRoute{id: op.ID, segstr: strings.Join(segs, "/")})
+	routesOf := func(doc *compat.Validator, prefix string) map[string][]opRoute {
+		out := map[string][]opRoute{}
+		for _, op := range doc.Operations() {
+			segs := segmentsAt(op.Path, prefix)
+			out[op.Method] = append(out[op.Method], opRoute{id: op.ID, segstr: strings.Join(segs, "/")})
+		}
+		return out
+	}
+	routes := routesOf(v, "/api/v1")
+	var extRoutes map[string][]opRoute
+	if cfg.ext != nil {
+		extRoutes = routesOf(cfg.ext, "/api/bbraft")
 	}
 
 	if _, err := root.Stat("proxy-fatal"); err == nil {
@@ -2262,10 +2336,20 @@ func checkCapture(t reporter, v *compat.Validator, root *os.Root, cfg config) {
 			t.Errorf("seq=%d op=%s status=%d class=harness:%s", r.Seq, methodToken(r.Method), r.Status, reason)
 			continue
 		}
-		segs := segments(r.Path)
+		// The document of the record's prefix: /api/bbraft only when the run
+		// records it (a record of it without a validator is an error).
+		doc, docRoutes, prefix := v, routes, "/api/v1"
+		if strings.HasPrefix(pathOnly(r.Path), "/api/bbraft") {
+			if cfg.ext == nil {
+				t.Errorf("seq=%d class=ext-record-without-validator", r.Seq)
+				continue
+			}
+			doc, docRoutes, prefix = cfg.ext, extRoutes, "/api/bbraft"
+		}
+		segs := segmentsAt(r.Path, prefix)
 		var opID string
 		matches := 0
-		for _, rt := range routes[r.Method] {
+		for _, rt := range docRoutes[r.Method] {
 			if pathMatchesTemplate(rt.segstr, strings.Join(segs, "/")) {
 				matches++
 				opID = rt.id
@@ -2296,7 +2380,7 @@ func checkCapture(t reporter, v *compat.Validator, root *os.Root, cfg config) {
 			continue
 		}
 		if ndjson {
-			d := validateStreamRecord(root, v, r, header, opID, cfg.frameBound, report)
+			d := validateStreamRecord(root, doc, r, header, opID, cfg.frameBound, report)
 			switch r.Class {
 			case "cut":
 				if d.terminal {
@@ -2340,7 +2424,7 @@ func checkCapture(t reporter, v *compat.Validator, root *os.Root, cfg config) {
 			report("spool-size")
 			continue
 		}
-		if err := v.Response(opID, r.Status, header, body); err != nil {
+		if err := doc.Response(opID, r.Status, header, body); err != nil {
 			report(classify(err))
 		}
 	}
@@ -2423,7 +2507,7 @@ func validateStreamRecord(root *os.Root, v *compat.Validator, r record, header h
 				}
 				d.lastErrOff = fr.NextOff
 			}
-		case "exit", "error", "reconnect":
+		case "exit", "error", "reconnect", "done":
 			if terminalAt < 0 {
 				terminalAt = idx
 			}
@@ -3498,7 +3582,7 @@ func (c *capture) stream(path, class string, frames ...string) *record {
 			r.LastNextOff = fr.NextOff
 		case "stderr":
 			r.LastStderrOff = fr.NextOff
-		case "exit", "error", "reconnect":
+		case "exit", "error", "reconnect", "done":
 			r.Terminal = true
 		}
 	}
@@ -4272,16 +4356,62 @@ e2e_write_ci_block() {
 # and removes only sensitive state - the node helper's retained evidence (the
 # ACTUAL mktemp node_parent) stays.
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Released deletions. A deletion completes only after a collector round one
+# grace (a day by default) after the request, so the scripts wait until it is
+# RELEASED: every node step is done (the VM, its disk and journal are erased
+# from every node that held it, its reservation is back), as
+# `bbraft delete --wait` does (internal/cli/deletion_wait.go deletionReleased).
+# The names are the code's: step 'node' (internal/db/deletion_steps.go
+# StepNode), step status 'pending' or 'done' (migration 00032, the CHECK of
+# deletion_steps.status), operation status 'completed' (internal/db/deletion.go
+# DeletionCompleted). An operation without any step row is not released unless
+# it is completed: its steps are written in the transaction that accepts it, so
+# such an operation is one of before the steps existed.
+# ---------------------------------------------------------------------------
+# E2E_DELETION_SHAPES_SQL prints one line per open deletion operation of
+# :'owner': "ID STATUS STEPS NODE_PENDING KIND TARGET".
+E2E_DELETION_SHAPES_SQL="SELECT o.id || ' ' || o.status || ' ' || count(s.operation_id) || ' '
+    || count(*) FILTER (WHERE s.step = 'node' AND s.status <> 'done') || ' ' || o.kind || ' ' || o.target_id
+  FROM public.deletion_operations o LEFT JOIN public.deletion_steps s ON s.operation_id = o.id
+  WHERE o.owner_id = :'owner'::uuid AND o.status <> 'completed'
+  GROUP BY o.id, o.status, o.kind, o.target_id ORDER BY o.id"
+
+# e2e_unreleased [sandbox] reads shape lines and prints the ids of the
+# operations that are not released, or with "sandbox" the target ids of the
+# sandbox deletions that are not.
+e2e_unreleased() {
+  awk -v want="${1:-}" 'NF >= 4 && $2 != "completed" && ($3 == 0 || $4 > 0) {
+    if (want == "") print $1; else if ($5 == want) print $6 }'
+}
+
+# e2e_released_json FILE: the deletion.steps answer in FILE is released.
+e2e_released_json() {
+  jq -e '.operation.status == "completed"
+    or ((.steps | length) > 0 and all(.steps[]; .step != "node" or .status == "done"))' "$1" >/dev/null
+}
+
+# e2e_deletion_released OPID asks GET /api/bbraft/deletion-operations/{id}
+# with the run's key, from a 0600 header file (never argv) written for each call:
+# a key changed since cannot go stale in it.
+e2e_deletion_released() {
+  local hdr=$work/secrets/deletion-auth.hdr out=$work/logs/deletion-steps.json
+  [[ $1 =~ ^bdop_[a-f0-9]{32}$ ]] || return 1
+  rm -f "$hdr"
+  (umask 077; printf 'Authorization: Bearer %s\n' "$api_key" >"$hdr") || return 1
+  curl -fsS --max-time 20 -H "@$hdr" -o "$out" "$api_url/api/bbraft/deletion-operations/$1" && e2e_released_json "$out"
+}
+
 e2e_teardown_wait_ops() {
-  local i n=unknown
+  local i n=unknown left
   e2e_pg_env || return 1
   for ((i = 0; i < 240; i++)); do
-    n=$(pg_query "SELECT count(*) FROM public.deletion_operations WHERE owner_id=:'owner'::uuid AND status<>'completed'" \
-      -v owner="$owner_uuid") || return 1
-    [ "$(trim "$n")" = 0 ] && return 0
+    left=$(pg_query "$E2E_DELETION_SHAPES_SQL" -v owner="$owner_uuid") || return 1
+    n=$(e2e_unreleased <<<"$left" | grep -c . || true)
+    [ "$n" = 0 ] && return 0
     sleep 0.5
   done
-  echo "$(trim "$n") owner deletion operations still not completed after 120s"
+  echo "$n owner deletion operations still not released (a node step open) after 120s"
   return 1
 }
 
@@ -4305,8 +4435,9 @@ e2e_teardown() { # $1 = original rc
     # run's own database (owner-scoped) so they are waited on below, while
     # the server and node still run.
     if [ -n "$owner_uuid" ] && [ -x "$work/pgenv" ] && [ -f "$work/secrets/database-url" ] && e2e_pg_env; then
-      for id in $(pg_query "SELECT id FROM public.sandboxes WHERE owner_id=:'owner'::uuid AND (reserved_vcpus>0 OR reserved_memory_mib>0 OR reserved_disk_gib>0) UNION SELECT target_id FROM public.deletion_operations WHERE owner_id=:'owner'::uuid AND kind='sandbox' AND status<>'completed'" \
-        -v owner="$owner_uuid" 2>/dev/null); do
+      for id in $(pg_query "SELECT id FROM public.sandboxes WHERE owner_id=:'owner'::uuid AND (reserved_vcpus>0 OR reserved_memory_mib>0 OR reserved_disk_gib>0)" \
+        -v owner="$owner_uuid" 2>/dev/null) \
+        $(pg_query "$E2E_DELETION_SHAPES_SQL" -v owner="$owner_uuid" 2>/dev/null | e2e_unreleased sandbox); do
         case " ${e2e_ids[*]:-} " in *" $id "*) ;; *) e2e_ids+=("$id");; esac
       done
     fi
@@ -4326,8 +4457,8 @@ e2e_teardown() { # $1 = original rc
       fi
     done
     # A replayed delete of an already soft-deleted row returns before its
-    # operation completes: wait every owned operation (DB, owner-scoped) before
-    # the node is stopped.
+    # operation is released: wait until every owned operation is (DB,
+    # owner-scoped: no node step open) before the node is stopped.
     if [ -n "$owner_uuid" ] && [ -x "$work/pgenv" ] && [ -f "$work/secrets/database-url" ]; then
       listed=$(e2e_teardown_wait_ops 2>&1) || { echo "TEARDOWN LEAK: deletion operations: $listed" | e2e_redact; gone_leaks=1; }
     fi
@@ -4743,9 +4874,10 @@ code=$(curl -sS -X DELETE "$BBRAFT_API_URL/api/v1/sandboxes/$cid" \
 [ "$code" = 202 ] || e2e_fail "curl delete: HTTP $code"
 dop=$(jq -r '.operation.id // empty' "$work/logs/last-api.out")
 [ -n "$dop" ] || e2e_fail "curl delete: no operation id"
-# Durable wait: the deletion operation must complete before the next default.
-e2e_wait_for 120 "deletion operation completed" bash -c \
-  "curl -fsS \"$api_url/api/v1/deletion-operations/$dop\" -H 'Authorization: Bearer $api_key' | jq -e '.operation.status == \"completed\"' >/dev/null"
+# Durable wait: the deletion must be released (its node steps done, the
+# reservation back) before the next default. Its completion takes a collector
+# grace, a day by default.
+e2e_wait_for 120 "deletion operation $dop released" e2e_deletion_released "$dop"
 
 # "In scripts and CI" block, verbatim apart from binary name, executed as an
 # EXTERNAL script so errexit stays active for its whole body (a subshell on
@@ -4760,7 +4892,7 @@ if grep -qF "$api_key" "$work/logs/scripts-ci.out"; then e2e_fail "CI block outp
 e2e_have npm-test-ok "$work/logs/scripts-ci.out"
 # The block's literal EXIT trap (`delete --yes --json`) only ACCEPTS the
 # deletion (202, async): the row is soft-deleted at once, but its disk
-# reservation is held until the deletion operation completes. A list is not
+# reservation is held until the deletion is released. A list is not
 # durable (soft-deleted rows vanish from it early), so take the id and the
 # operation from the envelope the trap printed, register the id for teardown,
 # and wait for that exact operation before the next allocation.
@@ -4769,12 +4901,7 @@ ci_op=$(jq -rR 'fromjson? | objects | .operation.id? // empty' "$work/logs/scrip
 [ -n "$ci_id" ] && [[ $ci_id == bx_* ]] || e2e_fail "CI block: no deletion envelope (operation.targetId) in its output"
 [ -n "$ci_op" ] || e2e_fail "CI block: deletion envelope has no operation.id"
 e2e_ids+=("$ci_id")
-# Polling callback: returns failures explicitly, which e2e_wait_for retries.
-e2e_ci_op_completed() {
-  curl -fsS "$api_url/api/v1/deletion-operations/$ci_op" -H "Authorization: Bearer $api_key" |
-    jq -e '.operation.status == "completed"' >/dev/null
-}
-e2e_wait_for 120 "scripts-and-CI deletion operation $ci_op completed (durable)" e2e_ci_op_completed
+e2e_wait_for 120 "scripts-and-CI deletion operation $ci_op released (durable)" e2e_deletion_released "$ci_op"
 # JSON Lines error line shape on a refused request.
 e2e_expect_rc 1 "$work/logs/err-line.out" "$B" info bx_e2edoesnotexist1 --json
 tail -1 "$work/logs/err-line.out" >"$work/logs/err-line-last.json"

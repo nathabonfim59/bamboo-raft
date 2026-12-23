@@ -33,6 +33,9 @@ import (
 // then quits it, so the persistent dirty bitmap is stored cleanly. SnapshotVM
 // of a STOPPED VM and eager restore writes use it; a READY VM never does.
 //
+// A STOPPED VM that is a lazy restore and not hydrated gets its lazy layer
+// too: the node serves the export for the session's QEMU, and nothing streams.
+//
 // A session holds the VM operation gate (acquireVMOperation) for its whole
 // life, so it is serialized with StartVM's disk phase, StopVM, DeleteVM,
 // SaveSnapshot and every later gate user. DeleteVM fences it like a boot:
@@ -259,6 +262,11 @@ func (m *Manager) maintenance(ctx context.Context, v *vm, fn func(ctx context.Co
 			return status.Errorf(codes.Internal, "maintenance %s: read manifest: %v", v.id, err)
 		}
 		claim.stoppedAt = cmp.Or(meta.StoppedAtUnixMs, m.now().UnixMilli())
+		endLazy, err := m.maintenanceLazy(v, cancel)
+		if err != nil {
+			return status.Errorf(codes.Internal, "maintenance %s: %v", v.id, err)
+		}
+		defer endLazy()
 	}
 
 	s, err := m.launchMaintenance(sessCtx, v, claim)
@@ -290,11 +298,15 @@ func (m *Manager) maintenance(ctx context.Context, v *vm, fn func(ctx context.Co
 }
 
 // maintenanceError maps a session failure to a status: a fence is ABORTED,
-// a shutdown UNAVAILABLE, a caller cancellation keeps its context code, an
+// a shutdown or a lazy layer the store would not serve UNAVAILABLE, a caller cancellation keeps its context code, an
 // error that already carries a status keeps it, anything else is INTERNAL.
 func maintenanceError(id string, ctx context.Context, err error) error {
-	switch cause := context.Cause(ctx); {
-	case errors.Is(cause, errMaintenanceFenced):
+	cause := context.Cause(ctx)
+	if fetch, ok := errors.AsType[*lazyFetchError](cause); ok {
+		return status.Errorf(codes.Unavailable, "maintenance %s: %v", id, fetch)
+	}
+	switch {
+	case errors.Is(cause, errMaintenanceFenced), errors.Is(cause, errSandboxErased):
 		return status.Errorf(codes.Aborted, "maintenance %s: sandbox deleted during the session: %v", id, err)
 	case errors.Is(cause, errMaintenanceShutdown):
 		return status.Errorf(codes.Unavailable, "maintenance %s: node is shutting down: %v", id, err)
@@ -375,6 +387,7 @@ func (m *Manager) launchMaintenance(ctx context.Context, v *vm, claim maintClaim
 	}
 	cfg.MemoryMiB = claim.memoryMiB
 	cfg.VCPUs = 1
+	m.applyLazy(v, &cfg)
 	// A QEMU killed during an NBD session leaves its socket, which the
 	// jailer's control-directory check refuses; a non-socket is kept and
 	// refuses the launch.
@@ -402,14 +415,23 @@ func (m *Manager) launchMaintenance(ctx context.Context, v *vm, claim maintClaim
 		return nil, err
 	}
 	s.proc = proc
+	if lz := hydratingLazy(v); lz != nil {
+		// A failed read is answered only once this QEMU is gone.
+		lz.setGone(proc.Done())
+	}
 	m.drains.Go(func() { drainEvents(proc) })
 	return s, nil
 }
 
 // launchMaintenancePlain is the non-jailed launch (dev/test).
 func (m *Manager) launchMaintenancePlain(ctx context.Context, v *vm, cfg qemu.Config) (maintProcess, error) {
-	if err := m.store.WriteLaunchIntent(v.id); err != nil {
+	if err := m.store.WriteLaunchIntent(v.id, ""); err != nil {
 		return nil, fmt.Errorf("maintenance %s: record launch intent: %w", v.id, err)
+	}
+	if cfg.Lazy != nil {
+		if _, err := m.listenLazy(v, nil); err != nil {
+			return nil, fmt.Errorf("maintenance %s: %w", v.id, err)
+		}
 	}
 	p, err := m.launcher.Start(ctx, cfg, qemu.StartOptions{Logger: m.log, Maintenance: true})
 	if err != nil {
@@ -511,9 +533,17 @@ func (m *Manager) launchMaintenanceJailed(ctx context.Context, v *vm, img storag
 		return nil, fmt.Errorf("pin launch resources: %w", err)
 	}
 	defer pins.Close()
+	var lazySocket jailer.LazySocketID
+	if cfg.Lazy != nil {
+		// A fresh socket through the pinned control directory, as for a VM's
+		// launch (launchJailed).
+		if lazySocket, err = m.listenLazy(v, pins.Control); err != nil {
+			return nil, fmt.Errorf("maintenance %s: %w", v.id, err)
+		}
+	}
 	attempt := uuid.NewV7().String()
 	digest := argvDigest(append([]string{m.cfg.JailBinary}, args...))
-	if err := m.store.WriteJailedLaunchIntent(ctx, v.id, attempt, digest); err != nil {
+	if err := m.store.WriteJailedLaunchIntent(ctx, v.id, attempt, digest, ""); err != nil {
 		return nil, fmt.Errorf("record launch intent: %w", err)
 	}
 	ref := jailer.Ref{SandboxID: v.id, Attempt: attempt}
@@ -521,7 +551,9 @@ func (m *Manager) launchMaintenanceJailed(ctx context.Context, v *vm, img storag
 	v.jail = ref
 	v.mu.Unlock()
 	stderr := &jailTail{}
-	run, err := m.jail.Start(ctx, buildMaintenanceJailSpec(v.id, attempt, m.cfg.JailBinary, args, pins, limits, stderr))
+	spec := buildMaintenanceJailSpec(v.id, attempt, m.cfg.JailBinary, args, pins, limits, stderr)
+	spec.Lazy, spec.LazySocket = cfg.Lazy != nil, lazySocket
+	run, err := m.jail.Start(ctx, spec)
 	if cerr := pins.Close(); cerr != nil && err == nil {
 		m.log.Warn("node: close maintenance launch descriptors", "sandbox", v.id, "error", cerr)
 	}
@@ -572,7 +604,7 @@ func (m *Manager) launchMaintenanceJailed(ctx context.Context, v *vm, img storag
 func (m *Manager) endMaintenance(v *vm, s *maintSession, claim maintClaim, cause error) error {
 	s.closeClients()
 	proc := s.proc
-	fenced := errors.Is(cause, errMaintenanceFenced)
+	fenced := errors.Is(cause, errMaintenanceFenced) || errors.Is(cause, errSandboxErased)
 	var errs []error
 	killed := fenced
 	if !fenced {
@@ -657,7 +689,7 @@ func (m *Manager) failMaintenance(v *vm, proc VMProcess, cause error) {
 	if v.deleting || v.state != nodev1.VMState_VM_STATE_STOPPED {
 		return
 	}
-	v.state = nodev1.VMState_VM_STATE_FAILED
+	v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 	v.errMsg = "maintenance did not settle: " + cause.Error()
 	if err := m.store.SetVMError(v.id, v.errMsg); err != nil {
 		m.log.Warn("node: persist maintenance failure", "sandbox", v.id, "error", err)

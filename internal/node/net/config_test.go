@@ -24,6 +24,8 @@ func TestConfigValidate(t *testing.T) {
 		{name: "resolver list of one", change: func(c *Config) {
 			c.Resolvers = c.Resolvers[:1]
 		}},
+		{name: "port mark set", change: func(c *Config) { c.PortMark = 0x6262 }},
+		{name: "port mark max", change: func(c *Config) { c.PortMark = 0xffffffff }},
 		{name: "empty bridge", change: func(c *Config) { c.Bridge = "" }, wantErr: "bridge"},
 		{name: "bridge too long", change: func(c *Config) {
 			c.Bridge = "bbraft0123456789"
@@ -146,6 +148,32 @@ func TestConfigValidate(t *testing.T) {
 		{name: "empty port range", change: func(c *Config) {
 			c.SSHPorts = PortRange{Min: 30001, Max: 30000}
 		}, wantErr: "non-empty port range"},
+		{name: "raw ports above the SSH pool", change: func(c *Config) {
+			c.RawPorts = PortRange{Min: 30003, Max: 30003}
+		}},
+		{name: "raw ports below the SSH pool", change: func(c *Config) {
+			c.RawPorts = PortRange{Min: 1024, Max: 29999}
+		}},
+		{name: "raw ports without ingress", change: func(c *Config) {
+			c.IngressAddr = netip.Addr{}
+			c.SSHPorts = PortRange{}
+			c.RawPorts = PortRange{Min: 40000, Max: 40009}
+		}, wantErr: "raw ports are set without an ingress address"},
+		{name: "raw ports overlap the SSH pool at its end", change: func(c *Config) {
+			c.RawPorts = PortRange{Min: 30002, Max: 30010}
+		}, wantErr: "raw port range 30002-30010 overlaps the SSH ingress port range 30000-30002"},
+		{name: "raw ports overlap the SSH pool at its start", change: func(c *Config) {
+			c.RawPorts = PortRange{Min: 29000, Max: 30000}
+		}, wantErr: "raw port range 29000-30000 overlaps the SSH ingress port range 30000-30002"},
+		{name: "raw ports contain the SSH pool", change: func(c *Config) {
+			c.RawPorts = PortRange{Min: 20000, Max: 40000}
+		}, wantErr: "overlaps"},
+		{name: "privileged raw port", change: func(c *Config) {
+			c.RawPorts = PortRange{Min: 1023, Max: 2000}
+		}, wantErr: "raw ports must start at or above 1024"},
+		{name: "empty raw port range", change: func(c *Config) {
+			c.RawPorts = PortRange{Min: 40001, Max: 40000}
+		}, wantErr: "raw port range 40001-40000 is empty"},
 		{name: "relative state dir", change: func(c *Config) {
 			c.StateDir = "state"
 		}, wantErr: "absolute"},

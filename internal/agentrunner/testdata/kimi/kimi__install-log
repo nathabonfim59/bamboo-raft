@@ -1,0 +1,11 @@
+#M0-ENCODING raw
+==> Detected target: linux-x64
+==> Resolving latest version from https://code.kimi.com/kimi-code/latest
+==> Latest version: 2.10.1
+==> Fetching manifest https://code.kimi.com/kimi-code/binaries/2.10.1/manifest.json
+==> Downloading https://code.kimi.com/kimi-code/binaries/2.10.1/kimi-code-linux-x64.tar.gz
+==> Extracting tarball
+==> Verifying checksum
+==> Installed to /home/user/.kimi-code/bin/kimi
+==> /home/user/.kimi-code/bin already in PATH
+==> Done. Run: kimi --version

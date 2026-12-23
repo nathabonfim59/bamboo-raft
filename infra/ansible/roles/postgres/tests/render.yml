@@ -51,6 +51,7 @@
         that:
           - postgres_rendered_content is search("listen_addresses = '127.0.0.1'")
           - postgres_rendered_content is search("port = 5432")
+          - postgres_rendered_content is search("max_connections = 200")
           - postgres_rendered_content is search("password_encryption = 'scram-sha-256'")
           - postgres_rendered_content is not search("include_dir")
           - postgres_rendered_stat.stat.mode == "0640"
@@ -70,6 +71,7 @@
       vars:
         postgres_listen_addresses: "127.0.0.1,::1"
         postgres_port: 55432
+        postgres_max_connections: "300"
 
     - name: Read the custom render
       ansible.builtin.slurp:
@@ -81,6 +83,7 @@
         that:
           - postgres_custom_content is search("listen_addresses = '127.0.0.1,::1'")
           - postgres_custom_content is search("port = 55432")
+          - postgres_custom_content is search("max_connections = 300")
         fail_msg: "custom listen_addresses/port were not rendered literally"
         quiet: true
       vars:

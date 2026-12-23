@@ -30,6 +30,21 @@
     hardening_local_addr: "{{ (hardening_ssh_connection.stdout.split() + ['', '', ''])[2] }}"
   when: hardening_require_tailnet_connection | bool
 
+- name: The guest-facing forward ports are well formed
+  ansible.builtin.assert:
+    that:
+      - hardening_vm_forward_ports is sequence
+      - item.interface is match('^[A-Za-z0-9._-]{1,15}$')
+      - item.address is match('^[0-9]{1,3}([.][0-9]{1,3}){3}$')
+      - (item.port | string) is match('^[0-9]+$')
+      - (item.port | int) >= 1024
+      - (item.port | int) <= 65535
+    fail_msg: >-
+      hardening_vm_forward_ports entries need interface (a bridge name),
+      address (its IPv4 gateway) and port (1024..65535)
+    quiet: true
+  loop: "{{ hardening_vm_forward_ports }}"
+
 - name: The tailnet interface is up
   ansible.builtin.command:
     argv: [ip, link, show, dev, "{{ item }}"]

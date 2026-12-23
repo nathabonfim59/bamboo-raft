@@ -18,7 +18,7 @@ package node
 // inspected (see inspectMaintenance).
 //
 // How the node gets its S3 settings. kvm-harness-render.yml renders the
-// attempts listed in kt_s3_attempts (link, direct) with bbraft_node_s3, so the
+// attempts listed in kt_s3_attempts (link, direct, lazy) with bbraft_node_s3, so the
 // ROLE's unit template emits EnvironmentFile=, LoadCredential= and
 // BBRAFT_S3_SECRET_ACCESS_KEY_FILE=. The harness writes the two files the
 // rendered unit names (s3.env and the secret, both 0600, the role's own
@@ -780,6 +780,9 @@ func (a *jailKVMAttempt) logNodeJournal(t *testing.T) {
 	secret := a.s3secret
 	a.mu.Unlock()
 	t.Logf("node journal tail of %s (last 80 lines):\n%s", a.rendered.Service, jailKVMRedact(strings.Join(lines[max(0, len(lines)-80):], "\n"), secret))
+	// The tail is the current run's; a failure before a restart or a crash
+	// left its warnings in an earlier one.
+	t.Logf("%s", a.nodeProblemLines(80))
 }
 
 // restoreSteps runs, under the jail, the steps nodetest's SnapshotRestore
@@ -837,7 +840,8 @@ func (a *jailKVMAttempt) restoreSteps(t *testing.T, client nodev1.NodeClient, st
 		t.Logf("gen %d of %s: %d chunks, %d uploaded, %d content bytes, frozen %v", gen, chain, g.GetChunks(), g.GetChunksUploaded(), g.GetContentBytes(), g.GetFrozen())
 		return g
 	}
-	// restore creates a VM from key that stays alive until the whole
+	// restore creates a VM from key (eagerly: these are the 2a steps, which
+	// check hydrated at READY) that stays alive until the whole
 	// RestoreSteps ends (the cleanup is the parent's), as nodetest's does.
 	restore := func(t *testing.T, key string, r *nodev1.Resources) string {
 		t.Helper()
@@ -845,7 +849,7 @@ func (a *jailKVMAttempt) restoreSteps(t *testing.T, client nodev1.NodeClient, st
 		info(t, fmt.Sprintf("before CreateVM %s (%d GiB disk) from %s", id, r.GetDiskGib(), key))
 		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
 		defer cancel()
-		vm, err := client.CreateVM(ctx, &nodev1.CreateVMRequest{SandboxId: id, FromManifest: key, Resources: r})
+		vm, err := client.CreateVM(ctx, &nodev1.CreateVMRequest{SandboxId: id, FromManifest: key, Eager: true, Resources: r})
 		parent.Cleanup(func() {
 			dctx, dcancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer dcancel()

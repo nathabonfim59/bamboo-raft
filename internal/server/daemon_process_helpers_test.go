@@ -24,7 +24,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc"
 	"uuid"
 
@@ -33,16 +32,21 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/db/dbtest"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodefake"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodelink"
+	"github.com/nathabonfim59/bamboo-raft/internal/testport"
 )
 
 // daemonProcessEnvSentinel is a sandbox env value that must never appear in a
 // response body or a daemon log.
 const daemonProcessEnvSentinel = "daemon-sentinel-env-value"
 
-// daemonProcessLogLimit bounds one child's captured output. Daemons are
-// expected to be quiet; the bound keeps a misbehaving child from consuming
-// test memory.
-const daemonProcessLogLimit = 256 << 10
+// daemonProcessLogLimit bounds the start of one child's captured output, and
+// daemonProcessLogTail its end, kept past that as a ring: the last lines
+// before a failure. Daemons are expected to be quiet; the bounds keep a
+// misbehaving child from consuming test memory.
+const (
+	daemonProcessLogLimit = 256 << 10
+	daemonProcessLogTail  = 64 << 10
+)
 
 // daemonProcessBuildTimeout bounds the one real binary build.
 const daemonProcessBuildTimeout = 180 * time.Second
@@ -50,9 +54,10 @@ const daemonProcessBuildTimeout = 180 * time.Second
 // daemonProcessStopTimeout bounds one daemon's SIGTERM-to-reap window.
 const daemonProcessStopTimeout = 15 * time.Second
 
-// daemonProcessInventoryTimeout bounds the nodehub inventory poll, whose
-// production interval is nodegateway.DefaultInventoryInterval (30s).
-const daemonProcessInventoryTimeout = 45 * time.Second
+// daemonProcessInventoryTimeout bounds the wait for the nodehub's inventory
+// write after a node connects. A link change wakes the poller at once, so this
+// is below its periodic interval, nodegateway.DefaultInventoryInterval (30 s).
+const daemonProcessInventoryTimeout = 15 * time.Second
 
 // daemonProcessKey is one entry of the configured API key file.
 type daemonProcessKey struct {
@@ -127,27 +132,39 @@ func (s *daemonProcessSecrets) hit(list []daemonProcessSecret, data []byte) (str
 	return "", false
 }
 
-// daemonProcessLog is a race-safe bounded child output sink. It never dumps
-// itself: callers sweep it for sentinels first and prefer fixed failures.
+// daemonProcessLog is a race-safe bounded child output sink: the first
+// daemonProcessLogLimit bytes, then the last daemonProcessLogTail. It never
+// dumps itself: callers sweep it for sentinels first and prefer fixed
+// failures.
 type daemonProcessLog struct {
-	mu  sync.Mutex
-	buf []byte
+	mu   sync.Mutex
+	buf  []byte
+	tail []byte
 }
 
 func (l *daemonProcessLog) Write(p []byte) (int, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	rest := p
 	if len(l.buf) < daemonProcessLogLimit {
-		n := min(len(p), daemonProcessLogLimit-len(l.buf))
-		l.buf = append(l.buf, p[:n]...)
+		n := min(len(rest), daemonProcessLogLimit-len(l.buf))
+		l.buf = append(l.buf, rest[:n]...)
+		rest = rest[n:]
+	}
+	if len(rest) > 0 {
+		l.tail = append(l.tail, rest...)
+		if over := len(l.tail) - daemonProcessLogTail; over > 0 {
+			l.tail = append(l.tail[:0:0], l.tail[over:]...)
+		}
 	}
 	return len(p), nil
 }
 
+// String is what was kept: the start, then the end when there was more.
 func (l *daemonProcessLog) String() string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return string(l.buf)
+	return string(l.buf) + string(l.tail)
 }
 
 // daemonProcess is one real child process. Wait is called exactly once in a
@@ -232,7 +249,7 @@ type daemonProcessResponse struct {
 	body   []byte
 }
 
-// daemonProcessFixture is one isolated schema, inspection store, config file
+// daemonProcessFixture is one database of its own, inspection store, config file
 // set and node identity shared by the processes of one subtest.
 type daemonProcessFixture struct {
 	binary    string
@@ -262,6 +279,7 @@ type daemonProcessFixture struct {
 	allApp       string
 
 	nodeRoot   string
+	node       *nodefake.Node // set by startNode, kept when it connects again
 	httpClient *http.Client
 
 	processes map[string]*daemonProcess
@@ -269,14 +287,14 @@ type daemonProcessFixture struct {
 	ownerID   uuid.UUID
 }
 
-// newDaemonProcessFixture creates one isolated schema with a known install
-// master, one inspection store and the fixed config files. Cleanup is
-// registered in the order required by the brief: schema last, inspection store
-// before it, log sweep after the node link and every child.
+// newDaemonProcessFixture creates one database with a known install master, one
+// inspection store and the fixed config files. Cleanup is registered so that
+// the database goes last, the inspection store before it, and the log sweep
+// runs after the node link and every child are gone.
 func newDaemonProcessFixture(t *testing.T, binary, root string, v1, extension *compat.Validator) *daemonProcessFixture {
 	t.Helper()
-	schema, base := daemonProcessNewSchema(t)
-	suffix := strings.TrimPrefix(schema, "bbraft_daemontest_")
+	base := dbtest.NewDatabase(t)
+	suffix := daemonProcessRandomHex(t, 6)
 
 	var master [32]byte
 	if _, err := rand.Read(master[:]); err != nil {
@@ -286,7 +304,7 @@ func newDaemonProcessFixture(t *testing.T, binary, root string, v1, extension *c
 	if err != nil {
 		t.Fatal("master key setup failed")
 	}
-	inspectDSN := daemonProcessDSN(t, base, schema, "bbsmoke_inspect_"+suffix)
+	inspectDSN := daemonProcessDSN(t, base, "bbsmoke_inspect_"+suffix)
 	inspection, err := db.Open(t.Context(), inspectDSN, dbSecrets)
 	if err != nil {
 		t.Fatal("inspection store open failed")
@@ -335,11 +353,11 @@ func newDaemonProcessFixture(t *testing.T, binary, root string, v1, extension *c
 	files.tokens = daemonProcessWriteFile(t, dir, "tokens.json", tokens)
 	files.gateway = daemonProcessWriteFile(t, dir, "gateway.token", []byte(gatewayToken))
 
-	files.dbAPI = daemonProcessWriteFile(t, dir, "db-api", []byte(daemonProcessDSN(t, base, schema, "bbsmoke_api_"+suffix)))
-	files.dbLifecycle = daemonProcessWriteFile(t, dir, "db-lifecycle", []byte(daemonProcessDSN(t, base, schema, "bbsmoke_lifecycle_"+suffix)))
-	files.dbNodeHub = daemonProcessWriteFile(t, dir, "db-nodehub", []byte(daemonProcessDSN(t, base, schema, "bbsmoke_nodehub_"+suffix)))
-	files.dbAll = daemonProcessWriteFile(t, dir, "db-all", []byte(daemonProcessDSN(t, base, schema, "bbsmoke_all_"+suffix)))
-	files.dbBadAPI = daemonProcessWriteFile(t, dir, "db-badapi", []byte(daemonProcessDSN(t, base, schema, "bbsmoke_badapi_"+suffix)))
+	files.dbAPI = daemonProcessWriteFile(t, dir, "db-api", []byte(daemonProcessDSN(t, base, "bbsmoke_api_"+suffix)))
+	files.dbLifecycle = daemonProcessWriteFile(t, dir, "db-lifecycle", []byte(daemonProcessDSN(t, base, "bbsmoke_lifecycle_"+suffix)))
+	files.dbNodeHub = daemonProcessWriteFile(t, dir, "db-nodehub", []byte(daemonProcessDSN(t, base, "bbsmoke_nodehub_"+suffix)))
+	files.dbAll = daemonProcessWriteFile(t, dir, "db-all", []byte(daemonProcessDSN(t, base, "bbsmoke_all_"+suffix)))
+	files.dbBadAPI = daemonProcessWriteFile(t, dir, "db-badapi", []byte(daemonProcessDSN(t, base, "bbsmoke_badapi_"+suffix)))
 
 	addrs := daemonProcessFreeAddrs(t, 3)
 	apiAddr, nodeAddr, gatewayAddr := addrs[0], addrs[1], addrs[2]
@@ -532,11 +550,13 @@ func (f *daemonProcessFixture) startAll(t *testing.T) *daemonProcess {
 
 // startNode runs the real nodefake in the parent and dials the nodehub
 // subprocess over the accepted nodelink transport.
-func (f *daemonProcessFixture) startNode(t *testing.T) {
+func (f *daemonProcessFixture) startNode(t *testing.T) (disconnect func()) {
 	t.Helper()
-	node := nodefake.New(f.nodeID, f.nodeRoot)
+	if f.node == nil {
+		f.node = nodefake.New(f.nodeID, f.nodeRoot)
+	}
 	server := grpc.NewServer(nodelink.ServerOptions()...)
-	node.Register(server)
+	f.node.Register(server)
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -550,7 +570,7 @@ func (f *daemonProcessFixture) startNode(t *testing.T) {
 			MaxBackoff: 100 * time.Millisecond,
 		}, server)
 	}()
-	t.Cleanup(func() {
+	disconnect = sync.OnceFunc(func() {
 		cancel()
 		select {
 		case <-done:
@@ -562,6 +582,8 @@ func (f *daemonProcessFixture) startNode(t *testing.T) {
 		server.Stop()
 		<-done
 	})
+	t.Cleanup(disconnect)
+	return disconnect
 }
 
 // waitFor is a bounded poll; it never sleeps before the first check and never
@@ -603,7 +625,7 @@ func (f *daemonProcessFixture) waitAPI(t *testing.T) {
 	})
 }
 
-// waitDBBackend proves the named role opened its own pool to this schema.
+// waitDBBackend proves the named role opened its own pool to this database.
 func (f *daemonProcessFixture) waitDBBackend(t *testing.T, app string) {
 	t.Helper()
 	f.waitFor(t, 15*time.Second, "database backend", func() bool {
@@ -615,8 +637,9 @@ func (f *daemonProcessFixture) waitDBBackend(t *testing.T, app string) {
 	})
 }
 
-// waitNodeFresh waits for a real inventory write. after may be zero for the
-// initial barrier or the API-stop observation time for the survival proof.
+// waitNodeFresh waits for a real inventory write about a connected node. after
+// may be zero for the initial barrier, or the time the node was disconnected
+// for the survival proof: the write for a lost link sets no current time.
 func (f *daemonProcessFixture) waitNodeFresh(t *testing.T, after time.Time) {
 	t.Helper()
 	f.waitFor(t, daemonProcessInventoryTimeout, "node inventory", func() bool {
@@ -685,9 +708,9 @@ func (f *daemonProcessFixture) waitPortClosed(t *testing.T, addr, what string) {
 	})
 }
 
-// stopAPI sends SIGTERM to the API child only, requires a clean exit and
-// returns the time after the listener was observed closed.
-func (f *daemonProcessFixture) stopAPI(t *testing.T) time.Time {
+// stopAPI sends SIGTERM to the API child only and requires a clean exit, a
+// closed listener and that the nodehub and lifecycle children are still alive.
+func (f *daemonProcessFixture) stopAPI(t *testing.T) {
 	t.Helper()
 	process := f.processes["api"]
 	if process == nil {
@@ -706,7 +729,6 @@ func (f *daemonProcessFixture) stopAPI(t *testing.T) time.Time {
 	if !daemonProcessAlive(f.processes["lifecycle"].pid) {
 		t.Fatal("lifecycle died with the api")
 	}
-	return time.Now()
 }
 
 // doJSON sends one authenticated JSON request. label names the operation and
@@ -803,44 +825,10 @@ func (f *daemonProcessFixture) waitDeletion(t *testing.T, operationID string) da
 	return last
 }
 
-// daemonProcessNewSchema creates one isolated schema and registers its drop
-// as the earliest cleanup, so it runs after every child and store is gone.
-func daemonProcessNewSchema(t *testing.T) (schema, base string) {
-	t.Helper()
-	cfg := dbtest.PoolConfig(t)
-	schema = "bbraft_daemontest_" + daemonProcessRandomHex(t, 6)
-	base = os.Getenv("BBRAFT_TEST_DATABASE_URL")
-	ctx := t.Context()
-	admin, err := pgx.ConnectConfig(ctx, cfg.ConnConfig)
-	if err != nil {
-		t.Fatal("schema connect failed")
-	}
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
-		admin.Close(context.WithoutCancel(ctx))
-		t.Fatal("schema create failed")
-	}
-	admin.Close(context.WithoutCancel(ctx))
-	t.Cleanup(func() {
-		dropCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		drop, err := pgx.ConnectConfig(dropCtx, cfg.ConnConfig)
-		if err != nil {
-			t.Error("schema drop connect failed")
-			return
-		}
-		_, dropErr := drop.Exec(dropCtx, "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
-		drop.Close(context.WithoutCancel(dropCtx))
-		if dropErr != nil {
-			t.Error("schema drop failed")
-		}
-	})
-	return schema, base
-}
-
-// daemonProcessDSN points one pool at the isolated schema and gives it a
-// role-specific application_name for independent-backend assertions. The
-// result is secret: it can carry a password.
-func daemonProcessDSN(t *testing.T, base, schema, app string) string {
+// daemonProcessDSN gives one pool a role-specific application_name for
+// independent-backend assertions. The result is secret: it can carry a
+// password.
+func daemonProcessDSN(t *testing.T, base, app string) string {
 	t.Helper()
 	if strings.Contains(base, "://") {
 		parsed, err := url.Parse(base)
@@ -848,39 +836,20 @@ func daemonProcessDSN(t *testing.T, base, schema, app string) string {
 			t.Fatal("test database URL is not a URL")
 		}
 		values := parsed.Query()
-		values.Set("search_path", schema)
 		values.Set("application_name", app)
 		parsed.RawQuery = values.Encode()
 		return parsed.String()
 	}
-	return base + " search_path=" + schema + " application_name=" + app
+	return base + " application_name=" + app
 }
 
-// daemonProcessFreeAddrs reserves n distinct loopback addresses at once and
-// then releases them. The children bind them as their real TCP listeners.
+// daemonProcessFreeAddrs reserves n distinct loopback addresses. The children
+// bind them as their real TCP listeners.
 func daemonProcessFreeAddrs(t *testing.T, n int) []string {
 	t.Helper()
-	listeners := make([]net.Listener, 0, n)
 	addrs := make([]string, 0, n)
-	for range n {
-		listener, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			for _, open := range listeners {
-				_ = open.Close()
-			}
-			t.Fatal("free loopback address failed")
-		}
-		listeners = append(listeners, listener)
-		addrs = append(addrs, listener.Addr().String())
-	}
-	var closeErr error
-	for _, listener := range listeners {
-		if err := listener.Close(); err != nil && closeErr == nil {
-			closeErr = err
-		}
-	}
-	if closeErr != nil {
-		t.Fatal("free loopback address close failed")
+	for _, port := range testport.Reserve(t, n) {
+		addrs = append(addrs, net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	}
 	return addrs
 }
@@ -947,10 +916,15 @@ func daemonProcessEnv() []string {
 	return env
 }
 
-// daemonProcessBuild builds the real server binary once for the gated parent
-// test. It is the only place the suite compiles a command.
+// daemonProcessBuildMu lets one parallel test compile at a time. The others
+// then find everything in the build cache instead of doing the same work.
+var daemonProcessBuildMu sync.Mutex
+
+// daemonProcessBuild builds the real server binary for one gated parent test.
 func daemonProcessBuild(t *testing.T, root string) string {
 	t.Helper()
+	daemonProcessBuildMu.Lock()
+	defer daemonProcessBuildMu.Unlock()
 	binary := filepath.Join(t.TempDir(), "bbraft-server")
 	ctx, cancel := context.WithTimeout(t.Context(), daemonProcessBuildTimeout)
 	defer cancel()
@@ -1036,4 +1010,27 @@ func daemonProcessAlive(pid int) bool {
 	}
 	err := syscall.Kill(pid, 0)
 	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
+// TestDaemonProcessLogKeepsTheEnd: past its first daemonProcessLogLimit
+// bytes, the log keeps its last daemonProcessLogTail, so a failure late in a
+// long run is in it.
+func TestDaemonProcessLogKeepsTheEnd(t *testing.T) {
+	var l daemonProcessLog
+	line := []byte(strings.Repeat("x", 1023) + "\n")
+	for range (daemonProcessLogLimit + 2*daemonProcessLogTail) / len(line) {
+		if _, err := l.Write(line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := l.Write([]byte("the failure\n")); err != nil {
+		t.Fatal(err)
+	}
+	got := l.String()
+	if len(got) != daemonProcessLogLimit+daemonProcessLogTail {
+		t.Fatalf("kept %d bytes, want %d", len(got), daemonProcessLogLimit+daemonProcessLogTail)
+	}
+	if !strings.HasSuffix(got, "the failure\n") || !bytes.HasPrefix([]byte(got), line) {
+		t.Fatal("the log lost its start or its end")
+	}
 }

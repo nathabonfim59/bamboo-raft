@@ -43,7 +43,7 @@ func TestSandboxWireShape(t *testing.T) {
 	if got["id"] != "bx_23456789" || got["state"] != "provisioning" {
 		t.Errorf("identity fields = %v", got)
 	}
-	for _, field := range []string{"desktopAvailable", "snapshotAvailable"} {
+	for _, field := range []string{"desktopAvailable", "snapshotAvailable", "hydrated"} {
 		value, ok := got[field]
 		if !ok {
 			t.Errorf("%s must always be present, also when false", field)
@@ -52,7 +52,7 @@ func TestSandboxWireShape(t *testing.T) {
 			t.Errorf("%s = %v, want false", field, value)
 		}
 	}
-	for _, field := range []string{"url", "ip", "desktopUrl", "snapshotCompletedAt"} {
+	for _, field := range []string{"url", "ip", "desktopUrl", "snapshotCompletedAt", "hydratedAt", "hydration"} {
 		value, ok := got[field]
 		if !ok {
 			t.Errorf("%s must be present as explicit null", field)

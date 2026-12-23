@@ -205,12 +205,14 @@ func rsmAdmitted(t *testing.T) (rsmArchived, db.Sandbox, db.Job) {
 	return r, acc.Sandbox, job
 }
 
-// TestResumeElsewhereFinalizeReady records the disk on node-b, hydrated_at
-// and the sandbox.hydrated event.
+// TestResumeElsewhereFinalizeReady records the disk on node-b and, for a VM
+// hydrated at READY (an eager restore), hydrated_at and the sandbox.hydrated
+// event.
 func TestResumeElsewhereFinalizeReady(t *testing.T) {
 	r, admitted, job := rsmAdmitted(t)
 	got, err := r.s.FinalizeSandboxResume(t.Context(), job.ID, "rsm-worker", job.LeaseToken, db.FinalizeResumeParams{
 		Owner: r.own, SandboxID: admitted.ID, Generation: admitted.LifecycleGeneration, Version: admitted.Version,
+		Hydrated: true,
 	})
 	if err != nil {
 		t.Fatalf("finalize: %v", err)
@@ -260,6 +262,7 @@ func TestResumeElsewhereFailureLeavesNoLocalDisk(t *testing.T) {
 		got.Reserved != (db.Resources{}) {
 		t.Fatalf("row = %s %q disk=%v reserved=%+v", got.State, got.ErrorReason, got.DiskNodeID, got.Reserved)
 	}
+	webhookWantMove(t, r.s, admitted.ID, "state.archived", "provisioning")
 	if b := nodeReserved(t, r.s, "node-b"); b != (db.Resources{}) {
 		t.Fatalf("node-b reserved: %+v", b)
 	}
@@ -388,9 +391,8 @@ func TestEvictionsMigrationDownGuard(t *testing.T) {
 	if err := snapshotMigrateDownTo(t, r.s, 8); err == nil {
 		t.Fatal("down with an open eviction succeeded")
 	}
-	if err := r.s.MarkEvictionDone(t.Context(), "node-a", r.sbx.ID); err != nil {
-		t.Fatal(err)
-	}
+	// Plain SQL: the refused down has rolled back every later migration.
+	genExec(t, r.s, `UPDATE vm_evictions SET done_at = now() WHERE node_id = 'node-a' AND sandbox_id = $1`, r.sbx.ID)
 	if err := snapshotMigrateDownTo(t, r.s, 8); err != nil {
 		t.Fatalf("down: %v", err)
 	}

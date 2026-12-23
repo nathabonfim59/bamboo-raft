@@ -1,0 +1,6 @@
+# hand-written: a tool that failed (the shape of state.error is a guess, TODO(M0b)); a running state first.
+{"type":"step-start","sessionID":"ses_h5","part":{"id":"prt_s","sessionID":"ses_h5","messageID":"msg_h5","type":"step-start"}}
+{"type":"tool_use","sessionID":"ses_h5","part":{"partID":"prt_t","messageID":"msg_h5","type":"tool","id":"call_h5","tool":"read","state":{"status":"running","input":{"filePath":"/x"}}}}
+{"type":"tool_use","sessionID":"ses_h5","part":{"partID":"prt_t","messageID":"msg_h5","type":"tool","id":"call_h5","tool":"read","state":{"status":"error","input":{"filePath":"/x"},"error":"file not found"}}}
+{"type":"tool_use","sessionID":"ses_h5","part":{"partID":"prt_t","messageID":"msg_h5","type":"tool","id":"call_h5","tool":"read","state":{"status":"error","input":{"filePath":"/x"},"error":"file not found"}}}
+{"type":"step-finish","sessionID":"ses_h5","part":{"id":"prt_f","sessionID":"ses_h5","messageID":"msg_h5","type":"step-finish","reason":"stop","cost":0,"tokens":{"input":1,"output":1,"reasoning":0,"cache":{"read":0,"write":0}}}}

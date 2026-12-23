@@ -120,6 +120,9 @@ func TestLoadDefaults(t *testing.T) {
 	if c.Commands.StreamMaxSeconds != 7200 {
 		t.Fatalf("stream-max = %d", c.Commands.StreamMaxSeconds)
 	}
+	if c.Commands.SyncMemoryMiB != 256 {
+		t.Fatalf("sync-memory-mib = %d, want 256", c.Commands.SyncMemoryMiB)
+	}
 	if c.Auth.KeyPrefix != "bmb_" {
 		t.Fatalf("key-prefix = %q", c.Auth.KeyPrefix)
 	}
@@ -229,6 +232,7 @@ func TestLoadEnvFallback(t *testing.T) {
 		"BBRAFT_NODE_GATEWAY_DIAL":                   "127.0.0.1:9702",
 		"BBRAFT_SERVER_PUBLIC_URL":                   "https://bbraft.example.test",
 		"BBRAFT_COMMANDS_STREAM_MAX_SECONDS":         "9000",
+		"BBRAFT_COMMANDS_SYNC_MEMORY_MIB":            "512",
 		"BBRAFT_ROLES":                               "api",
 		"BBRAFT_SECRETS_ALLOW_EPHEMERAL":             "true",
 		"BBRAFT_LIFECYCLE_STOPPED_RETENTION_SECONDS": "0",
@@ -251,6 +255,9 @@ func TestLoadEnvFallback(t *testing.T) {
 	}
 	if c.Commands.StreamMaxSeconds != 9000 {
 		t.Fatalf("stream-max = %d", c.Commands.StreamMaxSeconds)
+	}
+	if c.Commands.SyncMemoryMiB != 512 {
+		t.Fatalf("sync-memory-mib from env = %d, want 512", c.Commands.SyncMemoryMiB)
 	}
 	if c.Roles.Has(RoleNodeHub) || !c.Roles.Has(RoleAPI) {
 		t.Fatalf("roles = %v", c.Roles)
@@ -328,6 +335,9 @@ func TestLoadMalformed(t *testing.T) {
 		{"hostname host", append(good, "-node.listen", "example.com:7701"), nil, "IP literal"},
 		{"int env", good, map[string]string{"BBRAFT_COMMANDS_STREAM_MAX_SECONDS": "many"}, "not an integer"},
 		{"zero stream max", append(good, "-commands.stream-max-seconds", "0"), nil, "stream-max"},
+		{"sync memory below the floor", append(good, "-commands.sync-memory-mib", "15"), nil, "sync-memory-mib"},
+		{"sync memory above the bound", append(good, "-commands.sync-memory-mib", "1048577"), nil, "sync-memory-mib"},
+		{"sync memory not int", good, map[string]string{"BBRAFT_COMMANDS_SYNC_MEMORY_MIB": "lots"}, "not an integer"},
 		{"bad interval", append(good, "-lifecycle.reaper-seconds", "-3"), nil, "reaper"},
 		{"negative stopped retention", append(good, "-lifecycle.stopped-retention-seconds", "-1"), nil, "stopped-retention"},
 		{"stopped retention overflow", append(good, "-lifecycle.stopped-retention-seconds", "9223372037"), nil, "stopped-retention"},
@@ -380,6 +390,8 @@ func TestLoadNodeListenPrivacy(t *testing.T) {
 		{"wildcard", ":7701", false, true},
 		{"public ip", "203.0.113.7:7701", false, true},
 		{"public ip tls", "203.0.113.7:7701", true, false},
+		{"wildcard tls", ":7701", true, false},
+		{"public ipv6 tls", "[2001:db8::7]:7701", true, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -387,12 +399,18 @@ func TestLoadNodeListenPrivacy(t *testing.T) {
 			if tc.tls {
 				args = append(args, "-node.tls-cert-file", f.certFile, "-node.tls-key-file", f.keyFile)
 			}
-			_, err := Load(t.Context(), args, noEnv)
-			if tc.wantErr && err == nil {
+			c, err := Load(t.Context(), args, noEnv)
+			if err != nil {
+				if !tc.wantErr {
+					t.Fatalf("%s refused: %v", tc.listen, err)
+				}
+				return
+			}
+			if tc.wantErr {
 				t.Fatalf("plaintext %s accepted", tc.listen)
 			}
-			if !tc.wantErr && err != nil {
-				t.Fatalf("%s refused: %v", tc.listen, err)
+			if tc.tls && (c.Node.TLSCertFile != f.certFile || c.Node.TLSKeyFile != f.keyFile) {
+				t.Fatalf("%s: TLS pair = %q / %q", tc.listen, c.Node.TLSCertFile, c.Node.TLSKeyFile)
 			}
 		})
 	}
@@ -671,6 +689,90 @@ func TestLoadDiskLowPercent(t *testing.T) {
 			}
 			if c.Lifecycle.DiskLowPercent != tc.want {
 				t.Fatalf("disk-low-percent = %d, want %d", c.Lifecycle.DiskLowPercent, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadHydrationPoll covers -lifecycle.hydration-poll-seconds: the
+// default, the flag, the environment fallback, the minimum of 1 and the
+// refused values (zero, negative, too large).
+func TestLoadHydrationPoll(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		want    int
+		wantErr bool
+	}{
+		{name: "default", want: DefaultHydrationPollSeconds},
+		{name: "flag", args: []string{"-lifecycle.hydration-poll-seconds", "2"}, want: 2},
+		{name: "env", env: map[string]string{"BBRAFT_LIFECYCLE_HYDRATION_POLL_SECONDS": "7"}, want: 7},
+		{name: "minimum", args: []string{"-lifecycle.hydration-poll-seconds", "1"}, want: 1},
+		{name: "zero", args: []string{"-lifecycle.hydration-poll-seconds", "0"}, wantErr: true},
+		{name: "negative", args: []string{"-lifecycle.hydration-poll-seconds", "-1"}, wantErr: true},
+		{name: "too large", args: []string{"-lifecycle.hydration-poll-seconds", "99999999999"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := noEnv
+			if tc.env != nil {
+				env = testEnv(tc.env)
+			}
+			c, err := Load(t.Context(), append(f.baseArgs(), tc.args...), env)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "hydration-poll-seconds") {
+					t.Fatalf("Load = %v, want a hydration-poll-seconds error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Lifecycle.HydrationPollSeconds != tc.want {
+				t.Fatalf("hydration-poll-seconds = %d, want %d", c.Lifecycle.HydrationPollSeconds, tc.want)
+			}
+		})
+	}
+}
+
+// TestLoadRebalance covers -lifecycle.rebalance: off by default, the flag and
+// BBRAFT_LIFECYCLE_REBALANCE turn it on, an explicit flag overrides the
+// environment, and a malformed environment value is refused.
+func TestLoadRebalance(t *testing.T) {
+	f := newFixture(t)
+	for _, tc := range []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		want    bool
+		wantErr bool
+	}{
+		{name: "default off"},
+		{name: "flag", args: []string{"-lifecycle.rebalance"}, want: true},
+		{name: "flag false", args: []string{"-lifecycle.rebalance=false"}},
+		{name: "env", env: map[string]string{"BBRAFT_LIFECYCLE_REBALANCE": "true"}, want: true},
+		{name: "env off", env: map[string]string{"BBRAFT_LIFECYCLE_REBALANCE": "false"}},
+		{name: "flag overrides env", args: []string{"-lifecycle.rebalance=false"}, env: map[string]string{"BBRAFT_LIFECYCLE_REBALANCE": "true"}},
+		{name: "bad env", env: map[string]string{"BBRAFT_LIFECYCLE_REBALANCE": "sometimes"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := noEnv
+			if tc.env != nil {
+				env = testEnv(tc.env)
+			}
+			c, err := Load(t.Context(), append(f.baseArgs(), tc.args...), env)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "BBRAFT_LIFECYCLE_REBALANCE") {
+					t.Fatalf("Load = %v, want a BBRAFT_LIFECYCLE_REBALANCE error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if c.Lifecycle.Rebalance != tc.want {
+				t.Fatalf("rebalance = %v, want %v", c.Lifecycle.Rebalance, tc.want)
 			}
 		})
 	}

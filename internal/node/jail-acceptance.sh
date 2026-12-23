@@ -18,6 +18,7 @@
 # make -C images image). Environment overrides:
 #   JAIL_ACCEPT_IMAGE   image version dir (default images/out/$(cat images/version))
 #   JAIL_ACCEPT_RUN     test regexp (default ^TestKVMJail; -run wins)
+#   JAIL_ACCEPT_SKIP    test regexp to skip (go test -skip; default none)
 #   JAIL_ACCEPT_MINUTES go test timeout in minutes (default 90; the outer
 #                       kill bound is 5 minutes later, so the test's own
 #                       timeout and cleanup always run first)
@@ -27,6 +28,7 @@ run=${JAIL_ACCEPT_RUN:-^TestKVMJail}
 if [ "${1:-}" = "-run" ] && [ -n "${2:-}" ]; then
 	run=$2
 fi
+skip=${JAIL_ACCEPT_SKIP:-}
 minutes=${JAIL_ACCEPT_MINUTES:-90}
 timeout=${minutes}m
 outer=$((minutes + 5))m
@@ -86,6 +88,8 @@ esac
 echo "== building bbraft-node and node.test into $dir"
 go build -o "$dir/bbraft-node" ./cmd/bbraft-node
 go test -c -o "$dir/node.test" ./internal/node
+# The in-guest freeze report helper (freeze_report_test.go), static.
+CGO_ENABLED=0 go build -o "$dir/freezereport" ./internal/node/testdata/freezereport
 sum=$(sha256sum "$dir/bbraft-node" | cut -d' ' -f1)
 
 echo "== rendering the harness units (image $image, io $io)"
@@ -103,7 +107,8 @@ sudo env \
 	BBRAFT_TEST_KVM_JAIL=1 BBRAFT_TEST_KVM=1 BBRAFT_TEST_REQUIRE_ALL=1 BBRAFT_TEST_S3_GARAGE=1 \
 	BBRAFT_TEST_IMAGE_DIR="$image" \
 	BBRAFT_TEST_KVM_JAIL_UNITS="$units" BBRAFT_TEST_KVM_JAIL_BIN="$dir" \
+	BBRAFT_TEST_FREEZEREPORT="$dir/freezereport" \
 	${BBRAFT_TEST_CPU_MODEL:+BBRAFT_TEST_CPU_MODEL="$BBRAFT_TEST_CPU_MODEL"} \
 	PATH="$PATH" \
 	timeout --kill-after=120s "$outer" \
-	"$dir/node.test" -test.run "$run" -test.v -test.count=1 -test.timeout "$timeout"
+	"$dir/node.test" -test.run "$run" ${skip:+-test.skip "$skip"} -test.v -test.count=1 -test.timeout "$timeout"

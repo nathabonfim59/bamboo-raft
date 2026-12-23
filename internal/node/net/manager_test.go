@@ -35,7 +35,7 @@ func TestSetupLifecycle(t *testing.T) {
 	m, runner, tapper := netTestManager(t, cfg)
 	ctx := t.Context()
 
-	first, err := m.Setup(ctx, "bx_abcdefgh")
+	first, err := m.Setup(ctx, "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup first: %v", err)
 	}
@@ -107,7 +107,7 @@ func TestSetupLifecycle(t *testing.T) {
 		t.Error("rules do not contain the allocation")
 	}
 
-	second, err := m.Setup(ctx, "bx_98765432")
+	second, err := m.Setup(ctx, "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup second: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestSetupLifecycle(t *testing.T) {
 		}
 	}
 	// The pool is reusable: the next sandbox gets the lowest free identity.
-	third, err := m.Setup(ctx, "bx_22222222")
+	third, err := m.Setup(ctx, "bx_22222222", false)
 	if err != nil {
 		t.Fatalf("Setup third: %v", err)
 	}
@@ -157,7 +157,7 @@ func TestSetupIsIdempotent(t *testing.T) {
 	m, runner, _ := netTestManager(t, cfg)
 	ctx := t.Context()
 
-	first, err := m.Setup(ctx, "bx_abcdefgh")
+	first, err := m.Setup(ctx, "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -166,12 +166,12 @@ func TestSetupIsIdempotent(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 
-	second, err := m.Setup(ctx, "bx_abcdefgh")
+	second, err := m.Setup(ctx, "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup again: %v", err)
 	}
 	defer second.Close()
-	if second.Allocation != firstAlloc {
+	if !portTestEqual(second.Allocation, firstAlloc) {
 		t.Errorf("second Setup changed the identity:\n got %+v\nwant %+v", second.Allocation, firstAlloc)
 	}
 	if got := netTestStateFiles(t, cfg.StateDir); len(got) != 1 {
@@ -193,7 +193,7 @@ func TestSetupPoolExhaustion(t *testing.T) {
 		cfg.SSHPorts = PortRange{Min: 30000, Max: 30009}
 		m, _, _ := netTestManager(t, cfg)
 
-		lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+		lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 		if err != nil {
 			t.Fatalf("Setup: %v", err)
 		}
@@ -201,7 +201,7 @@ func TestSetupPoolExhaustion(t *testing.T) {
 		if lease.GuestIP != netip.MustParseAddr("10.42.0.2") {
 			t.Fatalf("guest ip = %s, want 10.42.0.2", lease.GuestIP)
 		}
-		if _, err := m.Setup(t.Context(), "bx_98765432"); !errors.Is(err, ErrPoolExhausted) {
+		if _, err := m.Setup(t.Context(), "bx_98765432", false); !errors.Is(err, ErrPoolExhausted) {
 			t.Fatalf("second Setup = %v, want ErrPoolExhausted", err)
 		}
 	})
@@ -212,12 +212,12 @@ func TestSetupPoolExhaustion(t *testing.T) {
 		cfg.SSHPorts = PortRange{Min: 30000, Max: 30000}
 		m, _, _ := netTestManager(t, cfg)
 
-		lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+		lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 		if err != nil {
 			t.Fatalf("Setup: %v", err)
 		}
 		defer lease.Close()
-		if _, err := m.Setup(t.Context(), "bx_98765432"); !errors.Is(err, ErrPortExhausted) {
+		if _, err := m.Setup(t.Context(), "bx_98765432", false); !errors.Is(err, ErrPortExhausted) {
 			t.Fatalf("second Setup = %v, want ErrPortExhausted", err)
 		}
 		// A failed port allocation must not leak the address it picked.
@@ -235,7 +235,7 @@ func TestSetupRollsBackOnRulesFailure(t *testing.T) {
 	runner.failOnce = "nft"
 	runner.failErr = errors.New("nft: syntax error")
 
-	_, err := m.Setup(t.Context(), "bx_abcdefgh")
+	_, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err == nil {
 		t.Fatal("Setup must fail when the ruleset cannot be applied")
 	}
@@ -259,7 +259,7 @@ func TestSetupRollsBackOnRulesFailure(t *testing.T) {
 		t.Error("rollback ruleset still contains the failed allocation")
 	}
 	// Nothing leaked: the address and port are reusable.
-	lease, err := m.Setup(t.Context(), "bx_98765432")
+	lease, err := m.Setup(t.Context(), "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup after rollback: %v", err)
 	}
@@ -278,7 +278,7 @@ func TestSetupRollsBackOnCancellation(t *testing.T) {
 	runner.cancel = cancel
 	runner.cancelOn = "nft -f -"
 
-	_, err := m.Setup(ctx, "bx_abcdefgh")
+	_, err := m.Setup(ctx, "bx_abcdefgh", false)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Setup = %v, want context.Canceled", err)
 	}
@@ -304,7 +304,7 @@ func TestSetupHonoursPreCancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
-	if _, err := m.Setup(ctx, "bx_abcdefgh"); !errors.Is(err, context.Canceled) {
+	if _, err := m.Setup(ctx, "bx_abcdefgh", false); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Setup = %v, want context.Canceled", err)
 	}
 	if got := runner.commands(); len(got) != 0 {
@@ -318,7 +318,7 @@ func TestSetupHonoursPreCancelledContext(t *testing.T) {
 func TestSetupRejectsInvalidSandboxID(t *testing.T) {
 	m, runner, _ := netTestManager(t, netTestConfig(t))
 	for _, id := range []string{"", "bx_", "sandbox-1", "bx_ABCDEFGH", "bx_abcdefghi"} {
-		if _, err := m.Setup(t.Context(), id); err == nil {
+		if _, err := m.Setup(t.Context(), id, false); err == nil {
 			t.Errorf("Setup(%q) succeeded", id)
 		}
 	}
@@ -335,11 +335,11 @@ func TestRestartIdentity(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	ctx := t.Context()
-	leaseA, err := first.Setup(ctx, "bx_abcdefgh")
+	leaseA, err := first.Setup(ctx, "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup A: %v", err)
 	}
-	leaseB, err := first.Setup(ctx, "bx_98765432")
+	leaseB, err := first.Setup(ctx, "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup B: %v", err)
 	}
@@ -363,16 +363,16 @@ func TestRestartIdentity(t *testing.T) {
 	}
 	defer second.Close()
 	after := second.Allocations()
-	if len(after) != 2 || after[0] != before[0] || after[1] != before[1] {
+	if len(after) != 2 || !slices.EqualFunc(after, before, portTestEqual) {
 		t.Fatalf("restart changed allocations:\n before %+v\n after  %+v", before, after)
 	}
 
-	adopted, err := second.Setup(ctx, "bx_abcdefgh")
+	adopted, err := second.Setup(ctx, "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("adopt after restart: %v", err)
 	}
 	defer adopted.Close()
-	if adopted.Allocation != before[0] {
+	if !portTestEqual(adopted.Allocation, before[0]) {
 		t.Errorf("adoption changed the identity: %+v vs %+v", adopted.Allocation, before[0])
 	}
 	// Adoption must re-open the TAP and re-apply the rules through the new
@@ -388,7 +388,7 @@ func TestRestartIdentity(t *testing.T) {
 		t.Errorf("adoption applied %d nft batches, want 1", got)
 	}
 	// The next sandbox gets the next free address, not the adopted one.
-	third, err := second.Setup(ctx, "bx_22222222")
+	third, err := second.Setup(ctx, "bx_22222222", false)
 	if err != nil {
 		t.Fatalf("Setup third: %v", err)
 	}
@@ -405,7 +405,7 @@ func TestRestartRefusesConfigMismatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	lease, err := first.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := first.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -453,7 +453,7 @@ func TestStateFileValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -514,7 +514,7 @@ func TestReconcile(t *testing.T) {
 	ids := []string{"bx_abcdefgh", "bx_98765432", "bx_22222222"}
 	leases := make(map[string]*Lease, len(ids))
 	for _, id := range ids {
-		lease, err := m.Setup(ctx, id)
+		lease, err := m.Setup(ctx, id, false)
 		if err != nil {
 			t.Fatalf("Setup(%s): %v", id, err)
 		}
@@ -577,7 +577,7 @@ func TestReconcile(t *testing.T) {
 func TestReleaseKeepsReservationWhenRulesFail(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, runner, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -611,7 +611,7 @@ func TestReleaseKeepsReservationWhenRulesFail(t *testing.T) {
 	if got := netTestStateFiles(t, cfg.StateDir); len(got) != 1 {
 		t.Errorf("state files = %v, want the reservation to survive", got)
 	}
-	next, err := m.Setup(t.Context(), "bx_98765432")
+	next, err := m.Setup(t.Context(), "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup after failed release: %v", err)
 	}
@@ -636,7 +636,7 @@ func TestReleaseKeepsReservationWhenRulesFail(t *testing.T) {
 func TestReleaseRetriesDeleteFailure(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, runner, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -685,7 +685,7 @@ func TestReleaseRetriesDeleteFailure(t *testing.T) {
 func TestReleaseRetriesStateRemoveFailure(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, runner, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -707,7 +707,7 @@ func TestReleaseRetriesStateRemoveFailure(t *testing.T) {
 	if got := netTestStateFiles(t, cfg.StateDir); len(got) != 1 {
 		t.Errorf("state files = %v, want one", got)
 	}
-	next, err := m.Setup(t.Context(), "bx_98765432")
+	next, err := m.Setup(t.Context(), "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup after failed release: %v", err)
 	}
@@ -818,7 +818,7 @@ func TestCommitFailureRollsBackDurably(t *testing.T) {
 				writeFailures: 1,
 				writeErr:      errors.New("state: input/output error"),
 			}
-			if _, err := m.Setup(t.Context(), "bx_abcdefgh"); err == nil {
+			if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); err == nil {
 				t.Fatal("Setup must fail when the state commit fails")
 			}
 			// A failed commit leaves nothing behind: no record, no link, no
@@ -832,7 +832,7 @@ func TestCommitFailureRollsBackDurably(t *testing.T) {
 			if _, ok := runner.linkKind(tapFor("bx_abcdefgh")); ok {
 				t.Error("failed commit left the tap")
 			}
-			lease, err := m.Setup(t.Context(), "bx_98765432")
+			lease, err := m.Setup(t.Context(), "bx_98765432", false)
 			if err != nil {
 				t.Fatalf("Setup after failed commit: %v", err)
 			}
@@ -859,7 +859,7 @@ func TestCommitUncertainKeepsReservation(t *testing.T) {
 		removeErr:      errors.New("state: removal failed"),
 	}
 
-	_, err := m.Setup(t.Context(), "bx_abcdefgh")
+	_, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err == nil {
 		t.Fatal("Setup must report the uncertain commit")
 	}
@@ -876,7 +876,7 @@ func TestCommitUncertainKeepsReservation(t *testing.T) {
 		t.Fatalf("state files = %v, want the uncertain record to survive", got)
 	}
 	// The address and port stay reserved for that sandbox.
-	next, err := m.Setup(t.Context(), "bx_98765432")
+	next, err := m.Setup(t.Context(), "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup after uncertain commit: %v", err)
 	}
@@ -886,7 +886,7 @@ func TestCommitUncertainKeepsReservation(t *testing.T) {
 	}
 
 	// A retry adopts the reservation and completes the commit.
-	retry, err := m.Setup(t.Context(), "bx_abcdefgh")
+	retry, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("retry Setup: %v", err)
 	}
@@ -920,7 +920,7 @@ func TestSetupRefusesForeignSameNameTap(t *testing.T) {
 	// Unmarked: must fail closed now that TAPs are only persisted after their
 	// alias exists, so an unmarked link is never our crash leftover.
 	runner.setLink(tap, "tun")
-	if _, err := m.Setup(t.Context(), "bx_abcdefgh"); err == nil {
+	if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); err == nil {
 		t.Fatal("Setup took over an unmarked same-name link")
 	}
 	if runner.indexOf("ip link set dev "+tap+" address") >= 0 {
@@ -929,7 +929,7 @@ func TestSetupRefusesForeignSameNameTap(t *testing.T) {
 
 	// A different alias: fail closed and leave it alone.
 	runner.setAlias(tap, aliasFor("bx_98765432"))
-	if _, err := m.Setup(t.Context(), "bx_abcdefgh"); err == nil {
+	if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); err == nil {
 		t.Fatal("Setup took over a link owned by another sandbox")
 	}
 	if got := runner.linkAlias(tap); got != aliasFor("bx_98765432") {
@@ -938,7 +938,7 @@ func TestSetupRefusesForeignSameNameTap(t *testing.T) {
 
 	// Our own marked link (a persistent TAP from a node restart) is adopted.
 	runner.setAlias(tap, aliasFor("bx_abcdefgh"))
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup of our own leftover: %v", err)
 	}
@@ -953,7 +953,7 @@ func TestSetupRefusesForeignSameNameTap(t *testing.T) {
 func TestAdoptFailureKeepsLiveResources(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, runner, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -965,7 +965,7 @@ func TestAdoptFailureKeepsLiveResources(t *testing.T) {
 	before := len(runner.commands())
 	runner.failOnce = "nft"
 	runner.failErr = errors.New("nft: transient")
-	if _, err := m.Setup(t.Context(), "bx_abcdefgh"); err == nil {
+	if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); err == nil {
 		t.Fatal("adopt must report the ruleset failure")
 	}
 	attempt := runner.commands()[before:]
@@ -987,12 +987,12 @@ func TestAdoptFailureKeepsLiveResources(t *testing.T) {
 		t.Errorf("state files = %v, want one", got)
 	}
 
-	again, err := m.Setup(t.Context(), "bx_abcdefgh")
+	again, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("retry adopt: %v", err)
 	}
 	defer again.Close()
-	if again.Allocation != identity {
+	if !portTestEqual(again.Allocation, identity) {
 		t.Errorf("retry changed the identity: %+v vs %+v", again.Allocation, identity)
 	}
 }
@@ -1060,7 +1060,7 @@ func TestReconcileRendersAfterOrphanOnlySweep(t *testing.T) {
 
 	first, _, _ := netTestManager(t, cfg)
 	for _, sandboxID := range live {
-		lease, err := first.Setup(t.Context(), sandboxID)
+		lease, err := first.Setup(t.Context(), sandboxID, false)
 		if err != nil {
 			t.Fatalf("Setup(%s): %v", sandboxID, err)
 		}
@@ -1075,7 +1075,7 @@ func TestReconcileRendersAfterOrphanOnlySweep(t *testing.T) {
 	}
 
 	m, runner, tapper := netTestRestartManager(t, cfg, append(slices.Clone(live), orphan)...)
-	if got := m.Allocations(); !slices.Equal(got, saved) {
+	if got := m.Allocations(); !slices.EqualFunc(got, saved, portTestEqual) {
 		t.Fatalf("reload changed the durable allocations: got %+v, want %+v", got, saved)
 	}
 	report, err := m.Reconcile(t.Context(), live)
@@ -1088,7 +1088,7 @@ func TestReconcileRendersAfterOrphanOnlySweep(t *testing.T) {
 	if !slices.Equal(report.SweptOrphans, []string{orphan}) {
 		t.Errorf("swept orphans = %v, want [%s]", report.SweptOrphans, orphan)
 	}
-	if got := m.Allocations(); !slices.Equal(got, saved) {
+	if got := m.Allocations(); !slices.EqualFunc(got, saved, portTestEqual) {
 		t.Errorf("reconcile changed the kept allocations: got %+v, want %+v", got, saved)
 	}
 	if _, ok := runner.linkKind(tapFor(orphan)); ok {
@@ -1133,7 +1133,7 @@ func TestReconcileOrphanSweepRendersAgainOnRetry(t *testing.T) {
 	orphan := "bx_98765432"
 
 	first, _, _ := netTestManager(t, cfg)
-	lease, err := first.Setup(t.Context(), live[0])
+	lease, err := first.Setup(t.Context(), live[0], false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -1168,7 +1168,7 @@ func TestReconcileOrphanSweepRendersAgainOnRetry(t *testing.T) {
 	if len(report.SweptOrphans) != 0 {
 		t.Errorf("retry swept %v, want none", report.SweptOrphans)
 	}
-	if got := m.Allocations(); !slices.Equal(got, saved) {
+	if got := m.Allocations(); !slices.EqualFunc(got, saved, portTestEqual) {
 		t.Errorf("retry changed the kept allocations: got %+v, want %+v", got, saved)
 	}
 	want, err := Ruleset(cfg, saved)
@@ -1265,7 +1265,7 @@ func TestSetupRequiresVhostDescriptor(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer m.Close()
-	_, err = m.Setup(t.Context(), "bx_abcdefgh")
+	_, err = m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err == nil || !strings.Contains(err.Error(), "vhost-net") {
 		t.Fatalf("Setup = %v, want a missing vhost-net descriptor error", err)
 	}
@@ -1294,7 +1294,7 @@ func (noVhostTapper) PersistTap(context.Context, *os.File) error { return nil }
 func TestAdoptConfigureFailureRestoresTap(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, runner, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -1306,7 +1306,7 @@ func TestAdoptConfigureFailureRestoresTap(t *testing.T) {
 	before := len(runner.commands())
 	runner.failOnce = "ip link set dev " + identity.TAPName + " master"
 	runner.failErr = errors.New("ip: transient")
-	if _, err := m.Setup(t.Context(), "bx_abcdefgh"); err == nil {
+	if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); err == nil {
 		t.Fatal("adopt must report the configure failure")
 	}
 	attempt := runner.commands()[before:]
@@ -1322,7 +1322,7 @@ func TestAdoptConfigureFailureRestoresTap(t *testing.T) {
 	if got := netTestStateFiles(t, cfg.StateDir); len(got) != 1 {
 		t.Errorf("state files = %v, want one", got)
 	}
-	if again, err := m.Setup(t.Context(), "bx_abcdefgh"); err != nil || again.Allocation != identity {
+	if again, err := m.Setup(t.Context(), "bx_abcdefgh", false); err != nil || !portTestEqual(again.Allocation, identity) {
 		t.Fatalf("retry adopt = %+v, %v; want %+v", again, err, identity)
 	}
 }
@@ -1342,7 +1342,7 @@ func TestSetupRollbackHoldsReservationWhenCleanupFails(t *testing.T) {
 		return nil
 	}
 
-	_, err := m.Setup(t.Context(), "bx_abcdefgh")
+	_, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err == nil {
 		t.Fatal("Setup must fail")
 	}
@@ -1360,7 +1360,7 @@ func TestSetupRollbackHoldsReservationWhenCleanupFails(t *testing.T) {
 	// Once the host commands work again, the reserved address must still be
 	// skipped and Release must finish the cleanup.
 	runner.clearFaults()
-	next, err := m.Setup(t.Context(), "bx_98765432")
+	next, err := m.Setup(t.Context(), "bx_98765432", false)
 	if err != nil {
 		t.Fatalf("Setup of another sandbox: %v", err)
 	}
@@ -1384,7 +1384,7 @@ func TestSetupRollbackHoldsReservationWhenCleanupFails(t *testing.T) {
 func TestReleaseRefusesForeignTapBeforeQuiesce(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, runner, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -1453,7 +1453,7 @@ func TestCheckHostProbesSupportedVersionFlags(t *testing.T) {
 func TestSSHEndpoint(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, _, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -1475,7 +1475,7 @@ func TestSSHEndpoint(t *testing.T) {
 	cfg.SSHPorts = PortRange{}
 	cfg.StateDir = t.TempDir()
 	plain, _, _ := netTestManager(t, cfg)
-	plainLease, err := plain.Setup(t.Context(), "bx_abcdefgh")
+	plainLease, err := plain.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup without ingress: %v", err)
 	}
@@ -1492,7 +1492,7 @@ func TestSetupPersistsIngressInterface(t *testing.T) {
 	cfg := netTestConfig(t)
 	cfg.IngressIface = "tailscale0"
 	m, runner, _ := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -1525,7 +1525,7 @@ func TestConcurrentSetupDistinctSandboxes(t *testing.T) {
 	errs := make([]error, n)
 	for i := range n {
 		wg.Go(func() {
-			leases[i], errs[i] = m.Setup(t.Context(), ids[i])
+			leases[i], errs[i] = m.Setup(t.Context(), ids[i], false)
 		})
 	}
 	wg.Wait()
@@ -1573,7 +1573,7 @@ func TestCloseThenUse(t *testing.T) {
 	if err := m.Close(); err != nil {
 		t.Fatalf("second Close: %v", err)
 	}
-	if _, err := m.Setup(t.Context(), "bx_abcdefgh"); !errors.Is(err, ErrClosed) {
+	if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); !errors.Is(err, ErrClosed) {
 		t.Errorf("Setup after Close = %v, want ErrClosed", err)
 	}
 	if err := m.Release(t.Context(), "bx_abcdefgh"); !errors.Is(err, ErrClosed) {
@@ -1590,7 +1590,7 @@ func TestCloseThenUse(t *testing.T) {
 func TestAllocationsAreCopies(t *testing.T) {
 	cfg := netTestConfig(t)
 	m, _, tapper := netTestManager(t, cfg)
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -1625,7 +1625,7 @@ func TestSetupRecordsCreationTime(t *testing.T) {
 	defer m.Close()
 	fixed := time.Date(2026, 11, 11, 12, 0, 0, 0, time.UTC)
 	m.now = func() time.Time { return fixed }
-	lease, err := m.Setup(t.Context(), "bx_abcdefgh")
+	lease, err := m.Setup(t.Context(), "bx_abcdefgh", false)
 	if err != nil {
 		t.Fatalf("Setup: %v", err)
 	}
@@ -1645,7 +1645,7 @@ func TestSetupFailsClosedWhenTapIsUnavailable(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	defer m.Close()
-	if _, err := m.Setup(t.Context(), "bx_abcdefgh"); !errors.Is(err, tapper.tapErr) {
+	if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); !errors.Is(err, tapper.tapErr) {
 		t.Fatalf("Setup = %v, want the TAP error", err)
 	}
 	if got := netTestStateFiles(t, cfg.StateDir); len(got) != 0 {
@@ -1666,7 +1666,7 @@ func TestSetupSkipsHostLocalAddresses(t *testing.T) {
 
 	var got []netip.Addr
 	for _, id := range []string{"bx_abcdefgh", "bx_22222222"} {
-		lease, err := m.Setup(t.Context(), id)
+		lease, err := m.Setup(t.Context(), id, false)
 		if err != nil {
 			t.Fatalf("Setup %s: %v", id, err)
 		}
@@ -1687,7 +1687,7 @@ func TestSetupFailsClosedWhenHostAddressesAreUnknown(t *testing.T) {
 	m, runner, _ := netTestManager(t, cfg)
 	runner.out["ip -j -4 addr show"] = netTestOutput{err: errors.New("ip: boom")}
 
-	if _, err := m.Setup(t.Context(), "bx_abcdefgh"); err == nil || !strings.Contains(err.Error(), "host addresses") {
+	if _, err := m.Setup(t.Context(), "bx_abcdefgh", false); err == nil || !strings.Contains(err.Error(), "host addresses") {
 		t.Fatalf("Setup = %v, want a host addresses error", err)
 	}
 	if _, ok := m.Allocation("bx_abcdefgh"); ok {

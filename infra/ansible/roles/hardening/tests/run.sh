@@ -22,6 +22,12 @@ play() { ansible-playbook -i "$here/inventory.yml" "$@"; }
 
 echo "== syntax check =="
 play "$here/resolver.yml" --syntax-check
+play "$here/forward.yml" --syntax-check
+
+echo "== forward ports =="
+HARDENING_TEST_DIR=$t play "$here/forward.yml" >"$t/out" ||
+	{ cat "$t/out"; echo "FAIL: forward port rendering"; exit 1; }
+echo "ok: no forward accept by default, one scoped line per port"
 
 echo "== resolver =="
 play "$here/resolver.yml" --check -e "hardening_resolved_stub_path=$t/no-stub" >"$t/out" ||

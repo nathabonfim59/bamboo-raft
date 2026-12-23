@@ -80,14 +80,22 @@ func TestProvisionSuccessAndDuplicateDelivery(t *testing.T) {
 	if req.GetImage() != "" {
 		t.Fatalf("image %q, want empty", req.GetImage())
 	}
-	if req.GetHostname() != "" {
-		t.Fatalf("hostname %q, want empty (display names are not hostnames)", req.GetHostname())
+	// The hostname is made from the sandbox id, never from the display name
+	// ("test"), and the machine id is the row's.
+	if want := strings.ReplaceAll(res.Sandbox.ID, "_", "-"); req.GetHostname() != want {
+		t.Fatalf("hostname %q, want %q", req.GetHostname(), want)
+	}
+	if req.GetMachineId() == "" || req.GetMachineId() != res.Sandbox.MachineID {
+		t.Fatalf("machine id %q, want the row's %q", req.GetMachineId(), res.Sandbox.MachineID)
 	}
 	if req.GetSandboxId() != res.Sandbox.ID || req.GetResources().GetVcpus() != 1 {
 		t.Fatal("CreateVM sandbox id or resources mismatch")
 	}
-	if req.GetEnv()["TOKEN"] != secret {
-		t.Fatal("env was not passed to CreateVM")
+	if len(req.GetEnv()) != 0 || !req.GetHoldIngress() {
+		t.Fatalf("CreateVM with %d variables, hold=%v: the node writes them to its disk", len(req.GetEnv()), req.GetHoldIngress())
+	}
+	if env, _ := n.Environment(res.Sandbox.ID); env.Env["TOKEN"] != secret || env.IngressHeld {
+		t.Fatalf("env in force=%v, ingress held=%v", env.Env["TOKEN"] == secret, env.IngressHeld)
 	}
 	if strings.Contains(res.Job.Payload, secret) {
 		t.Fatal("plaintext env leaked into the queued job")
@@ -201,11 +209,16 @@ func TestLeaseExpiryCancelsBlockedBootThenAnotherWorkerFinishes(t *testing.T) {
 	e := newLifecycleEnv(t)
 	e.registerNode(t, "node-a", db.Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: 20})
 	n := e.startNode(t, "node-a")
-	n.Node.BootDelay = 400 * time.Millisecond
+	// Only A's claim is meant to expire, and the test expires it by SQL. A's
+	// lease is short but long enough to hold under load (renewal bound 500
+	// ms); B keeps the production lease, so a slow renewal can never cost B
+	// its own claim. The boot outlasts A's renewal after the SQL expiry, so A
+	// sees the loss while its boot is still in flight.
+	n.Node.BootDelay = 4 * time.Second
 	own := e.owner(t)
 	res := e.createSandbox(t, own, "node-a", 3)
-	wA := e.worker(t, lifecycle.Options{Lease: 300 * time.Millisecond})
-	wB := e.worker(t, lifecycle.Options{Lease: 300 * time.Millisecond})
+	wA := e.worker(t, lifecycle.Options{Lease: 1500 * time.Millisecond})
+	wB := e.worker(t, lifecycle.Options{})
 
 	doneA := make(chan error, 1)
 	attemptCtx, cancelAttempt := context.WithCancel(t.Context())
@@ -240,7 +253,8 @@ func TestLeaseExpiryCancelsBlockedBootThenAnotherWorkerFinishes(t *testing.T) {
 		t.Fatalf("first attempt moved the row: %s", sbx.State)
 	}
 
-	deadline := time.Now().Add(5 * time.Second)
+	// B's own boot (4 s) runs after the fence.
+	deadline := time.Now().Add(20 * time.Second)
 	for e.sandbox(t, own, res.Sandbox.ID).State != db.StateReady {
 		if time.Now().After(deadline) {
 			t.Fatalf("second worker did not finish; job=%s", e.jobState(t, res.Job.ID))
@@ -442,7 +456,9 @@ func TestBlockedLeaseRenewalCancelsBootAndKeepsReservation(t *testing.T) {
 	e := newLifecycleEnv(t)
 	e.registerNode(t, "node-a", db.Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: 20})
 	n := e.startNode(t, "node-a")
-	const bootDelay = 2 * time.Second
+	// Six seconds: the bounded renewal ends the attempt in about 1.2 s; an
+	// unbounded one would last the whole boot and fail the half-boot check.
+	const bootDelay = 6 * time.Second
 	n.Node.BootDelay = bootDelay
 	var (
 		mu        sync.Mutex
@@ -457,8 +473,13 @@ func TestBlockedLeaseRenewalCancelsBootAndKeepsReservation(t *testing.T) {
 	})
 	own := e.owner(t)
 	res := e.createSandbox(t, own, "node-a", 3)
-	blocking := &blockingRenewStore{Store: e.store, started: make(chan struct{})}
-	w := e.workerWithStore(t, blocking, lifecycle.Options{Lease: 300 * time.Millisecond})
+	// Renewals pass until the test has seen the VM booting, then the next one
+	// blocks: the stall can only come after CreateVM reached the node, however
+	// slow the machine. The lease is long enough for the passing renewals to
+	// keep the claim under load; the blocked one is bounded at lease/3
+	// (500 ms), far under half the boot.
+	blocking := &blockingRenewStore{Store: e.store, armed: make(chan struct{}), started: make(chan struct{})}
+	w := e.workerWithStore(t, blocking, lifecycle.Options{Lease: 1500 * time.Millisecond})
 	attemptCtx, cancelAttempt := context.WithCancel(t.Context())
 	t.Cleanup(cancelAttempt)
 	done := make(chan error, 1)
@@ -477,6 +498,7 @@ func TestBlockedLeaseRenewalCancelsBootAndKeepsReservation(t *testing.T) {
 		vm, err := n.GetVM(t.Context(), &nodev1.GetVMRequest{SandboxId: res.Sandbox.ID})
 		return err == nil && vm.GetState() == nodev1.VMState_VM_STATE_BOOTING
 	})
+	close(blocking.armed)
 	select {
 	case <-blocking.started:
 	case <-time.After(5 * time.Second):
@@ -527,13 +549,21 @@ func TestBlockedLeaseRenewalCancelsBootAndKeepsReservation(t *testing.T) {
 	_, _ = n.Node.DeleteVM(t.Context(), &nodev1.DeleteVMRequest{SandboxId: res.Sandbox.ID})
 }
 
+// blockingRenewStore passes lease renewals through until the test closes
+// armed; the first renewal after that blocks until its context ends.
 type blockingRenewStore struct {
 	*db.Store
 	once    sync.Once
+	armed   chan struct{}
 	started chan struct{}
 }
 
 func (s *blockingRenewStore) RenewJobLease(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, lease time.Duration) error {
+	select {
+	case <-s.armed:
+	default:
+		return s.Store.RenewJobLease(ctx, jobID, worker, token, lease)
+	}
 	blocked := false
 	s.once.Do(func() { blocked = true; close(s.started) })
 	if blocked {

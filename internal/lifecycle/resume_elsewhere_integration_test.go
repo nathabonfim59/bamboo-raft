@@ -34,8 +34,8 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/scheduler"
 )
 
-// rsmNode wraps nodefake to count CreateVM/StartVM/SnapshotVM calls, script
-// CreateVM refusals and drop or restore its node link on demand.
+// rsmNode wraps nodefake to count CreateVM/StartVM/StopVM/SnapshotVM calls, script
+// refusals and drop or restore its node link on demand.
 type rsmNode struct {
 	*nodefake.Node
 	id   string
@@ -44,9 +44,16 @@ type rsmNode struct {
 
 	mu         sync.Mutex
 	createHook func(*nodev1.CreateVMRequest) error // non-nil error: refuse
+	getErr     error                               // GetVM's answer over the link when set
+	startErr   error                               // StartVM's answer when set
+	stopErr    error                               // StopVM's answer when set
 	creates    []*nodev1.CreateVMRequest
 	starts     int
+	startReq   *nodev1.StartVMRequest // the last one
+	stops      int
 	snapshots  int
+	gits       int  // clones that were run (setup_integration_test.go)
+	gitFails   bool // a clone answers as git does without credentials
 	cancel     context.CancelFunc
 	done       chan struct{}
 }
@@ -67,8 +74,59 @@ func (n *rsmNode) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*n
 func (n *rsmNode) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nodev1.VM, error) {
 	n.mu.Lock()
 	n.starts++
+	n.startReq = req
+	err := n.startErr
 	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
 	return n.Node.StartVM(ctx, req)
+}
+
+func (n *rsmNode) GetVM(ctx context.Context, req *nodev1.GetVMRequest) (*nodev1.VM, error) {
+	n.mu.Lock()
+	err := n.getErr
+	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return n.Node.GetVM(ctx, req)
+}
+
+func (n *rsmNode) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (*nodev1.VM, error) {
+	n.mu.Lock()
+	n.stops++
+	err := n.stopErr
+	n.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return n.Node.StopVM(ctx, req)
+}
+
+func (n *rsmNode) setStopErr(err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.stopErr = err
+}
+
+// stopCalls reports the StopVM calls so far.
+func (n *rsmNode) stopCalls() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.stops
+}
+
+func (n *rsmNode) setStartErr(err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.startErr = err
+}
+
+func (n *rsmNode) setGetErr(err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.getErr = err
 }
 
 func (n *rsmNode) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest) (*nodev1.Generation, error) {
@@ -170,6 +228,7 @@ func rsmStartNode(t *testing.T, e *lifecycleEnv, id string, mem *memstore.Store)
 	fake.VCPUs = 64
 	fake.MemoryMiB = 256 << 10
 	fake.Store = mem
+	e.watch(id, fake)
 	n := &rsmNode{Node: fake, id: id, root: root, e: e}
 	n.connect(t)
 	t.Cleanup(func() {
@@ -549,8 +608,8 @@ func TestResumeElsewhereRetryReusesTheVM(t *testing.T) {
 	if !mustProcess(t, w) {
 		t.Fatal("resume job not claimed")
 	}
-	if got := r.sandbox(t, r.own, sbx.ID); got.State != db.StateProvisioning {
-		t.Fatalf("state after the lost claim = %s, want provisioning", got.State)
+	if got := r.sandbox(t, r.own, sbx.ID); got.State != db.StateProvisioned {
+		t.Fatalf("state after the lost claim = %s, want provisioned", got.State)
 	}
 	first, err := b.Node.GetVM(t.Context(), &nodev1.GetVMRequest{SandboxId: sbx.ID})
 	if err != nil {

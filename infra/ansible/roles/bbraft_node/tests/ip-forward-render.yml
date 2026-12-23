@@ -2,6 +2,7 @@
 # tests) for ip-forward.sh's real-nft proof. Local, unprivileged, one file.
 #
 #   ansible-playbook ip-forward-render.yml -e out=/tmp/x.nft -e '{"bridges": ["bbraft0"]}'
+#   (optional) -e '{"forward_ports": [{"interface": "bbraft0", "address": "10.42.0.1", "port": 8480}]}'
 - name: Render the hardening nftables template
   hosts: localhost
   connection: local
@@ -10,6 +11,8 @@
     hardening_trusted_interfaces: [tailscale0]
     hardening_open_udp_ports: [41641]
     hardening_vm_bridge_interfaces: "{{ bridges }}"
+    # The role's own default is empty; a case passes entries for real nft.
+    hardening_vm_forward_ports: "{{ forward_ports | default([]) }}"
   tasks:
     - name: Render the template
       ansible.builtin.template:

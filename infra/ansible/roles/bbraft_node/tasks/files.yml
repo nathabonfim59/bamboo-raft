@@ -285,6 +285,48 @@
     - bbraft_node_s3_configured | bool
     - not ansible_check_mode
 
+# The TLS CA bundle is public material (a certificate, no key), so it is a
+# 0644 root:root file next to the token. The unit names this installed path,
+# never the controller path, and validate.yml already checked the source.
+- name: Install the server link TLS CA bundle
+  ansible.builtin.copy:
+    src: "{{ bbraft_node_server_tls_ca_file }}"
+    dest: "{{ bbraft_node_server_tls_ca_path }}"
+    owner: "{{ bbraft_node_server_tls_ca_owner }}"
+    group: "{{ bbraft_node_server_tls_ca_group }}"
+    mode: "{{ bbraft_node_server_tls_ca_mode }}"
+  notify: Restart bbraft-node
+  when: bbraft_node_server_tls_ca_enabled | bool
+
+- name: Read the installed TLS CA bundle
+  ansible.builtin.stat:
+    path: "{{ bbraft_node_server_tls_ca_path }}"
+    follow: false
+    get_checksum: false
+  register: bbraft_node_server_tls_ca_installed
+  when:
+    - bbraft_node_server_tls_ca_enabled | bool
+    - not ansible_check_mode
+
+- name: The installed TLS CA bundle is the promised regular file with its owner and mode
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_server_tls_ca_installed.stat.exists
+      - bbraft_node_server_tls_ca_installed.stat.isreg
+      - not bbraft_node_server_tls_ca_installed.stat.islnk
+      - bbraft_node_server_tls_ca_installed.stat.mode == bbraft_node_server_tls_ca_mode
+      - bbraft_node_server_tls_ca_installed.stat.pw_name == bbraft_node_server_tls_ca_owner
+      - bbraft_node_server_tls_ca_installed.stat.gr_name == bbraft_node_server_tls_ca_group
+      - bbraft_node_server_tls_ca_installed.stat.size > 0
+      - bbraft_node_server_tls_ca_installed.stat.size <= 1048576
+    fail_msg: >-
+      {{ bbraft_node_server_tls_ca_path }} is missing, not a plain file, or has
+      the wrong owner, mode or size; bbraft-node reads exactly this path
+    quiet: true
+  when:
+    - bbraft_node_server_tls_ca_enabled | bool
+    - not ansible_check_mode
+
 - name: Write the hardened systemd unit
   ansible.builtin.template:
     src: bbraft-node.service.j2

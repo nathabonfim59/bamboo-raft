@@ -1,0 +1,17 @@
+[Unit]
+Description=bamboo-raft guest desktop video stream (H.264 over WebSocket, 127.0.0.1:6082)
+# Not enabled: bbraft-desktop.service wants it, so it starts with the desktop
+# and BindsTo stops it with the desktop. It listens on guest loopback only;
+# the platform's edge authenticates the viewer. ffmpeg runs only while a
+# viewer is connected (and a grace period after), in this unit's cgroup.
+BindsTo=bbraft-desktop.service
+After=bbraft-desktop.service
+
+[Service]
+Type=simple
+User=user
+Group=user
+Environment=DISPLAY=:0
+ExecStart=/usr/local/bin/bbraft-guest desktop stream
+Restart=on-failure
+RestartSec=1

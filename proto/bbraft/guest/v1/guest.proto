@@ -142,12 +142,160 @@ service Guest {
   // key that is not one valid public key line (no options, no newlines).
   // UNAVAILABLE while the guest's host key does not exist yet.
   rpc AddSSHKey(AddSSHKeyRequest) returns (AddSSHKeyResponse);
+
+  // --- Phase 3 ---------------------------------------------------------------
+
+  // OpenPort relays one TCP connection to a port on the guest's loopback
+  // (nodev1.Node.OpenPort with localhost=true). Frames and limits are
+  // nodev1's: the first node frame is `open` (its sandbox_id and localhost
+  // are ignored), the guest answers `opened` once connected, then `data`
+  // both ways (1..65536 bytes each, larger is INVALID_ARGUMENT) and the
+  // node's `close_write` half-closes toward the target; the target's EOF
+  // ends the RPC with OK after the last data. The guest dials 127.0.0.1,
+  // then ::1, and nothing else. INVALID_ARGUMENT port 0 or above 65535 or
+  // bad frame order; UNAVAILABLE refused or reset; DEADLINE_EXCEEDED the
+  // connect took more than 10 s.
+  rpc OpenPort(stream bbraft.node.v1.PortFrame) returns (stream bbraft.node.v1.PortFrame);
+
+  // Calls is the reverse channel for in-VM tools: the NODE opens it (the
+  // node stays the only vsock client) and keeps one open per READY guest;
+  // the guest sends one nodev1.GuestCall per request a local tool made
+  // (over the guest agent's unix socket), and the node answers each with
+  // one nodev1.GuestCallResult with the same call_id (chosen by the guest,
+  // unique per stream). The guest leaves sandbox_id empty; the node
+  // overwrites it in any case. A result with a nonzero code is a call the
+  // node could not deliver or that failed before the server answered (see
+  // nodev1.Node.GuestCalls). When the stream ends, the guest fails its
+  // calls in flight with UNAVAILABLE and waits for the node to open a new
+  // one; the guest never re-sends a call.
+  rpc Calls(stream bbraft.node.v1.GuestCallResult) returns (stream bbraft.node.v1.GuestCall);
+
+  // EnsureDesktop starts the desktop service (Xvfb, window manager, VNC on
+  // loopback, noVNC) if it is not running and returns at once, with
+  // nodev1.Node.EnsureDesktop's meaning: ready=false while starting, then
+  // ready=true with the noVNC port on guest loopback. UNIMPLEMENTED when the
+  // image has no desktop.
+  // view and chrome_profile_dir as in nodev1.EnsureDesktopRequest (same
+  // rules, same INVALID_ARGUMENT). A guest agent that predates them ignores
+  // both fields and starts the full desktop; the node only sends BROWSER to a
+  // guest whose PingResponse.desktop_views is true (an old guest would
+  // silently start the full desktop for a BROWSER request).
+  rpc EnsureDesktop(EnsureDesktopRequest) returns (bbraft.node.v1.Desktop);
+
+  // --- Phase 4 ---------------------------------------------------------------
+  //
+  // A guest agent that predates these answers UNIMPLEMENTED, which the node
+  // passes on. Command output needs nothing new here: the node journals
+  // Exec's frames and follows AttachProcess.
+
+  // ApplyEnvironment is nodev1.Node.ApplyEnvironment without its ingress
+  // part, which is the node's: the node never sends revision 0 and answers
+  // such a request itself. The rest holds here: full replacement, the rules
+  // per revision, what a scrub removes, the limits, the skipped paths. The
+  // guest keeps the set in its unswapped tmpfs, never on the disk, and finds
+  // it there again when bbraft-guest restarts. Exec and StartProcess merge it
+  // below the env of their request.
+  rpc ApplyEnvironment(ApplyEnvironmentRequest) returns (bbraft.node.v1.ApplyEnvironmentResponse);
+
+  // ListProcesses is nodev1.Node.ListProcesses. The guest leaves command_id
+  // empty; the node overwrites it in any case.
+  rpc ListProcesses(ListProcessesRequest) returns (bbraft.node.v1.ProcessList);
+
+  // Stats samples this VM for nodev1.Node.SandboxStats. The guest leaves
+  // sandbox_id and every command_id empty; the node overwrites them in any
+  // case and may replace values it measures itself.
+  rpc Stats(StatsRequest) returns (bbraft.node.v1.SandboxSample);
+
+  // --- Phase 5 ---------------------------------------------------------------
+  //
+  // A guest agent that predates these answers UNIMPLEMENTED: the node then
+  // keeps no RAM (nodev1.VM.memory_refused "guest") or answers AssignVM with
+  // UNIMPLEMENTED.
+
+  // PrepareSuspend readies the guest for a memory snapshot, in this order:
+  // it freezes the cgroup that holds every command and service of the user
+  // (nothing of the user runs from then on), syncs, drops the page cache when
+  // asked, and freezes the file systems as Freeze does. It returns a lease
+  // token like Freeze, and reports whether the guest uses KVM itself (the
+  // node then keeps no RAM). Thaw with the token undoes all of it, the cgroup
+  // included; so does the guest's watchdog when the lease expires. The lease
+  // runs on the guest's monotonic clock, which does not count a pause of the
+  // VM, so a suspended guest thaws only through Resumed or Thaw. Idempotent
+  // as Freeze: while prepared, it returns the existing lease unchanged.
+  // INVALID_ARGUMENT lease_ms above the guest's maximum lease.
+  // FAILED_PRECONDITION while a Freeze lease is live; likewise Freeze while a
+  // PrepareSuspend lease is live (each is undone only by its own Thaw).
+  rpc PrepareSuspend(PrepareSuspendRequest) returns (PrepareSuspendResponse);
+
+  // Resumed finishes a memory resume, before the node reports the VM READY,
+  // in this order: it sets the wall clock, adds random_seed to the kernel's
+  // pool and forces a reseed, moves the network to its new address and MAC
+  // and closes the sockets bound to the old address (never loopback ones),
+  // sets the hostname, and then thaws what PrepareSuspend froze. Nothing of
+  // the user runs before it returns. FAILED_PRECONDITION for a lease_token
+  // that is not the current preparation (as Thaw); INVALID_ARGUMENT for a
+  // random_seed that is not 32 bytes, a bad address or hostname.
+  rpc Resumed(ResumedRequest) returns (ResumedResponse);
+
+  // SetHostname sets the guest's hostname (nodev1.Node.AssignVM): the
+  // running system's and the one systemd reports. Idempotent.
+  // INVALID_ARGUMENT for a bad hostname.
+  rpc SetHostname(SetHostnameRequest) returns (SetHostnameResponse);
+
+  // --- Phase 7 ---------------------------------------------------------------
+  //
+  // A guest agent that predates these answers UNIMPLEMENTED, which the node
+  // passes on, and ignores ApplyEnvironmentRequest.wipe_creator_logins,
+  // which the node detects by nodev1.ApplyEnvironmentResponse.wiped (the
+  // guest sets it when it wiped). The wipe itself is described at
+  // nodev1.Node.ApplyEnvironment, except the VM env the node keeps, which
+  // the node forgets itself.
+
+  // SearchFiles is nodev1.Node.SearchFiles, run by the credential-dropped
+  // file helper as the sandbox user: limits, walk order, the walk guard,
+  // errors and truncation as there.
+  rpc SearchFiles(SearchFilesRequest) returns (bbraft.node.v1.SearchFilesResponse);
+
+  // FindInFiles is nodev1.Node.FindInFiles, as SearchFiles.
+  rpc FindInFiles(FindInFilesRequest) returns (bbraft.node.v1.FindInFilesResponse);
+
+  // ReplaceInFiles is nodev1.Node.ReplaceInFiles, as SearchFiles.
+  rpc ReplaceInFiles(ReplaceInFilesRequest) returns (bbraft.node.v1.ReplaceInFilesResponse);
+
+  // RemoveSSHKeys is nodev1.Node.RemoveSSHKeys.
+  rpc RemoveSSHKeys(RemoveSSHKeysRequest) returns (bbraft.node.v1.RemoveSSHKeysResponse);
+}
+
+// Inspector is served by bbraft-guest in inspector mode only, as PID 1 of an
+// inspector's initramfs (nodev1.Node "The inspector"), with Guest.Ping for
+// readiness; every other Guest RPC is UNIMPLEMENTED there, and Inspector is
+// UNIMPLEMENTED in a sandbox. The agent mounts the base image (the first
+// disk) and the snapshot (the second) read-only, without journal replay,
+// setuid, devices or exec, and serves both nodev1 halves without the
+// inspector id: one guest is one inspector. Errors and their InspectError
+// details are nodev1's; the node passes them on unchanged, after checking
+// every path, size and link target as nodev1 says.
+service Inspector {
+  // Tree is nodev1.Node.InspectTree. The guest leaves InspectEntry.system
+  // false; the node sets it.
+  rpc Tree(TreeRequest) returns (stream bbraft.node.v1.InspectTreeResponse);
+
+  // Read is nodev1.Node.InspectRead.
+  rpc Read(ReadRequest) returns (stream bbraft.node.v1.InspectReadResponse);
 }
 
 message PingRequest {}
 
 message PingResponse {
   string version = 1;  // bbraft-guest build version
+  // Phase 3: the TCP port of the guest agent's health listener on the
+  // guest's address, which the node's health probe connects to; 0 = none.
+  uint32 health_port = 2;
+  // Phase 4: the environment revision in force (ApplyEnvironment); 0 if none.
+  // It lets a restarted node report nodev1.VM.environment_revision.
+  uint64 environment_revision = 3;
+  // Phase 6: EnsureDesktopRequest.view and chrome_profile_dir are honoured.
+  bool desktop_views = 4;
 }
 
 message ExecRequest {
@@ -288,4 +436,109 @@ message AddSSHKeyRequest {
 message AddSSHKeyResponse {
   string user = 1;      // "user"
   string host_key = 2;  // the guest's ed25519 host public key, OpenSSH format
+}
+
+// --- Phase 3 messages ---------------------------------------------------------
+
+message EnsureDesktopRequest {
+  bbraft.node.v1.DesktopView view = 1;
+  string chrome_profile_dir = 2;
+}
+
+// --- Phase 4 messages ---------------------------------------------------------
+
+message ApplyEnvironmentRequest {
+  uint64 revision = 1;  // >= 1
+  map<string, string> env = 2;
+  repeated bbraft.node.v1.SecretFile files = 3;
+  bool scrub = 4;
+  repeated string scrub_paths = 5;
+  bool git_credentials = 6;
+  // Phase 7: nodev1.ApplyEnvironmentRequest.wipe_creator_logins.
+  bool wipe_creator_logins = 7;
+}
+
+message ListProcessesRequest {
+  uint32 limit = 1;  // 0: 500; at most 500 (INVALID_ARGUMENT above)
+}
+
+message StatsRequest {}
+
+// --- Phase 5 messages ---------------------------------------------------------
+
+message PrepareSuspendRequest {
+  uint32 lease_ms = 1;     // as FreezeRequest.lease_ms
+  bool drop_caches = 2;    // drop the page cache before the file system freeze
+}
+
+message PrepareSuspendResponse {
+  // As FreezeResponse; Thaw and Resumed take the token.
+  string lease_token = 1;
+  int64 lease_expires_at_unix_ms = 2;
+  uint64 lease_remaining_ms = 3;
+  // A process of the guest has /dev/kvm open.
+  bool kvm_in_use = 4;
+}
+
+message ResumedRequest {
+  string lease_token = 1;
+  // The node's wall clock when it sent the request.
+  int64 now_unix_ns = 2;
+  // 32 fresh random bytes from the node.
+  bytes random_seed = 3 [debug_redact = true];
+  // Unset: the address stays (user-mode networking).
+  GuestNetwork network = 4;
+  string hostname = 5;  // empty: unchanged
+}
+
+// GuestNetwork is the guest's address in tap networking.
+message GuestNetwork {
+  string address = 1;  // with its prefix length, e.g. "10.0.0.5/24"
+  string gateway = 2;
+  string mac = 3;      // e.g. "52:54:00:0a:00:05"
+  repeated string resolvers = 4;
+}
+
+message ResumedResponse {
+  // The environment revision in force, as PingResponse.environment_revision.
+  uint64 environment_revision = 1;
+}
+
+message SetHostnameRequest {
+  string hostname = 1;
+}
+
+message SetHostnameResponse {}
+
+// --- Phase 7 messages ---------------------------------------------------------
+
+message SearchFilesRequest {
+  string path = 1;  // empty: the home directory
+  string pattern = 2;
+}
+
+message FindInFilesRequest {
+  string path = 1;  // empty: the home directory
+  string pattern = 2;
+  bool regex = 3;
+}
+
+message ReplaceInFilesRequest {
+  repeated string paths = 1;
+  string pattern = 2;
+  string new_value = 3;
+}
+
+message RemoveSSHKeysRequest {
+  repeated string fingerprints = 1;
+}
+
+message TreeRequest {
+  uint32 max_entries = 1;  // as nodev1.InspectTreeRequest; the node sends it resolved (never 0)
+}
+
+message ReadRequest {
+  string path = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
 }

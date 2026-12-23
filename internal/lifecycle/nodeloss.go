@@ -6,8 +6,8 @@ package lifecycle
 //
 //   - a ready-ish sandbox with a completed generation is re-placed on another
 //     node, and the cross-node resume job restores that generation there;
-//   - a ready-ish sandbox with nothing to restore from becomes error
-//     node_lost;
+//   - a ready-ish sandbox with nothing to restore from is archived with
+//     reason node_lost: its disk on the node is the only copy and is kept;
 //   - an archived sandbox whose disk is on the node, and a stop in flight on
 //     it, keep only their last generation in the store (none: left as is).
 //
@@ -19,8 +19,9 @@ package lifecycle
 // still answers a live Info is never lost. Every decision is taken under the
 // sandbox guard, so no snapshot, stop or resume call is in flight for the
 // sandbox, and committed by a store transaction that rechecks the row and the
-// node. The copy on the lost node is recorded as an eviction, which VM
-// reconciliation deletes first when the node returns.
+// node. A copy the object store replaces is recorded as an eviction, which VM
+// reconciliation deletes first when the node returns. A kept one is not: if its
+// VM still runs then, VM reconciliation stops it.
 
 import (
 	"context"
@@ -40,13 +41,22 @@ const nodeLostProbeTimeout = 3 * time.Second
 // object store it does nothing: nothing can continue elsewhere, and the
 // node's disk is the only copy of every sandbox on it.
 func (w *Worker) reapLostNodes(ctx context.Context) {
-	if w.objectStore == nil || w.nodeLostAfter <= 0 || time.Since(w.started) < w.nodeLostAfter {
+	if w.nodeLostAfter <= 0 || time.Since(w.started) < w.nodeLostAfter {
 		return
 	}
 	cutoff := time.Now().Add(-w.nodeLostAfter)
 	nodes, err := w.store.LostNodes(ctx, cutoff)
 	if err != nil {
 		w.log.Warn("lost node scan failed", "reason", classify(err))
+		return
+	}
+	// A lost node's warm pool VMs are disposable and need no object store:
+	// their rows go and the reservations with them. A node that comes back has
+	// them deleted by VM reconciliation.
+	for _, nodeID := range nodes {
+		w.dropPoolVMs(ctx, nodeID, "node lost")
+	}
+	if w.objectStore == nil {
 		return
 	}
 	for _, nodeID := range nodes {
@@ -71,6 +81,18 @@ func (w *Worker) reapLostNodes(ctx context.Context) {
 			}
 			w.reapLostSandbox(ctx, nodeID, cutoff, sbx)
 		}
+	}
+}
+
+// dropPoolVMs drops a node's warm pool rows and their reservations; why
+// names the cause in the log.
+func (w *Worker) dropPoolVMs(ctx context.Context, nodeID, why string) {
+	n, err := w.store.DropNodePoolVMs(ctx, nodeID)
+	switch {
+	case err != nil:
+		w.log.Warn("pool rows of a node not dropped", "node", nodeID, "cause", why, "reason", classify(err))
+	case n > 0:
+		w.log.Info("pool rows of a node dropped", "node", nodeID, "cause", why, "rows", n)
 	}
 }
 
@@ -108,6 +130,11 @@ func (w *Worker) reapLostSandbox(ctx context.Context, nodeID string, cutoff time
 	)
 	if sbx.SnapshotsEnabled && sbx.DataExpiredAt == nil {
 		gen, hasGen, err = w.store.LatestGeneration(ctx, sbx.OwnerID, sbx.ID)
+		if errors.Is(err, db.ErrNewestSnapshotDeleted) {
+			// Nothing to move from: it waits for its node like a
+			// sandbox without a generation.
+			hasGen, err = false, nil
+		}
 		if err != nil {
 			w.log.Warn("lost node generation read failed", "sandbox", sbx.ID, "reason", classify(err))
 			return
@@ -116,25 +143,49 @@ func (w *Worker) reapLostSandbox(ctx context.Context, nodeID string, cutoff time
 	p := db.NodeLossParams{
 		Owner: sbx.OwnerID, SandboxID: sbx.ID, LostNode: nodeID, LostBefore: cutoff, Version: sbx.Version,
 	}
+	if sbx.KeptDiskUnsaved {
+		// The disk on the lost node holds writes no generation has: the
+		// sandbox waits for that node like one without a generation.
+		hasGen = false
+	}
 	onNode := derefNode(sbx.NodeID) == nodeID
+	// The VM on the lost node is gone with its agent processes: whatever
+	// happens to the sandbox below, the runs of that boot (read before the
+	// sandbox can boot elsewhere) are interrupted like at a stop.
+	lostBoot, bootKnown := w.agentBootBefore(ctx, sbx.OwnerID, sbx.ID)
+	lostAgents := func() {
+		if bootKnown {
+			w.agentsStopped(ctx, sbx.OwnerID, sbx.ID, lostBoot, false)
+		}
+	}
 	switch {
 	case readyState(sbx.State) && onNode && hasGen:
-		w.moveLostSandbox(ctx, opCtx, sbx, gen, p)
+		if w.moveLostSandbox(ctx, opCtx, sbx, gen, p) {
+			lostAgents()
+		}
 	case readyState(sbx.State) && onNode:
 		_, err = w.store.FailLostSandbox(ctx, p)
-		w.lostOutcome(sbx, nodeID, "sandbox of a lost node failed: nothing to restore it from", err)
+		if err == nil {
+			lostAgents()
+		}
+		w.lostOutcome(sbx, nodeID, "sandbox of a lost node archived; only that node has its disk", err)
 	case sbx.State == db.StateArchiving && onNode && hasGen:
 		_, _, err = w.store.FinishLostStop(ctx, p)
+		if err == nil {
+			lostAgents()
+		}
 		w.lostOutcome(sbx, nodeID, "stop on a lost node finished from the last generation", err)
 	case sbx.State == db.StateArchived && derefNode(sbx.DiskNodeID) == nodeID && hasGen:
 		_, err = w.store.EvictLostDisk(ctx, p)
 		w.lostOutcome(sbx, nodeID, "disk on a lost node given up; the sandbox resumes from its last generation", err)
 	case sbx.State == db.StateArchiving && onNode,
 		sbx.State == db.StateArchived && derefNode(sbx.DiskNodeID) == nodeID:
-		// No generation: the lost node's disk is the only copy, so the
-		// sandbox waits for that node.
+		// No generation, or none with the disk's last writes: the lost
+		// node's disk is the only copy, so the sandbox waits for that node.
+		// Its VM is gone meanwhile: its running runs end like at a stop.
+		lostAgents()
 		if w.lostWarned.mark(sbx.ID, nodeID) {
-			w.log.Warn("sandbox on a lost node has no generation; it waits for the node", "sandbox", sbx.ID, "node", nodeID)
+			w.log.Warn("sandbox on a lost node has no generation of its disk; it waits for the node", "sandbox", sbx.ID, "node", nodeID)
 		}
 	}
 }
@@ -143,30 +194,37 @@ func (w *Worker) reapLostSandbox(ctx context.Context, nodeID string, cutoff time
 // node holding an evicted copy; the generation's image, a usable object
 // store, a disk never smaller than the generation's) and commits the move on
 // the first candidate that still has room. No candidate leaves the sandbox
-// for a later round.
-func (w *Worker) moveLostSandbox(ctx, opCtx context.Context, sbx db.Sandbox, gen db.Generation, p db.NodeLossParams) {
+// for a later round. It reports whether the sandbox moved.
+func (w *Worker) moveLostSandbox(ctx, opCtx context.Context, sbx db.Sandbox, gen db.Generation, p db.NodeLossParams) bool {
 	if w.placer == nil {
 		if w.lostWarned.mark(sbx.ID, p.LostNode) {
 			w.log.Warn("sandbox on a lost node cannot move: no placer configured", "sandbox", sbx.ID, "node", p.LostNode)
 		}
-		return
+		return false
 	}
 	exclude, err := w.store.OpenEvictionNodes(ctx, sbx.OwnerID, sbx.ID)
 	if err != nil {
 		w.log.Warn("lost node eviction read failed", "sandbox", sbx.ID, "reason", classify(err))
-		return
+		return false
 	}
 	reserve := sbx.Desired
 	reserve.DiskGiB = max(reserve.DiskGiB, db.DiskGiBFor(gen.DiskBytes))
+	needs, err := w.store.StartNeedsEnvironment(ctx, db.StartRequest{Owner: sbx.OwnerID, SandboxID: sbx.ID, GenerationID: &gen.ID})
+	if err != nil {
+		w.log.Warn("lost node environment read failed", "sandbox", sbx.ID, "reason", classify(err))
+		return false
+	}
 	cands, err := w.placer.Place(opCtx, scheduler.PlaceRequest{
 		Reserve:         reserve,
 		Image:           gen.Image,
 		Exclude:         append(exclude, p.LostNode),
 		NeedObjectStore: true,
+		NeedEnvironment: needs,
+		Manifest:        gen.ManifestKey,
 	})
 	if err != nil {
 		w.noMoveTarget(sbx, p.LostNode, err)
-		return
+		return false
 	}
 	for _, c := range cands {
 		_, _, err := w.store.MoveLostSandbox(ctx, p, db.NodeLossMove{
@@ -176,15 +234,16 @@ func (w *Worker) moveLostSandbox(ctx, opCtx context.Context, sbx db.Sandbox, gen
 		case err == nil:
 			w.lostWarned.forget(sbx.ID)
 			w.log.Info("sandbox of a lost node moved", "sandbox", sbx.ID, "from", p.LostNode, "to", c.Node.ID)
-			return
+			return true
 		case errors.Is(err, db.ErrNoCapacity), errors.Is(err, db.ErrNodeUnavailable):
 			continue // the candidate filled up or vanished
 		default:
 			w.lostOutcome(sbx, p.LostNode, "", err)
-			return
+			return false
 		}
 	}
 	w.noMoveTarget(sbx, p.LostNode, scheduler.ErrNoCapacity)
+	return false
 }
 
 // noMoveTarget logs once per sandbox that no node can take it now.

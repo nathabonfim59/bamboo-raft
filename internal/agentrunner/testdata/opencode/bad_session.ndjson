@@ -1,0 +1,4 @@
+# hand-written: a session id that looks like a flag is not taken as the session.
+{"type":"step_start","sessionID":"--evil-flag","part":{"id":"prt_s","messageID":"msg_h10","type":"step-start"}}
+{"type":"text","sessionID":"--evil-flag","part":{"id":"prt_t","messageID":"msg_h10","type":"text","text":"Hi"}}
+{"type":"step_finish","sessionID":"--evil-flag","part":{"id":"prt_f","messageID":"msg_h10","type":"step-finish","reason":"stop"}}

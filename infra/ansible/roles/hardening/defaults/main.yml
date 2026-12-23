@@ -8,6 +8,17 @@ hardening_trusted_interfaces: [tailscale0]
 # VM bridges whose IPv4 traffic may be forwarded; the node's tables enforce isolation.
 hardening_vm_bridge_interfaces: []
 
+# Guest-facing ports on a VM bridge's gateway address, for services the node
+# itself runs for guests (the AI proxy relay, -node.aiproxy-port). The input
+# chain drops everything not listed, and an accept in the node's own table
+# does not override that drop. Each entry renders exactly one accept:
+#   iifname <interface> ip daddr <address> tcp dport <port>
+# with interface the bridge (bbraft_node_network_bridge), address its gateway
+# (bbraft_node_network_gateway) and port the forward port
+# (bbraft_node_aiproxy_port); set it when bbraft_node_aiproxy_forward is set.
+# Example: [{interface: bbraft0, address: 10.42.0.1, port: 8480}]
+hardening_vm_forward_ports: []
+
 # Tailscale's WireGuard port, open on every interface so peers can connect
 # directly instead of through a relay. Empty list closes it (relay only).
 hardening_open_udp_ports: [41641]

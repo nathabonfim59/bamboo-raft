@@ -55,6 +55,7 @@ type resumeCommandOptions struct {
 	ttl            int
 	ttlSet         bool
 	noAutoStop     bool
+	fromDisk       bool
 }
 
 // newResumeCommand builds `bbraft resume ID [flags]`.
@@ -83,16 +84,22 @@ func newResumeCommand(a *App) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			if opts.fromDisk {
+				if err := a.eraseMemoryForDisk(ctx, client, args[0]); err != nil {
+					return err
+				}
+			}
 			return a.resumeSandbox(ctx, client, args[0], opts.noWait, request)
 		}),
 	}
 	cmd.Flags().BoolVar(&opts.noWait, "no-wait", false, "return when the resume is accepted, without waiting for ready")
 	cmd.Flags().BoolVar(&opts.failFast, "fail-fast", false, "resume only if a machine is ready now")
 	cmd.Flags().StringVar(&opts.machineType, "type", "", "machine size: small, default, large or xlarge")
-	cmd.Flags().StringVar(&opts.environment, "environment", "", "sandbox environment name")
-	cmd.Flags().BoolVar(&opts.noEnv, "no-env", false, "resume without account secrets")
+	cmd.Flags().StringVar(&opts.environment, "environment", "", "move to this environment, at its latest version (default: keep the sandbox's version)")
+	cmd.Flags().BoolVar(&opts.noEnv, "no-env", false, "remove the environment and scrub the disk; it cannot be undone and wins over --environment")
 	cmd.Flags().StringArrayVarP(&opts.env, "env", "e", nil, "per-sandbox environment variable KEY=VALUE (repeatable; replaces the current set)")
 	cmd.Flags().IntVar(&opts.ttl, "ttl", 0, "seconds until auto-stop after the resume (1 to 2592000)")
+	cmd.Flags().BoolVar(&opts.fromDisk, "from-disk", false, "erase the sandbox's memory snapshot first, so it boots from its disk")
 	cmd.Flags().BoolVar(&opts.noAutoStop, "no-auto-stop", false, "turn auto-stop off")
 	return cmd
 }
@@ -101,6 +108,9 @@ func newResumeCommand(a *App) *cobra.Command {
 // members stay omitted; an explicit --no-auto-stop sends ttlSeconds null.
 func (o resumeCommandOptions) request() (api.ResumeSandboxRequest, error) {
 	var request api.ResumeSandboxRequest
+	if o.noEnv && o.environmentSet {
+		return request, errors.New("--no-env and --environment cannot be used together")
+	}
 	if o.ttlSet && o.noAutoStop {
 		return request, errors.New("--ttl and --no-auto-stop cannot be used together")
 	}
@@ -153,7 +163,15 @@ func (o resumeCommandOptions) request() (api.ResumeSandboxRequest, error) {
 // resumeSandbox accepts one resume and, unless noWait is set, waits for ready
 // and proves the sandbox can run a command.
 func (a *App) resumeSandbox(ctx context.Context, client APIClient, id string, noWait bool, request api.ResumeSandboxRequest) error {
-	response, err := client.ResumeSandbox(ctx, id, request)
+	// One wait context from before the first request: the repeats of a busy
+	// request, the state polling and the probe all share it, so a whole
+	// resume never takes longer than Options.WaitTimeout. no_ready_machine and
+	// every other refusal come back at the first try.
+	waitCtx, cancel := a.waitContext(ctx)
+	defer cancel()
+	response, err := retryWhenBusy(waitCtx, a.opts.BusyRetryUnit, func(c context.Context) (api.SandboxActionResponse, error) {
+		return client.ResumeSandbox(c, id, request)
+	})
 	if err != nil {
 		return err
 	}
@@ -178,9 +196,6 @@ func (a *App) resumeSandbox(ctx context.Context, client APIClient, id string, no
 		}
 		return a.out.Humanf("resuming %s", id)
 	}
-
-	waitCtx, cancel := a.waitContext(ctx)
-	defer cancel()
 
 	var first *api.Sandbox
 	if response.Sandbox != nil {

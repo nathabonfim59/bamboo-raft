@@ -14,6 +14,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/lifecycle"
@@ -131,23 +132,7 @@ func TestStoppedRetentionDeletesAfterExpiry(t *testing.T) {
 	if r := e.nodeReserved(t, "node-a"); r.VCPUs != 0 || r.MemoryMiB != 0 || r.DiskGiB != desired.DiskGiB {
 		t.Fatalf("node before delete job ran: %+v", r)
 	}
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var completed int
-		if err := e.store.Pool().QueryRow(t.Context(), `
-			SELECT count(*) FROM deletion_operations WHERE target_id = $1 AND status = 'completed'`,
-			res.Sandbox.ID).Scan(&completed); err != nil {
-			t.Fatal(err)
-		}
-		if completed == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("retention deletion did not complete")
-		}
-		_, _ = retention.ProcessNext(t.Context())
-		time.Sleep(5 * time.Millisecond)
-	}
+	retentionFinishDeletion(t, e, retention, own, op.ID)
 	// Compute was released once at the stop, the disk exactly once here.
 	// Inventory reconciliation may also clean the deleted sandbox's VM
 	// idempotently, so at least one DeleteVM for this sandbox ran and the
@@ -217,28 +202,37 @@ func TestStoppedRetentionDisabledAndFreshStops(t *testing.T) {
 		t.Fatalf("node after retention acceptance: %+v, want both disks", r)
 	}
 	// Complete the pending deletion so the test leaves no queued work.
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var completed int
-		if err := e.store.Pool().QueryRow(t.Context(), `
-			SELECT count(*) FROM deletion_operations WHERE target_id = $1 AND status = 'completed'`,
-			res.Sandbox.ID).Scan(&completed); err != nil {
-			t.Fatal(err)
-		}
-		if completed == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("retention deletion did not complete")
-		}
-		_, _ = def.ProcessNext(t.Context())
-		time.Sleep(5 * time.Millisecond)
-	}
+	retentionFinishDeletion(t, e, def, own, mustActiveOp(t, e, own, res.Sandbox.ID).ID)
 	if r := e.nodeReserved(t, "node-a"); r.VCPUs != 0 || r.MemoryMiB != 0 || r.DiskGiB != stopped.Desired.DiskGiB {
 		t.Fatalf("node after completed deletion: %+v, want only the fresh disk", r)
 	}
 }
 
+// retentionFinishDeletion runs the queued jobs (the delete job runs the node
+// step once) and then the deletion loop's steps until the operation is
+// completed (lifeRunDeletion), and checks that it was released on the way:
+// the steps the loop owns (output, records, and here without an object store
+// snapshots and caches) all proved, not only the job.
+func retentionFinishDeletion(t *testing.T, e *lifecycleEnv, w *lifecycle.Worker, owner uuid.UUID, opID string) db.DeletionOperation {
+	t.Helper()
+	for range 20 {
+		if !mustProcess(t, w) {
+			break
+		}
+	}
+	op := lifeRunDeletion(t, e, w, owner, opID)
+	if op.ReleasedAt == nil {
+		t.Fatalf("completed deletion without its release: %+v", op)
+	}
+	return op
+}
+
+// TestRetentionDeletionRetriesAfterExhaustedDelete: the node of a retention
+// deletion is down. The delete job runs the node step once and ends (it
+// never retries since the deletion steps: the deletion loop owns the retry);
+// the step stays open and the retained disk stays reserved. Once the node
+// answers, the loop retries the step: the deletion is released and completed
+// and the disk is released exactly once.
 func TestRetentionDeletionRetriesAfterExhaustedDelete(t *testing.T) {
 	e := newLifecycleEnv(t)
 	e.registerNode(t, "node-a", db.Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: 20})
@@ -259,43 +253,30 @@ func TestRetentionDeletionRetriesAfterExhaustedDelete(t *testing.T) {
 		return n.Node.DeleteVM(ctx, req)
 	})
 	retention.ReapOnce(t.Context())
-	if _, err := e.store.Pool().Exec(t.Context(), `
-		UPDATE jobs SET max_attempts = 1 WHERE kind = 'sandbox.delete' AND sandbox_id = $1`,
-		res.Sandbox.ID); err != nil {
-		t.Fatal(err)
-	}
+	op := mustActiveOp(t, e, own, res.Sandbox.ID)
 	if !mustProcess(t, retention) {
 		t.Fatal("delete job not claimed")
 	}
-	if state := e.jobStateFor(t, db.JobDeleteVM, res.Sandbox.ID); state != db.JobFailed {
-		t.Fatalf("delete job after exhaustion: %s", state)
+	if state := e.jobStateFor(t, db.JobDeleteVM, res.Sandbox.ID); state != db.JobDone {
+		t.Fatalf("delete job after the node's refusal: %s, want done (the loop retries)", state)
 	}
-	// The retained disk is still reserved: cleanup is unconfirmed.
+	// The node step stays open, and the retained disk is still reserved:
+	// cleanup is unconfirmed.
+	if st := delrunStep(t, e, own, op.ID, db.StepNode); st.Done {
+		t.Fatalf("node step done while the node is down: %+v", st)
+	}
+	if got, err := e.store.DeletionOperation(t.Context(), own, op.ID); err != nil || got.ReleasedAt != nil {
+		t.Fatalf("deletion released while the node is down: %+v %v", got, err)
+	}
 	if r := e.nodeReserved(t, "node-a"); r.DiskGiB == 0 {
 		t.Fatal("reservation released before confirmed cleanup")
 	}
 
-	// The reaper requeues the blocked deletion; once the node answers, it
-	// completes and releases the disk exactly once.
+	// Once the node answers, the loop's retry releases and completes the
+	// deletion and releases the disk exactly once.
 	blocked = false
-	retention.ReapOnce(t.Context())
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		var completed int
-		if err := e.store.Pool().QueryRow(t.Context(), `
-			SELECT count(*) FROM deletion_operations WHERE target_id = $1 AND status = 'completed'`,
-			res.Sandbox.ID).Scan(&completed); err != nil {
-			t.Fatal(err)
-		}
-		if completed == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("requeued retention deletion did not complete")
-		}
-		_, _ = retention.ProcessNext(t.Context())
-		time.Sleep(5 * time.Millisecond)
-	}
+	delrunDue(t, e, op.ID)
+	retentionFinishDeletion(t, e, retention, own, op.ID)
 	if r := e.nodeReserved(t, "node-a"); r != (db.Resources{}) {
 		t.Fatalf("node after deletion retry: %+v", r)
 	}

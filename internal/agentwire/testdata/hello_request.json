@@ -1,0 +1,22 @@
+{
+  "bootId": "boot-0192f5a0-7c1e",
+  "version": "0.6.0",
+  "port": 7999,
+  "token": "bbraft_runner_0123456789abcdefghijklmnop",
+  "harnesses": [
+    {"provider": "claude", "installed": true, "version": "2.1.0", "localLogin": false},
+    {"provider": "codex", "installed": false, "localLogin": true}
+  ],
+  "conversations": [
+    {
+      "id": "0192f5a0-7c1e-7a3b-9d4e-1b2c3d4e5f61",
+      "createdAt": "2026-12-17T09:00:00Z",
+      "lastPromptAt": "2026-12-17T10:00:00Z",
+      "prompts": 3,
+      "lastHarness": "claude",
+      "lastModel": "claude-opus-5-5",
+      "lastPromptPreview": "Fix the failing test in the web repository."
+    }
+  ],
+  "outbox": {"firstSeq": 41, "lastSeq": 57}
+}

@@ -34,20 +34,40 @@ ChallengeResponseAuthentication no
 AuthenticationMethods publickey
 PermitRootLogin no
 AllowUsers user
-AuthorizedKeysFile .ssh/authorized_keys
+
+# The keys are those of ~/.ssh/authorized_keys. sshd reads them through this
+# command, which prints the file's lines and puts options in front of a line
+# that has no command= of its own:
+#   command="bbraft-guest session ...",environment="SHLVL=1"
+# So such a session goes through the wrapper, which adds the sandbox environment
+# (/run/bbraft/env) and then becomes the user's login shell, with the client's
+# command if there is one. -sftp is the Subsystem command below. A key or a
+# certificate with a command of its own keeps it, where a ForceCommand here
+# would replace it, and starts as without all this. AuthorizedKeysFile has to be
+# none: sshd takes the file's own lines first.
+AuthorizedKeysFile none
+AuthorizedKeysCommand /usr/local/bin/bbraft-guest authorized-keys -home %h -type %t -key %k -- /usr/local/bin/bbraft-guest session -sftp /usr/lib/openssh/sftp-server
+AuthorizedKeysCommandUser user
 StrictModes yes
 UsePAM yes
 LoginGraceTime 30
 MaxAuthTries 6
 
-# Nothing in the sandbox needs agent/X11/TUN forwarding; SFTP and SCP do
-# need the sftp subsystem.
+# TCP forwarding is for `bbraft forward`: local and remote forwards, with
+# remote (-R) listens restricted to guest loopback. Agent, stream-local,
+# TUN and X11 forwarding stay off; SFTP and SCP need the sftp subsystem.
 AllowAgentForwarding no
-AllowTcpForwarding no
+AllowTcpForwarding yes
+GatewayPorts no
+PermitListen 127.0.0.1:* localhost:*
+PermitOpen any
 AllowStreamLocalForwarding no
 PermitTunnel no
 X11Forwarding no
-PermitUserEnvironment no
+# sshd starts the wrapper with the user's shell: SHLVL=1 keeps bash from
+# reading ~/.bashrc for that outer shell too, and the wrapper removes it again.
+# No other name is let in from a key's environment= or ~/.ssh/environment.
+PermitUserEnvironment SHLVL
 
 PrintMotd no
 UseDNS no

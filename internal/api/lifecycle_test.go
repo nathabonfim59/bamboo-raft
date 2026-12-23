@@ -23,8 +23,37 @@ type lifecycleFakeStore struct {
 	stop    func(context.Context, uuid.UUID, string, bool) (db.StopOperation, db.Sandbox, db.Job, bool, error)
 	stopOp  func(context.Context, uuid.UUID, string, string) (db.StopOperation, error)
 
+	// The memory hooks; a nil one answers ErrNotFound.
+	suspend  func(context.Context, uuid.UUID, string, bool, db.MemorySettings) (db.StopOperation, db.Sandbox, db.Job, bool, error)
+	memory   func(context.Context, uuid.UUID, string) (db.SandboxMemory, error)
+	memErase func(context.Context, uuid.UUID, string) (db.SandboxMemory, error)
+
 	lastPatch db.PatchSandboxParams
 	lastStop  bool
+	// lastSuspend is the settings the last suspend passed.
+	lastSuspend db.MemorySettings
+}
+
+func (s *lifecycleFakeStore) AcceptSandboxSuspend(ctx context.Context, owner uuid.UUID, sandboxID string, force bool, mem db.MemorySettings) (db.StopOperation, db.Sandbox, db.Job, bool, error) {
+	s.lastStop, s.lastSuspend = force, mem
+	if s.suspend == nil {
+		return db.StopOperation{}, db.Sandbox{}, db.Job{}, false, db.ErrNotFound
+	}
+	return s.suspend(ctx, owner, sandboxID, force, mem)
+}
+
+func (s *lifecycleFakeStore) SandboxMemory(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SandboxMemory, error) {
+	if s.memory == nil {
+		return db.SandboxMemory{}, db.ErrNotFound
+	}
+	return s.memory(ctx, owner, sandboxID)
+}
+
+func (s *lifecycleFakeStore) EraseSandboxMemory(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SandboxMemory, error) {
+	if s.memErase == nil {
+		return db.SandboxMemory{}, db.ErrNotFound
+	}
+	return s.memErase(ctx, owner, sandboxID)
 }
 
 func (s *lifecycleFakeStore) Sandbox(ctx context.Context, owner uuid.UUID, id string) (db.Sandbox, error) {
@@ -312,6 +341,7 @@ func TestUpdateSandboxValidation(t *testing.T) {
 		{"subdomain uppercase", `{"subdomain":"Acme"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"subdomain double hyphen", `{"subdomain":"acme--staging"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"subdomain desktop suffix", `{"subdomain":"acme-desktop"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
+		{"subdomain browser suffix", `{"subdomain":"acme-browser"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"subdomain number suffix", `{"subdomain":"acme-12"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"subdomain too short", `{"subdomain":"ab"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"subdomain too long", `{"subdomain":"` + strings.Repeat("a", 41) + `"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
@@ -642,9 +672,9 @@ func TestResumeSandboxValidation(t *testing.T) {
 		{"env not string", `{"env":{"FOO":1}}`, http.StatusBadRequest, apierr.CodeInvalidEnv},
 		{"env null value", `{"env":{"FOO":null}}`, http.StatusBadRequest, apierr.CodeInvalidEnv},
 		{"env reserved", `{"env":{"ASCII_TOKEN":"x"}}`, http.StatusBadRequest, apierr.CodeInvalidEnv},
-		{"environment unknown", `{"environment":"customer"}`, http.StatusBadRequest, apierr.CodeUnknownEnvironment},
+		{"environment unknown", `{"environment":"no such name"}`, http.StatusBadRequest, apierr.CodeUnknownEnvironment},
 		{"environment null", `{"environment":null}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
-		{"noEnv true", `{"noEnv":true}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
+		{"noEnv null", `{"noEnv":null}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"noEnv not bool", `{"noEnv":1}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"ttl zero", `{"ttlSeconds":0}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
 		{"ttl string", `{"ttlSeconds":"infinite"}`, http.StatusBadRequest, apierr.CodeInvalidJSON},
@@ -726,6 +756,7 @@ func TestResumeSandboxFailures(t *testing.T) {
 		{"running with change", db.StateRunning, db.ErrInvalidState, `{"type":"large"}`, http.StatusConflict, apierr.CodeSandboxRunningStopFirst},
 		{"running with env", db.StateRunning, db.ErrInvalidState, `{"env":{"FOO":"bar"}}`, http.StatusConflict, apierr.CodeSandboxRunningStopFirst},
 		{"running with environment", db.StateRunning, db.ErrInvalidState, `{"environment":"base"}`, http.StatusConflict, apierr.CodeSandboxRunningStopFirst},
+		{"running with noEnv", db.StateRunning, db.ErrInvalidState, `{"noEnv":true}`, http.StatusConflict, apierr.CodeSandboxRunningStopFirst},
 		{"running without change", db.StateRunning, db.ErrInvalidState, `{}`, http.StatusConflict, apierr.CodeConflict},
 		{"conflict archived", db.StateArchived, db.ErrConflict, `{}`, http.StatusConflict, apierr.CodeConflict},
 		{"superseded", db.StateArchived, db.ErrStopSuperseded, `{}`, http.StatusConflict, apierr.CodeConflict},
@@ -812,6 +843,36 @@ func TestResumeSandboxMalformedResult(t *testing.T) {
 			coreAssertError(t, recorder, http.StatusInternalServerError, apierr.CodeInternal)
 			if test.result.ID != "" && strings.Contains(recorder.Body.String(), test.result.ID) {
 				t.Errorf("500 body leaked the mismatched sandbox id %q", test.result.ID)
+			}
+		})
+	}
+}
+
+// TestResumeUnsavedDiskSaysWhy: a resume that only one node could take answers
+// the capacity refusal with a retry hint, whether that node is full or does
+// not answer, and says why without naming the node.
+func TestResumeUnsavedDiskSaysWhy(t *testing.T) {
+	for name, cause := range map[string]error{"node full": db.ErrNoCapacity, "node away": scheduler.ErrNoNode} {
+		t.Run(name, func(t *testing.T) {
+			row := lifecycleSandbox(coreTestOwner)
+			row.State = db.StateArchived
+			row.DiskNodeID = new("node-secret")
+			store := &lifecycleFakeStore{sandbox: func(context.Context, uuid.UUID, string) (db.Sandbox, error) {
+				return row, nil
+			}}
+			handlers := lifecycleTestHandlers(t, store, &lifecycleFakeResume{err: errors.Join(db.ErrKeptDiskUnsaved, cause)})
+			request := lifecycleSetPath(coreTestRequest(http.MethodPost, PathSandboxResume, strings.NewReader(`{}`), coreTestOwner), "bx_23456789", "")
+			recorder := coreServe(handlers.ResumeSandbox, request)
+			answer := coreAssertError(t, recorder, http.StatusServiceUnavailable, apierr.CodeNoReadyMachine)
+			if retry, ok := answer.Error.Details["retryAfterSeconds"].(float64); !ok || retry <= 0 {
+				t.Errorf("no retry hint: details = %+v", answer.Error.Details)
+			}
+			body := recorder.Body.String()
+			if !strings.Contains(body, "the only copy of this sandbox's disk is on a node that is unavailable or full") {
+				t.Errorf("the answer does not say why: %s", body)
+			}
+			if strings.Contains(body, "node-secret") {
+				t.Errorf("the answer names the node: %s", body)
 			}
 		})
 	}

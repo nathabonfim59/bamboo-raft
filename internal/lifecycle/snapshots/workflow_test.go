@@ -86,7 +86,34 @@ func snapshotFlowNewEnv(t *testing.T, nodeID string, node nodev1.NodeServer) *sn
 		factory: factory, owner: account.ID, nodeID: nodeID, node: node, account: account,
 	}
 	env.seedNode(t)
+	t.Cleanup(func() { env.checkIngress(t) })
 	return env
+}
+
+// checkIngress runs after every test: no sandbox that is ready may have a running
+// VM that nobody can log in to.
+func (e *snapshotFlowEnv) checkIngress(t *testing.T) {
+	// The test's own context is over.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	resp, err := e.node.ListVMs(ctx, &nodev1.ListVMsRequest{})
+	if err != nil {
+		t.Errorf("list VMs: %v", err)
+		return
+	}
+	for _, vm := range resp.GetVms() {
+		if vm.GetState() != nodev1.VMState_VM_STATE_READY || !vm.GetIngressHeld() {
+			continue
+		}
+		var ready bool
+		if err := e.store.Pool().QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes
+			WHERE id = $1 AND deleted_at IS NULL AND state IN ('ready', 'idle', 'running'))`,
+			vm.GetSandboxId()).Scan(&ready); err != nil {
+			t.Errorf("read sandbox %s: %v", vm.GetSandboxId(), err)
+		} else if ready {
+			t.Errorf("sandbox %s is ready and its ingress is held", vm.GetSandboxId())
+		}
+	}
 }
 
 // seedNode registers a fresh node row with enough room for every flow.
@@ -327,6 +354,28 @@ func snapshotFlowRunUntil(t *testing.T, worker *lifecycle.Worker, what string, c
 			t.Fatalf("worker while waiting for %s: %v", what, err)
 		}
 		if !worked {
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+}
+
+// snapshotFlowDeletionUntil polls cond and runs the due deletion steps (the
+// deletion loop's work) until it holds, bounded by a wall deadline.
+func snapshotFlowDeletionUntil(t *testing.T, worker *lifecycle.Worker, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		ran, err := worker.RunDeletionSteps(t.Context())
+		if err != nil {
+			t.Fatalf("deletion steps while waiting for %s: %v", what, err)
+		}
+		if ran == 0 {
 			time.Sleep(10 * time.Millisecond)
 		}
 	}
@@ -696,11 +745,15 @@ func TestSnapshotFlowSaveRestoreAndDelete(t *testing.T) {
 	if restoreCreate.GetFromSnapshot() != artifact {
 		t.Fatalf("restore CreateVM from_snapshot = %q, want %q", restoreCreate.GetFromSnapshot(), artifact)
 	}
-	_, hasRequestEnv := restoreCreate.GetEnv()["TOKEN"]
-	_, hasSourceEnv := restoreCreate.GetEnv()[sourceSentinel]
-	if len(restoreCreate.GetEnv()) != 1 || !hasRequestEnv || hasSourceEnv {
-		t.Fatalf("restore CreateVM env count=%d request_key=%v source_key=%v",
-			len(restoreCreate.GetEnv()), hasRequestEnv, hasSourceEnv)
+	if len(restoreCreate.GetEnv()) != 0 {
+		t.Fatalf("restore CreateVM with %d variables: the node writes them to its disk", len(restoreCreate.GetEnv()))
+	}
+	inForce, _ := env.fake(t).Environment(restored.Sandbox.ID)
+	_, hasRequestEnv := inForce.Env["TOKEN"]
+	_, hasSourceEnv := inForce.Env[sourceSentinel]
+	if len(inForce.Env) != 1 || !hasRequestEnv || hasSourceEnv || inForce.IngressHeld {
+		t.Fatalf("restore env count=%d request_key=%v source_key=%v held=%v",
+			len(inForce.Env), hasRequestEnv, hasSourceEnv, inForce.IngressHeld)
 	}
 
 	booted, err := env.store.SandboxAny(t.Context(), env.owner, restored.Sandbox.ID)
@@ -1019,8 +1072,18 @@ func TestSnapshotFlowPinReleasePaths(t *testing.T) {
 		t.Fatalf("cancellation alone released the pin: %d", got.Pins)
 	}
 
+	// The node step the cancelled attempt claimed is retried by the deletion
+	// loop (the delete job never retries) once its lease ends: the test ends
+	// it now instead of waiting the 60 s, and runs the loop's steps.
 	node.blockDelete.Store(false)
-	snapshotFlowRunUntil(t, worker, "confirmed DeleteVM releases the pin", func() bool {
+	if _, err := env.store.Pool().Exec(t.Context(), `
+		UPDATE deletion_steps SET next_attempt_at = now(),
+			lease_expires_at = CASE WHEN lease_token IS NULL THEN NULL ELSE now() - interval '1 second' END
+		WHERE status = 'pending' AND operation_id IN (SELECT id FROM deletion_operations WHERE target_id = $1)`,
+		cancelled.Sandbox.ID); err != nil {
+		t.Fatal(err)
+	}
+	snapshotFlowDeletionUntil(t, worker, "confirmed DeleteVM releases the pin", func() bool {
 		return snapshotFlowSnapshot(t, env.store, env.owner, save.ID).Pins == 0
 	})
 	if err := env.store.ReleaseSnapshotPin(t.Context(), env.owner, cancelled.Sandbox.ID); err != nil {

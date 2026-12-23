@@ -1,6 +1,10 @@
 package api
 
-import "net/http"
+import (
+	"net/http"
+
+	"github.com/nathabonfim59/bamboo-raft/internal/authz"
+)
 
 // Route patterns of the Phase 0.5 core subset. They include the /api/v1 prefix
 // and match the v1 API paths.
@@ -14,6 +18,12 @@ const (
 	PathSandboxRecover    = "/api/v1/sandboxes/{sandboxId}/recover"
 	PathSandboxFork       = "/api/v1/sandboxes/{sandboxId}/fork"
 	PathDeletionOperation = "/api/v1/deletion-operations/{operationId}"
+)
+
+// Memory snapshot extension route patterns, described by api/bbraft-ext.yaml.
+const (
+	PathSandboxSuspend = "/api/bbraft/sandboxes/{sandboxId}/suspend"
+	PathSandboxMemory  = "/api/bbraft/sandboxes/{sandboxId}/memory"
 )
 
 // Snapshot listing route patterns.
@@ -55,6 +65,12 @@ type Handlers struct {
 	RecoverSandbox       http.HandlerFunc
 	ForkSandbox          http.HandlerFunc
 
+	// Memory snapshot extensions under /api/bbraft. NewLifecycleHandlers
+	// sets exactly these three.
+	SuspendSandbox      http.HandlerFunc
+	GetSandboxMemory    http.HandlerFunc
+	DeleteSandboxMemory http.HandlerFunc
+
 	// Snapshot listings. NewGenerationHandlers sets exactly these three.
 	ListSnapshots            http.HandlerFunc
 	ListSandboxSnapshots     http.HandlerFunc
@@ -63,7 +79,7 @@ type Handlers struct {
 
 // Register adds the core v1 routes to mux. The mux should be the
 // server's root mux; the patterns carry the /api/v1 prefix.
-func Register(mux *http.ServeMux, h Handlers) {
+func Register(mux authz.Mux, h Handlers) {
 	handle := func(pattern string, handler http.HandlerFunc) {
 		if handler != nil {
 			mux.HandleFunc(pattern, handler)
@@ -81,6 +97,9 @@ func Register(mux *http.ServeMux, h Handlers) {
 	handle("POST "+PathSandboxResume, h.ResumeSandbox)
 	handle("POST "+PathSandboxRecover, h.RecoverSandbox)
 	handle("POST "+PathSandboxFork, h.ForkSandbox)
+	handle("POST "+PathSandboxSuspend, h.SuspendSandbox)
+	handle("GET "+PathSandboxMemory, h.GetSandboxMemory)
+	handle("DELETE "+PathSandboxMemory, h.DeleteSandboxMemory)
 	handle("GET "+PathSnapshots, h.ListSnapshots)
 	handle("GET "+PathSandboxSnapshots, h.ListSandboxSnapshots)
 	handle("GET "+PathSandboxSnapshotLatest, h.GetLatestSandboxSnapshot)

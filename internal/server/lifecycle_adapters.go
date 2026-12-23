@@ -34,6 +34,7 @@ func (a apiResumeAdmission) Resume(ctx context.Context, request api.ResumeReques
 		TTL:             request.TTL,
 		SupersedeStopID: request.SupersedeStopID,
 		FailFast:        request.FailFast,
+		Environment:     request.Environment,
 	})
 	if err != nil {
 		return api.ResumeResult{}, err

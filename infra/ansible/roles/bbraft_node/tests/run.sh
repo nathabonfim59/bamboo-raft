@@ -60,12 +60,29 @@ echo "== render =="
 if [ -n "${BBRAFT_NODE_BIN:-}" ]; then
     play "$here/render.yml" \
         -e "bbraft_node_render_output=$tmp/unit-full.service" \
-        -e "bbraft_node_render_output_default=$tmp/unit.service"
+        -e "bbraft_node_render_output_default=$tmp/unit.service" \
+        -e "bbraft_node_render_output_tls=$tmp/unit-tls.service" \
+        -e "bbraft_node_render_output_memory=$tmp/unit-memory.service"
     python3 "$here/check_unit_flags.py" "$BBRAFT_NODE_BIN" "$tmp/unit.service"
     python3 "$here/check_unit_flags.py" "$BBRAFT_NODE_BIN" "$tmp/unit-full.service"
+    python3 "$here/check_unit_flags.py" "$BBRAFT_NODE_BIN" "$tmp/unit-tls.service"
+    python3 "$here/check_unit_flags.py" "$BBRAFT_NODE_BIN" "$tmp/unit-memory.service"
 else
     play "$here/render.yml"
 fi
+
+echo "== Phase 3 inventory: the unit differs from the Phase 3 render by the journal flags only =="
+play "$here/journal-render.yml" --syntax-check
+play "$here/journal-render.yml"
+# The comparison must fail on a third difference: a copy of today's template
+# with one other flag changed.
+sed 's/-node.health-interval /-node.health-intervals /' "$here/../templates/bbraft-node.service.j2" >"$tmp/third-difference.j2"
+if play "$here/journal-render.yml" -e "bbraft_node_journal_template=$tmp/third-difference.j2" >"$tmp/third-difference.log" 2>&1; then
+    echo "FAIL: a third difference from the Phase 3 render was accepted" >&2
+    exit 1
+fi
+grep -F -q -- "differs from" "$tmp/third-difference.log" || { echo "FAIL: the third difference failed at an unexpected stage" >&2; exit 1; }
+echo "ok: a third difference is rejected"
 
 echo "== immutable images and failed sources =="
 play "$here/immutable.yml"
@@ -147,7 +164,7 @@ expect_fail "root data dir" "clean canonical absolute POSIX text" "$here/validat
     -e 'bbraft_node_data_dir=/' -e 'bbraft_node_image_dir=/images'
 expect_fail "root image dir" "clean canonical absolute POSIX text" "$here/validate.yml" -e 'bbraft_node_image_dir=/'
 expect_fail "root config dir" "clean canonical absolute POSIX text" "$here/validate.yml" \
-    -e 'bbraft_node_config_dir=/' -e 'bbraft_node_token_file=/node.token'
+    -e 'bbraft_node_config_dir=/' -e 'bbraft_node_token_file=/node.token' -e 'bbraft_node_server_tls_ca_path=/server-ca.pem'
 expect_fail "root token file" "clean canonical absolute POSIX text" "$here/validate.yml" -e 'bbraft_node_token_file=/'
 expect_fail "root binary path" "clean canonical absolute POSIX text" "$here/validate.yml" -e 'bbraft_node_binary_path=/'
 expect_fail "relative data dir" "is not absolute" "$here/validate.yml" -e 'bbraft_node_data_dir=var/lib/bbraft'
@@ -203,11 +220,14 @@ expect_fail "dev user network mode in the production role" "always deploys produ
     -e 'bbraft_node_network_mode=user'
 expect_fail "no network prefix" "always deploys production TAP networking" "$here/validate.yml" -e 'bbraft_node_network_prefix='
 expect_fail "no network gateway" "always deploys production TAP networking" "$here/validate.yml" -e 'bbraft_node_network_gateway='
+# The raw pool is disabled here too, so a missing SSH ingress input keeps
+# reaching the same completeness check it always did.
 expect_fail "no ssh ingress address" "always deploys production TAP networking" "$here/validate.yml" \
-    -e 'bbraft_node_ssh_ingress_addr='
+    -e 'bbraft_node_ssh_ingress_addr=' -e 'bbraft_node_raw_port_range='
 expect_fail "no ssh ingress interface" "always deploys production TAP networking" "$here/validate.yml" \
-    -e 'bbraft_node_ssh_ingress_iface='
-expect_fail "no ssh port range" "always deploys production TAP networking" "$here/validate.yml" -e 'bbraft_node_ssh_port_range='
+    -e 'bbraft_node_ssh_ingress_iface=' -e 'bbraft_node_raw_port_range='
+expect_fail "no ssh port range" "always deploys production TAP networking" "$here/validate.yml" \
+    -e 'bbraft_node_ssh_port_range=' -e 'bbraft_node_raw_port_range='
 expect_fail "public guest prefix" "is not a private range" "$here/validate.yml" -e 'bbraft_node_network_prefix=8.8.8.0/24'
 expect_fail "narrow guest prefix" "must be between /8 and /30" "$here/validate.yml" -e 'bbraft_node_network_prefix=10.42.0.0/31'
 expect_fail "gateway outside the guest prefix" "is outside" "$here/validate.yml" -e 'bbraft_node_network_gateway=10.43.0.1'
@@ -261,6 +281,98 @@ expect_fail "descending ssh port range" "is above maximum" "$here/validate.yml" 
 expect_fail "malformed ssh port range" "is not an inclusive min-max port range" "$here/validate.yml" \
     -e 'bbraft_node_ssh_port_range=22000'
 
+# Phase 3: the raw PublishPort pool shares the SSH ingress and must be a
+# disjoint 1024..65535 min-max; the stream limits, the port mark and the
+# health interval mirror checkPhase3 in cmd/bbraft-node.
+expect_fail "raw port range overlapping the SSH pool" "disjoint from" "$here/validate.yml" \
+    -e @"$here/invalid/raw-overlaps-ssh.yml"
+expect_fail "raw port range below 1024" "must start at or above 1024" "$here/validate.yml" \
+    -e @"$here/invalid/raw-below-1024.yml"
+expect_fail "raw port range without the SSH ingress" "publishes on the SSH ingress" "$here/validate.yml" \
+    -e @"$here/invalid/raw-without-ingress.yml"
+expect_fail "malformed raw port range" "is not an inclusive min-max port range" "$here/validate.yml" \
+    -e 'bbraft_node_raw_port_range=23000'
+# The AI proxy forward mirrors checkAIProxy in cmd/bbraft-node.
+expect_fail "AI proxy forward at an IP without a server name" "the AI proxy flags are invalid" "$here/validate.yml" \
+    -e @"$here/invalid/aiproxy-ip-without-name.yml"
+expect_fail "AI proxy per-source cap above the node cap" "the AI proxy flags are invalid" "$here/validate.yml" \
+    -e @"$here/invalid/aiproxy-source-above-node.yml"
+expect_fail "AI proxy forward without a port" "the AI proxy flags are invalid" "$here/validate.yml" \
+    -e 'bbraft_node_aiproxy_forward=ai.example.test'
+expect_fail "port streams below the per-VM bound" "at least the per-VM bound" "$here/validate.yml" \
+    -e @"$here/invalid/streams-below-per-vm.yml"
+expect_fail "zero per-VM stream bound" "an integer in 1..65535" "$here/validate.yml" \
+    -e @"$here/invalid/per-vm-zero.yml"
+expect_fail "per-VM stream bound over 65535" "an integer in 1..65535" "$here/validate.yml" \
+    -e 'bbraft_node_port_streams_per_vm=65536'
+expect_fail "boolean per-VM stream bound" "an integer in 1..65535" "$here/validate.yml" \
+    -e @"$here/invalid/per-vm-bool.yml"
+expect_fail "node port streams over int32" "at most 2147483647" "$here/validate.yml" \
+    -e 'bbraft_node_port_streams=2147483648'
+expect_fail "zero port mark" "must not be zero" "$here/validate.yml" \
+    -e @"$here/invalid/mark-zero.yml"
+expect_fail "non-numeric port mark" "want a non-zero 32-bit number" "$here/validate.yml" \
+    -e @"$here/invalid/mark-not-hex-dec.yml"
+expect_fail "health interval below 1s" "outside 1s..5m" "$here/validate.yml" \
+    -e @"$here/invalid/interval-500ms.yml"
+expect_fail "health interval over 5m" "outside 1s..5m" "$here/validate.yml" \
+    -e @"$here/invalid/interval-10m.yml"
+
+# Phase 5 memory snapshots: the budget is an int64 byte count (the node refuses more); above 0 the
+# host's swap must be encrypted or absent unless the operator overrides, and
+# the swap state follows the swap role's swap_encrypt when it is defined.
+for mem in "bbraft_node_memory_snapshots_max=0 bbraft_node_swap=plain" \
+    "bbraft_node_memory_snapshots_max=0 bbraft_node_swap=encrypted" \
+    "bbraft_node_memory_snapshots_max=0 bbraft_node_swap=none" \
+    "bbraft_node_memory_snapshots_max=1073741824 bbraft_node_swap=encrypted" \
+    "bbraft_node_memory_snapshots_max=1073741824 bbraft_node_swap=none" \
+    '{"bbraft_node_memory_snapshots_max": 1073741824, "bbraft_node_swap": "plain", "bbraft_node_allow_plain_swap": true}' \
+    "bbraft_node_memory_snapshots_max=1073741824 swap_encrypt=true" \
+    "bbraft_node_memory_snapshots_max=1073741824 swap_encrypt=false bbraft_node_swap=none" \
+    "bbraft_node_memory_snapshots_max=9223372036854775807 bbraft_node_swap=none"; do
+    play "$here/validate.yml" -e "$mem" >/dev/null
+done
+echo "ok: memory snapshots accepted with no budget, encrypted or no swap, the override, a swap_encrypt-derived state and the int64 maximum"
+expect_fail "memory snapshots with plain swap" "the host's swap is plain" "$here/validate.yml" \
+    -e 'bbraft_node_memory_snapshots_max=1073741824' -e 'bbraft_node_swap=plain'
+expect_fail "memory snapshots with the default swap state" "the host's swap is plain" "$here/validate.yml" \
+    -e 'bbraft_node_memory_snapshots_max=1073741824'
+expect_fail "memory snapshots with swap_encrypt false" "the host's swap is plain" "$here/validate.yml" \
+    -e 'bbraft_node_memory_snapshots_max=1073741824' -e 'swap_encrypt=false'
+expect_fail "memory snapshots with a non-true plain-swap override" "bbraft_node_allow_plain_swap a boolean" "$here/validate.yml" \
+    -e 'bbraft_node_memory_snapshots_max=1073741824' -e 'bbraft_node_swap=plain' -e 'bbraft_node_allow_plain_swap=yes'
+expect_fail "unknown swap state" "bbraft_node_swap one of encrypted, none or plain" "$here/validate.yml" \
+    -e 'bbraft_node_swap=maybe'
+expect_fail "negative memory snapshot budget" "expected a non-negative decimal integer" "$here/validate.yml" \
+    -e 'bbraft_node_memory_snapshots_max=-1'
+expect_fail "fractional memory snapshot budget" "expected a non-negative decimal integer" "$here/validate.yml" \
+    -e 'bbraft_node_memory_snapshots_max=1.5'
+expect_fail "memory snapshot budget over int64" "overflows the node's int64 byte count" "$here/validate.yml" \
+    -e 'bbraft_node_memory_snapshots_max=9223372036854775808' -e 'bbraft_node_swap=none'
+
+# Phase 4: the output journal bounds mirror cmd/bbraft-node's check and
+# node.ValidateOutputJournal.
+play "$here/validate.yml" -e 'bbraft_node_output_journal_max=524288' >/dev/null
+play "$here/validate.yml" -e 'bbraft_node_output_journal_max=1152921504606846976' -e 'bbraft_node_output_journal_max_per_sandbox=131072' >/dev/null
+play "$here/validate.yml" -e 'bbraft_node_output_journal_max=131072' -e 'bbraft_node_output_journal_max_per_sandbox=131072' >/dev/null
+echo "ok: output journal bounds accepted at their limits"
+expect_fail "zero output journal total" "The output journal bounds are within the node's rules" "$here/validate.yml" \
+    -e 'bbraft_node_output_journal_max=0' -e 'bbraft_node_output_journal_max_per_sandbox=0'
+expect_fail "output journal total over 2^60" "The output journal bounds are within the node's rules" "$here/validate.yml" \
+    -e @"$here/invalid/journal-max-over-2-60.yml"
+expect_fail "output journal total below 512 KiB without a per-sandbox bound" "The output journal bounds are within the node's rules" "$here/validate.yml" \
+    -e 'bbraft_node_output_journal_max=524287'
+expect_fail "output journal per-sandbox bound above the total" "The output journal bounds are within the node's rules" "$here/validate.yml" \
+    -e 'bbraft_node_output_journal_max=1048576' -e 'bbraft_node_output_journal_max_per_sandbox=1048577'
+expect_fail "output journal per-sandbox bound below 128 KiB" "The output journal bounds are within the node's rules" "$here/validate.yml" \
+    -e 'bbraft_node_output_journal_max_per_sandbox=131071'
+expect_fail "boolean output journal total" "got boolean" "$here/validate.yml" \
+    -e @"$here/invalid/journal-max-bool.yml"
+expect_fail "fractional output journal per-sandbox bound" "expected a non-negative decimal integer" "$here/validate.yml" \
+    -e 'bbraft_node_output_journal_max_per_sandbox=1.5'
+expect_fail "negative output journal total" "expected a non-negative decimal integer" "$here/validate.yml" \
+    -e 'bbraft_node_output_journal_max=-1'
+
 # Phase 2 object store: the five remote values and the colocated env file are
 # each accepted alone; the secret is required in remote mode and refused in
 # colocated mode.
@@ -268,6 +380,59 @@ play "$here/validate.yml" -e '{"bbraft_node_s3": {"endpoint": "http://203.0.113.
 play "$here/validate.yml" -e 'bbraft_node_s3_env_file=/etc/bbraft/s3.env' >/dev/null
 play "$here/validate.yml" -e 'bbraft_node_chunk_cache_bytes=0' >/dev/null
 echo "ok: off, colocated and remote object store modes accepted"
+
+# Phase 2b: TLS, the self-fence and the lazy restore knobs. With TLS any
+# server host is allowed; the CA source is a controller path checked here.
+play "$here/validate.yml" -e '{"bbraft_node_server_tls": true}' -e 'bbraft_node_server_addr=203.0.113.30:7701' >/dev/null
+play "$here/validate.yml" -e '{"bbraft_node_server_tls": true}' -e 'bbraft_node_server_addr=bbraft.example.com:7701' >/dev/null
+play "$here/validate.yml" -e '{"bbraft_node_server_tls": true}' -e "bbraft_node_server_tls_ca_file=$fixtures/server-ca.pem" >/dev/null
+play "$here/validate.yml" -e '{"bbraft_node_server_tls": true}' -e 'bbraft_node_server_tls_server_name=bbraft.example.com' >/dev/null
+play "$here/validate.yml" -e 'bbraft_node_self_fence_seconds=30' -e 'bbraft_node_lazy_fetch_parallel=64' \
+    -e 'bbraft_node_lazy_fetch_timeout=1h' -e 'bbraft_node_read_order_window=10m' \
+    -e 'bbraft_node_lazy_reconnect_seconds=1' >/dev/null
+play "$here/validate.yml" -e 'bbraft_node_self_fence_seconds=0' -e 'bbraft_node_lazy_fetch_parallel=1' \
+    -e 'bbraft_node_lazy_fetch_timeout=10s' -e 'bbraft_node_read_order_window=0' \
+    -e 'bbraft_node_lazy_reconnect_seconds=3600' >/dev/null
+echo "ok: TLS and the Phase 2b self-fence/lazy settings accepted at their bounds"
+
+expect_fail "TLS CA without TLS" "must stay empty" "$here/validate.yml" \
+    -e "bbraft_node_server_tls_ca_file=$fixtures/server-ca.pem"
+expect_fail "TLS server name without TLS" "must stay empty" "$here/validate.yml" \
+    -e 'bbraft_node_server_tls_server_name=bbraft.example.com'
+expect_fail "non-boolean TLS setting" "must be a boolean" "$here/validate.yml" \
+    -e '{"bbraft_node_server_tls": "yes"}'
+expect_fail "TLS CA source without a certificate" "holds no PEM CERTIFICATE block" "$here/validate.yml" \
+    -e '{"bbraft_node_server_tls": true}' -e "bbraft_node_server_tls_ca_file=$fixtures/ca-no-cert"
+expect_fail "missing TLS CA source" "is missing, not a regular file" "$here/validate.yml" \
+    -e '{"bbraft_node_server_tls": true}' -e 'bbraft_node_server_tls_ca_file=/nonexistent/server-ca.pem'
+expect_fail "TLS server address wildcard" "the wildcard address is not usable" "$here/validate.yml" \
+    -e '{"bbraft_node_server_tls": true}' -e 'bbraft_node_server_addr=0.0.0.0:7701'
+expect_fail "self-fence below the minimum" "bbraft_node_self_fence_seconds must be 0 (off) or 30..3600" "$here/validate.yml" \
+    -e 'bbraft_node_self_fence_seconds=5'
+expect_fail "self-fence just below the minimum" "bbraft_node_self_fence_seconds must be 0 (off) or 30..3600" "$here/validate.yml" \
+    -e 'bbraft_node_self_fence_seconds=29'
+expect_fail "self-fence above the maximum" "bbraft_node_self_fence_seconds must be 0 (off) or 30..3600" "$here/validate.yml" \
+    -e 'bbraft_node_self_fence_seconds=3601'
+expect_fail "self-fence with a unit suffix" "expected a non-negative decimal integer" "$here/validate.yml" \
+    -e 'bbraft_node_self_fence_seconds=60s'
+expect_fail "boolean self-fence" "got boolean True" "$here/validate.yml" \
+    -e '{"bbraft_node_self_fence_seconds": true}'
+expect_fail "zero lazy fetch parallelism" "bbraft_node_lazy_fetch_parallel must be 1..64" "$here/validate.yml" \
+    -e 'bbraft_node_lazy_fetch_parallel=0'
+expect_fail "lazy fetch parallelism above the maximum" "bbraft_node_lazy_fetch_parallel must be 1..64" "$here/validate.yml" \
+    -e 'bbraft_node_lazy_fetch_parallel=65'
+expect_fail "read-order window above the maximum" "is outside '0s'..'10m'" "$here/validate.yml" \
+    -e 'bbraft_node_read_order_window=11m'
+expect_fail "negative read-order window" "must be positive" "$here/validate.yml" \
+    -e 'bbraft_node_read_order_window=-1s'
+expect_fail "lazy fetch timeout below the minimum" "is outside '10s'..'1h'" "$here/validate.yml" \
+    -e 'bbraft_node_lazy_fetch_timeout=5s'
+expect_fail "unparseable lazy fetch timeout" "must be a positive Go duration" "$here/validate.yml" \
+    -e 'bbraft_node_lazy_fetch_timeout=soon'
+expect_fail "zero lazy reconnect seconds" "bbraft_node_lazy_reconnect_seconds 1..3600" "$here/validate.yml" \
+    -e 'bbraft_node_lazy_reconnect_seconds=0'
+expect_fail "lazy reconnect seconds above the maximum" "bbraft_node_lazy_reconnect_seconds 1..3600" "$here/validate.yml" \
+    -e 'bbraft_node_lazy_reconnect_seconds=3601'
 
 expect_fail "remote endpoint with credentials" "The remote object store values are valid" "$here/validate.yml" \
     -e @"$here/invalid/s3-endpoint-credentials.yml"

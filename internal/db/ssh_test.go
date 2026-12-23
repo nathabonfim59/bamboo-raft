@@ -818,6 +818,7 @@ func TestSSHMigrationPopulatedPolicies(t *testing.T) {
 		sshNode(t, s)
 		sbx := phase1CreateReady(t, s, own, db.CreateSandboxParams{})
 		provider := phase1Provider(t, s)
+		slugClearSubdomainsForRollback(t, s)
 		if _, err := provider.DownTo(t.Context(), 2); err != nil {
 			t.Fatalf("ordinary populated rollback: %v", err)
 		}

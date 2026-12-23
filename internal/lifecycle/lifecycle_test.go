@@ -106,6 +106,21 @@ func (n *lifecycleNode) DeleteVM(ctx context.Context, req *nodev1.DeleteVMReques
 	return n.Node.DeleteVM(ctx, req)
 }
 
+// EraseSandbox is logged with DeleteVM and runs its hook first: both remove
+// the VM, and the deletion's node step calls one or the other.
+func (n *lifecycleNode) EraseSandbox(ctx context.Context, req *nodev1.EraseSandboxRequest) (*nodev1.EraseSandboxResponse, error) {
+	n.mu.Lock()
+	n.deletes = append(n.deletes, req.GetSandboxId())
+	hook := n.deleteHook
+	n.mu.Unlock()
+	if hook != nil {
+		if _, err := hook(ctx, &nodev1.DeleteVMRequest{SandboxId: req.GetSandboxId()}); err != nil {
+			return nil, err
+		}
+	}
+	return n.Node.EraseSandbox(ctx, req)
+}
+
 func (n *lifecycleNode) StopVM(ctx context.Context, req *nodev1.StopVMRequest) (*nodev1.VM, error) {
 	n.mu.Lock()
 	n.stops = append(n.stops, req)
@@ -172,6 +187,39 @@ type lifecycleEnv struct {
 	addr    string
 	nodes   map[string]*lifecycleNode
 	stops   map[string]func()
+	fakes   map[*nodefake.Node]string // every fake of the test, with its node id
+}
+
+// watch makes the fake one of those the test's end is checked on. Everything that
+// connects a fake to the environment calls it.
+func (e *lifecycleEnv) watch(id string, fake *nodefake.Node) { e.fakes[fake] = id }
+
+// checkIngress runs after every test of this environment: no sandbox that is ready
+// may have a running VM that nobody can log in to.
+func (e *lifecycleEnv) checkIngress(t *testing.T) {
+	// The test's own context is over.
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for fake, id := range e.fakes {
+		resp, err := fake.ListVMs(ctx, &nodev1.ListVMsRequest{})
+		if err != nil {
+			t.Errorf("list the VMs of %s: %v", id, err)
+			continue
+		}
+		for _, vm := range resp.GetVms() {
+			if vm.GetState() != nodev1.VMState_VM_STATE_READY || !vm.GetIngressHeld() {
+				continue
+			}
+			var ready bool
+			if err := e.store.Pool().QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM sandboxes
+				WHERE id = $1 AND node_id = $2 AND deleted_at IS NULL AND state IN ('ready', 'idle', 'running'))`,
+				vm.GetSandboxId(), id).Scan(&ready); err != nil {
+				t.Errorf("read sandbox %s: %v", vm.GetSandboxId(), err)
+			} else if ready {
+				t.Errorf("sandbox %s is ready on %s and its ingress is held", vm.GetSandboxId(), id)
+			}
+		}
+	}
 }
 
 func newLifecycleEnv(t *testing.T) *lifecycleEnv {
@@ -212,19 +260,23 @@ func newLifecycleEnv(t *testing.T) *lifecycleEnv {
 	go func() { _ = gw.Serve(ctx, gwLn); close(gwDone) }()
 	t.Cleanup(func() { cancel(); <-gwDone })
 
-	return &lifecycleEnv{
+	e := &lifecycleEnv{
 		store:   store,
 		hub:     hub,
 		factory: nodegateway.NewClientFactory(gwLn.Addr().String(), lifecycleGateToken, nil),
 		addr:    hubLn.Addr().String(),
 		nodes:   map[string]*lifecycleNode{},
 		stops:   map[string]func(){},
+		fakes:   map[*nodefake.Node]string{},
 	}
+	t.Cleanup(func() { e.checkIngress(t) })
+	return e
 }
 
 func (e *lifecycleEnv) startNode(t *testing.T, id string) *lifecycleNode {
 	t.Helper()
 	n := newLifecycleNode(id, t.TempDir())
+	e.watch(id, n.Node)
 	srv := grpc.NewServer(nodelink.ServerOptions()...)
 	nodev1.RegisterNodeServer(srv, n)
 	// Node link lifetime: started here and joined by t.Cleanup, so use a
@@ -261,6 +313,7 @@ func (e *lifecycleEnv) registerNode(t *testing.T, id string, total db.Resources)
 		Capacity:    db.Resources{VCPUs: total.VCPUs, MemoryMiB: total.MemoryMiB},
 		DiskFreeGiB: total.DiskGiB, // fresh row: no reservations, free == total
 		SeenAt:      time.Now(),
+		Features:    []string{db.FeatureEnvironment, db.FeatureErase},
 	})
 	if err != nil {
 		t.Fatalf("register node: %v", err)
@@ -290,15 +343,16 @@ func (e *lifecycleEnv) workerWithStore(t *testing.T, store lifecycle.Store, opts
 	if opts.Logger == nil {
 		opts.Logger = quiet()
 	}
-	opts.Dial = func(nodeID string) (lifecycle.NodeClient, io.Closer, error) {
-		c, err := e.factory.Dial(nodeID)
-		if err != nil {
-			return nil, nil, err
-		}
-		return c, c, nil
+	if opts.Dial == nil {
+		opts.Dial = e.dial
 	}
 	if opts.Workers == 0 {
 		opts.Workers = 1
+	}
+	// No collector runs here: nothing uploads output late, so the output
+	// step need not wait the production quiet window.
+	if opts.DeletionQuiet == 0 {
+		opts.DeletionQuiet = time.Millisecond
 	}
 	// Healthy fixtures use the production lease. A short 300ms fixture
 	// lease renews every 100ms with a 100ms renewal deadline, so one slow
@@ -339,6 +393,15 @@ func (e *lifecycleEnv) workerWithStore(t *testing.T, store lifecycle.Store, opts
 		t.Fatalf("new worker: %v", err)
 	}
 	return w
+}
+
+// dial reaches a node the way the lifecycle role does.
+func (e *lifecycleEnv) dial(nodeID string) (lifecycle.NodeClient, io.Closer, error) {
+	c, err := e.factory.Dial(nodeID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return c, c, nil
 }
 
 func (e *lifecycleEnv) createSandbox(t *testing.T, owner uuid.UUID, nodeID string, maxAttempts int) db.CreateSandboxResult {

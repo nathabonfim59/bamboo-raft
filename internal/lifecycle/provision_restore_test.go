@@ -86,7 +86,11 @@ func TestProvisionBootsFromSavedSnapshot(t *testing.T) {
 		t.Fatalf("restore CreateVM sandbox_match=%v from_match=%v image_empty=%v",
 			last.GetSandboxId() == restore.Sandbox.ID, last.GetFromSnapshot() == artifact, last.GetImage() == "")
 	}
-	got := last.GetEnv()
+	if len(last.GetEnv()) != 0 {
+		t.Fatalf("restore CreateVM with %d variables: the node writes them to its disk", len(last.GetEnv()))
+	}
+	inForce, _ := node.Environment(restore.Sandbox.ID)
+	got := inForce.Env
 	if len(got) != 1 {
 		t.Fatalf("restore env count = %d, want 1", len(got))
 	}

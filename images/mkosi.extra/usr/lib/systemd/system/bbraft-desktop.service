@@ -1,0 +1,15 @@
+[Unit]
+Description=bamboo-raft guest desktop (Xvfb :0 1920x1080, openbox, x11vnc, noVNC)
+# Not enabled: the guest agent starts the desktop on demand for the
+# platform's desktop route (EnsureDesktop). Everything it serves is guest
+# loopback only (see /usr/local/libexec/bbraft-desktop). The video stream
+# (bbraft-desktop-stream.service) starts and stops with it.
+Wants=bbraft-desktop-stream.service
+
+[Service]
+Type=simple
+User=user
+Group=user
+ExecStart=/usr/local/libexec/bbraft-desktop
+Restart=on-failure
+RestartSec=1

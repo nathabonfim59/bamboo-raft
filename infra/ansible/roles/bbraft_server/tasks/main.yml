@@ -3,6 +3,11 @@
 - name: Validate the bbraft-server inputs
   ansible.builtin.import_tasks: validate.yml
 
+# Reads PostgreSQL's max_connections and compares it with what the enabled roles
+# can open; before anything is created, so a refusal leaves the host untouched.
+- name: Check that PostgreSQL has room for the enabled roles
+  ansible.builtin.import_tasks: connections.yml
+
 - name: Create the bbraft-server group
   ansible.builtin.group:
     name: "{{ bbraft_server_group }}"

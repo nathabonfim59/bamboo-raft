@@ -72,6 +72,11 @@ func (s *coreFakeStore) DeletionOperation(ctx context.Context, owner uuid.UUID, 
 	return s.operation(ctx, owner, id)
 }
 
+// AccountRetention answers an account with nothing turned on, like a new one.
+func (s *coreFakeStore) AccountRetention(context.Context, uuid.UUID) (db.AccountRetention, error) {
+	return db.AccountRetention{}, nil
+}
+
 // coreFakeAdmission records requests and returns a generated sandbox.
 type coreFakeAdmission struct {
 	calls   []AdmissionRequest
@@ -101,6 +106,7 @@ func coreSandboxFromRequest(request AdmissionRequest, state db.SandboxState) db.
 		UpdatedAt:   coreFixedNow,
 		// nil means on, as CreateSandbox stores it.
 		SnapshotsEnabled: request.SnapshotsEnabled == nil || *request.SnapshotsEnabled,
+		Monitoring:       request.Monitoring == nil || *request.Monitoring,
 	}
 	if request.TTLSeconds != nil {
 		expiresAt := coreFixedNow.Add(time.Duration(*request.TTLSeconds) * time.Second)
@@ -432,20 +438,20 @@ func TestCoreCreateValidation(t *testing.T) {
 		{name: "reserved env", body: `{"env":{"AGENT_ID":"x"}}`, status: http.StatusBadRequest, code: apierr.CodeInvalidEnv},
 		{name: "env NUL", body: `{"env":{"A":"x\u0000y"}}`, status: http.StatusBadRequest, code: apierr.CodeInvalidEnv},
 		{name: "env aggregate", body: coreBodyWithEnvBytes(4, 20<<10), status: http.StatusBadRequest, code: apierr.CodeInvalidEnv},
-		{name: "environment", body: `{"environment":"custom"}`, status: http.StatusBadRequest, code: apierr.CodeUnknownEnvironment},
+		{name: "environment", body: `{"environment":"no such name"}`, status: http.StatusBadRequest, code: apierr.CodeUnknownEnvironment},
 		{name: "snapshots null", body: `{"snapshots":null}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
 		{name: "snapshots string", body: `{"snapshots":"false"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
-		{name: "monitoring true", body: `{"monitoring":true}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
-		{name: "monitoring false", body: `{"monitoring":false}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		{name: "monitoring null", body: `{"monitoring":null}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		{name: "monitoring string", body: `{"monitoring":"false"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
 		{name: "count one", body: `{"count":1}`, status: http.StatusBadRequest, code: apierr.CodeCountRequiresFrom},
 		{name: "count zero", body: `{"count":0}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
 		{name: "count two", body: `{"count":2}`, status: http.StatusBadRequest, code: apierr.CodeCountRequiresFrom},
 		{name: "count over maximum", body: `{"count":1001,"from":"base"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
 		{name: "count with failFast", body: `{"count":2,"from":"base","failFast":true}`, status: http.StatusBadRequest, code: apierr.CodeCountWithFailFast},
-		{name: "setup script", body: `{"setupScript":"true"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		{name: "setup script", body: `{"setupScript":1}`, status: http.StatusBadRequest, code: apierr.CodeInvalidSetupScript},
 		{name: "visibility", body: `{"visibility":"private"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
-		{name: "hosted ports", body: `{"hostedPorts":[{"port":8080}]}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
-		{name: "files", body: `{"files":[{"path":"/tmp/a","content":"x"}]}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		{name: "hosted ports without an edge domain", body: `{"hostedPorts":[{"port":8080}]}`, status: http.StatusConflict, code: apierr.CodeHostingDisabled},
+		{name: "files", body: `{"files":[{"path":"/etc/a","content":"x"}]}`, status: http.StatusBadRequest, code: apierr.CodeInvalidFiles},
 		{name: "org", body: `{"org":"personal"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
 		{name: "teamId", body: `{"teamId":"team"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
 		{name: "unknown query", body: `{}`, query: "?org=personal", status: http.StatusBadRequest, code: apierr.CodeInvalidQuery},

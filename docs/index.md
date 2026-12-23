@@ -24,6 +24,12 @@ features:
   - title: One API, one CLI
     icon: terminal
     details: Commands (sync, streamed, detached with reconnect), files, signed upload and download URLs, SSH and saved snapshots over /api/v1 and the bbraft CLI.
+  - title: Agents inside
+    icon: terminal
+    details: Run Claude Code, Codex, OpenCode and other coding agents in a sandbox with bbraft prompt. Provider keys stay out of the VM, and the agent has a desktop and browser it can see and drive.
+  - title: Scoped keys
+    icon: key
+    details: Keys that hold only some actions, are limited to some sandboxes and expire, made through the API or bbraft api-key.
   - title: Nodes dial in
     icon: nodes
     details: A KVM host runs bbraft-node, which dials the control plane. The server never connects to nodes or holds their credentials.

@@ -1,0 +1,44 @@
+# Layout (a): the edge listens on :443 with an ACME certificate and passes the
+# API's name through. roles "all" runs the edge because a domain is set.
+bbraft_server_edge_domain: on.example.test
+bbraft_server_edge_listen: ":443"
+bbraft_server_edge_api_host: api.example.test
+bbraft_server_edge_api_upstream: 127.0.0.1:7700
+bbraft_server_public_url: https://api.example.test
+bbraft_server_edge_tls_mode: acme
+bbraft_server_edge_acme_directory: https://acme.example.test/directory
+bbraft_server_edge_acme_email: admin@example.com
+bbraft_server_edge_dns_provider: dnsimple
+bbraft_server_edge_dnsimple_token: placeholder-dnsimple-token-not-real
+bbraft_server_edge_dns_nameservers: "203.0.113.53:53, ns.example.com"
+# With the object store on, the environment file must not gain a secret.
+bbraft_server_s3_enabled: true
+
+p3_privileged: true
+p3_present:
+  - '-roles "all"'
+  - '-edge.domain "on.example.test"'
+  - '-edge.listen ":443"'
+  - '-edge.api-host "api.example.test"'
+  - '-edge.api-upstream "127.0.0.1:7700"'
+  - '-edge.tls-mode "acme"'
+  - '-edge.acme.directory "https://acme.example.test/directory"'
+  - '-edge.acme.email "admin@example.com"'
+  - '-edge.dns-provider "dnsimple"'
+  - '-edge.dnsimple.token-file "{{ bbraft_server_config_dir }}/edge-dnsimple-token"'
+  - '-edge.dns.nameservers "203.0.113.53:53, ns.example.com"'
+p3_absent:
+  - -edge.url-port
+  - -edge.tls-cert-file
+  - -edge.tls-key-file
+  - -edge.acme.ca-file
+  - -edge.challtestsrv.url
+  - -webhooks.
+  - -quota.
+  - -server.trusted-proxies
+  - -server.ip-rate-limit
+p3_files:
+  - { name: edge-dnsimple-token, mode: "0600" }
+p3_contents:
+  - { name: edge-dnsimple-token, value: "{{ bbraft_server_edge_dnsimple_token }}" }
+p3_missing: [edge-tls.crt, edge-tls.key, edge-acme-ca.pem, webhooks-ca.pem, quota-profiles.json]

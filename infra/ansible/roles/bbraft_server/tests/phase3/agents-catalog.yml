@@ -1,0 +1,10 @@
+# An operator's agent model catalog, on a host that runs the api role.
+bbraft_server_agents_catalog_src: "{{ playbook_dir }}/phase3/files/agents-catalog.json"
+
+p3_present:
+  - '-agents.catalog-file "{{ bbraft_server_config_dir }}/agents-catalog.json"'
+p3_absent:
+  - -quota.
+p3_files:
+  - { name: agents-catalog.json, mode: "0640" }
+p3_missing: [quota-profiles.json, webhooks-ca.pem]

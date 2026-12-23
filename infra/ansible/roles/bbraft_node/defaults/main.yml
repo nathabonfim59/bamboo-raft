@@ -127,8 +127,32 @@ bbraft_node_findmnt: [findmnt]
 # --- Exact bbraft-node flags (cmd/bbraft-node/config.go defaults) ----------
 
 # Plaintext phase 0.5 link: localhost, loopback or a private (RFC 1918 / ULA)
-# literal IP only. TLS is a later phase.
+# literal IP only. TLS is off by default; see the -server.tls* block below.
 bbraft_node_server_addr: 127.0.0.1:7701
+
+# --- Server link TLS (Phase 2b, D13) ---------------------------------------
+#
+# Dial the server over TLS 1.3. Off keeps the phase 0.5 plaintext link and its
+# private-address rule for bbraft_node_server_addr. On allows any server host
+# (DNS names and public IPs) because the certificate authenticates it; the
+# wildcard address stays refused. The three names are a contract with the
+# server side.
+bbraft_node_server_tls: false
+
+# Controller path to the PEM CA bundle that signed the server certificate.
+# Empty uses the system roots. With TLS on, the role installs a 0644 root:root
+# copy at bbraft_node_server_tls_ca_path (under the config directory) and
+# renders exactly that installed path; it never renders the controller path.
+bbraft_node_server_tls_ca_file: ""
+bbraft_node_server_tls_ca_path: "{{ bbraft_node_config_dir }}/server-ca.pem"
+
+# Certificate name verified against the server; empty uses the host part of
+# bbraft_node_server_addr (the binary's default). Refused unless TLS is on.
+bbraft_node_server_tls_server_name: ""
+
+bbraft_node_server_tls_ca_mode: "0644"
+bbraft_node_server_tls_ca_owner: root
+bbraft_node_server_tls_ca_group: root
 
 # Empty is the binary's default: it uses the hostname. The role omits
 # -node.id rather than guessing an identity from the inventory name.
@@ -209,6 +233,47 @@ bbraft_node_ssh_ingress_addr: ""
 bbraft_node_ssh_ingress_iface: ""
 bbraft_node_ssh_port_range: ""
 
+# Phase 3 raw port publications (PublishPort) share the SSH ingress address
+# and interface: an optional second inclusive min-max pool published on the
+# same address. Empty disables raw ports and the flag is not rendered. When
+# set the pool obeys the SSH port rules (1024..65535) and must not overlap
+# bbraft_node_ssh_port_range, which owns its ports on the same ingress.
+bbraft_node_raw_port_range: ""
+
+# The AI proxy relay (docs/node.md "AI proxy forward"). Empty (the default)
+# turns it off: no listener, no firewall rule and none of the flags below are
+# rendered. When set, the node listens on the bridge gateway at
+# bbraft_node_aiproxy_port and relays guests to this host:port over TLS,
+# verified against the system roots or bbraft_node_aiproxy_ca_file. An IP
+# address needs bbraft_node_aiproxy_server_name, the name on its certificate.
+# The caps and timeouts are the node's own defaults (docs/node.md gives the
+# reason for each number). A hardened host must also admit guests to the
+# gateway port: set the hardening role's hardening_vm_forward_ports to the
+# same bridge, gateway and port (docs/node.md).
+bbraft_node_aiproxy_forward: ""
+bbraft_node_aiproxy_port: 8480
+bbraft_node_aiproxy_server_name: ""
+bbraft_node_aiproxy_ca_file: ""
+bbraft_node_aiproxy_max_conns: 256
+bbraft_node_aiproxy_max_conns_per_source: 16
+bbraft_node_aiproxy_idle_timeout: 5m
+bbraft_node_aiproxy_dial_timeout: 10s
+
+# --- Phase 3 node flags (cmd/bbraft-node/config.go) -------------------------
+
+# Open port streams (OpenPort): the per-VM bound is an integer in 1..65535
+# and the per-node bound an integer at least the per-VM value and at most
+# 2147483647.
+bbraft_node_port_streams_per_vm: 256
+bbraft_node_port_streams: 4096
+
+# The non-zero 32-bit firewall mark (SO_MARK and conntrack mark) of the
+# node's own connections to guests, as decimal or 0x hex text.
+bbraft_node_port_mark: "0x6262"
+
+# Period of the per-VM health probe: a Go duration between 1s and 5m.
+bbraft_node_health_interval: "15s"
+
 # --- Jailed QEMU (cmd/bbraft-node jail flags; required in tap mode) ---------
 
 # Required caller input: the inclusive host uid=gid pool, min-max with
@@ -266,3 +331,70 @@ bbraft_node_s3_managed_secret_file: "{{ bbraft_node_config_dir }}/s3-secret-acce
 # Local chunk cache cap under the data dir; 0 disables it (the binary's own
 # default is 8 GiB). Rendered only when the object store is configured.
 bbraft_node_chunk_cache_bytes: 8589934592
+
+# --- Phase 2b self-fence and lazy restore (D12, D7, D17) -------------------
+#
+# Self-fence: after this many seconds without a byte read from the server the
+# node hard-stops every READY/BOOTING VM (no final snapshot, disk kept) and
+# marks it STOPPED. 0 disables it; otherwise the node accepts 30..3600. The
+# role enables it (60) exactly when an object store is configured, because
+# only then can a lost node's sandboxes be moved: the server moves them at
+# grace - (30 s inventory poll + 15 s), so with the default 120 s grace the
+# fence has to fire within 75 s of the last contact, and 60 s plus the node's
+# 1 s check fits. An idle healthy link is heard about every 20 s (hub
+# keepalive 20 s plus a 10 s read timeout), which is why 30 is the minimum.
+bbraft_node_self_fence_seconds: >-
+  {{ 60 if ((bbraft_node_s3_env_file | length) > 0 or (bbraft_node_s3 | length) > 0) else 0 }}
+
+# Lazy restore: background chunk fetch parallelism and how long a chunk the
+# guest waits for may keep failing before the VM fails (1..64, 10s..1h), how
+# long the node records the guest's first reads (the read order) before the
+# background copy starts, and QEMU's NBD reconnect delay while the node
+# restarts its export (0..10m, 1..3600). These are the binary's defaults,
+# rendered explicitly so the unit states them. All belong to Phase 2b; an
+# install without an object store still renders them, because the flags are
+# inert until a lazy restore exists.
+bbraft_node_lazy_fetch_parallel: 8
+bbraft_node_lazy_fetch_timeout: 2m
+bbraft_node_read_order_window: 30s
+bbraft_node_lazy_reconnect_seconds: 60
+
+# --- Phase 5 memory snapshots (optional; off at 0) -------------------------
+#
+# Bytes of disk the node may hold in memory snapshots, rendered as
+# -node.memory-snapshots-max (BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX). 0 leaves the
+# capability off: no flag, no CAP_IPC_LOCK, no LimitMEMLOCK, no memory
+# directory. Above 0 the unit gains CAP_IPC_LOCK and LimitMEMLOCK (the memory
+# helper locks its own pages so neither the snapshot key nor guest RAM can be
+# written to swap) and <data dir>/memory is created at 0700.
+bbraft_node_memory_snapshots_max: 0
+bbraft_node_memory_dir: "{{ bbraft_node_data_dir }}/memory"
+bbraft_node_memory_mode: "0700"
+
+# What the host's swap looks like: encrypted (the swap role's encrypted swap),
+# none (no swap at all) or plain. Guest RAM in a memory snapshot passes
+# through the node's helper, whose locked pages are the first line of defence;
+# encrypted or absent swap is the second. A budget above 0 with plain swap is
+# refused unless bbraft_node_allow_plain_swap is true. This follows the swap
+# role's own swap_encrypt when the inventory defines it (one source of truth),
+# else it is plain; set it explicitly (for example none) to override.
+bbraft_node_swap: >-
+  {{ ('encrypted' if (swap_encrypt | bool) else 'plain') if swap_encrypt is defined else 'plain' }}
+bbraft_node_allow_plain_swap: false
+
+# --- Phase 4 command output journals (cmd/bbraft-node/config.go) -----------
+#
+# The node keeps the raw output of captured commands in journals under
+# <data dir>/output until the server has collected and acknowledged it. Both
+# bounds are in bytes of disk and are the binary's own defaults, rendered
+# explicitly so the unit states them.
+#
+# bbraft_node_output_journal_max: the space of all journals together. At least
+# 524288 (512 KiB) when the per-sandbox bound is 0, and at most 2^60. The
+# default is 4 GiB. Leave room for it beside the chunk cache and the VM disks.
+#
+# bbraft_node_output_journal_max_per_sandbox: one sandbox's share of that
+# space. 0 means a quarter of the total. Otherwise at least 131072 (128 KiB)
+# and not above the total.
+bbraft_node_output_journal_max: 4294967296
+bbraft_node_output_journal_max_per_sandbox: 0

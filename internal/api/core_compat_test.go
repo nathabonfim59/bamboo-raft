@@ -61,6 +61,11 @@ func (s *coreCompatStore) AcceptSandboxDeletion(ctx context.Context, owner uuid.
 	return s.del(ctx, owner, id, reason)
 }
 
+// AccountRetention answers an account with nothing turned on.
+func (s *coreCompatStore) AccountRetention(context.Context, uuid.UUID) (db.AccountRetention, error) {
+	return db.AccountRetention{}, nil
+}
+
 func (s *coreCompatStore) DeletionOperation(ctx context.Context, owner uuid.UUID, id string) (db.DeletionOperation, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -232,7 +237,9 @@ func TestCoreCompatSuccessAndErrors(t *testing.T) {
 			{"invalid_json", api.PathSandboxes, `{"type":`, apierr.CodeInvalidJSON},
 			{"invalid_name", api.PathSandboxes, `{"name":"` + strings.Repeat("a", 121) + `"}`, apierr.CodeInvalidName},
 			{"invalid_env", api.PathSandboxes, `{"env":{"AGENT_ID":"x"}}`, apierr.CodeInvalidEnv},
-			{"unknown_environment", api.PathSandboxes, `{"environment":"custom"}`, apierr.CodeUnknownEnvironment},
+			{"unknown_environment", api.PathSandboxes, `{"environment":"no such name"}`, apierr.CodeUnknownEnvironment},
+			{"invalid_files", api.PathSandboxes, `{"files":[{"path":"/etc/a","content":"x"}]}`, apierr.CodeInvalidFiles},
+			{"invalid_setup_script", api.PathSandboxes, `{"setupScript":1}`, apierr.CodeInvalidSetupScript},
 			{"invalid_query", api.PathSandboxes + "?org=personal", `{}`, apierr.CodeInvalidQuery},
 		}
 		for _, test := range tests {

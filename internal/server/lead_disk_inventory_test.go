@@ -51,15 +51,16 @@ func TestLeadDiskFreeReportSurvivesDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CompleteDeletion(ctx, account.ID, op.ID); err != nil {
-		t.Fatal(err)
+	// The node deleted the VM: the reservation comes back.
+	if !leadDiskReleaseThroughNodeStep(t, s, op.ID) {
+		t.Fatal("the node step did not release the reservation")
 	}
 	if _, err := s.CreateSandbox(ctx, params()); err != nil {
-		t.Fatalf("immediate create after completed deletion: %v; disk report was already net of the old reservation", err)
+		t.Fatalf("immediate create after released deletion: %v; disk report was already net of the old reservation", err)
 	}
-	// Replaying the old completion must not release the new VM's promise.
-	if _, err := s.CompleteDeletion(ctx, account.ID, op.ID); err != nil {
-		t.Fatal(err)
+	// Replaying the old release must not release the new VM's promise.
+	if leadDiskReleaseThroughNodeStep(t, s, op.ID) {
+		t.Fatal("the replayed release released again")
 	}
 	row, err := s.Node(ctx, "lead-disk-node")
 	if err != nil {
@@ -68,4 +69,22 @@ func TestLeadDiskFreeReportSurvivesDeletion(t *testing.T) {
 	if row.Reserved.DiskGiB != 51 || row.Total.DiskGiB-row.Reserved.DiskGiB != 43 {
 		t.Fatalf("after replay: total=%d reserved=%d, want 94/51", row.Total.DiskGiB, row.Reserved.DiskGiB)
 	}
+}
+
+// leadDiskReleaseThroughNodeStep records on the deletion's node step what a
+// node without EraseSandbox answers after a deleted VM: the step waits for the
+// upgrade and the reservation comes back. It reports whether this call
+// released it.
+func leadDiskReleaseThroughNodeStep(t *testing.T, s *db.Store, opID string) bool {
+	t.Helper()
+	key := db.DeletionStepKey{OperationID: opID, Kind: db.StepNode, Target: "lead-disk-node"}
+	claimed, err := s.ClaimDeletionStepByKey(t.Context(), "test-release", time.Minute, key)
+	if err != nil {
+		t.Fatalf("claim the node step: %v", err)
+	}
+	res, err := s.SettleDeletionStep(t.Context(), key, claimed.Token, db.StepOutcome{Wait: db.WaitUpgrade, Delay: time.Hour, Release: true})
+	if err != nil {
+		t.Fatalf("settle the node step: %v", err)
+	}
+	return res.Released
 }

@@ -4,10 +4,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nathabonfim59/bamboo-raft/internal/testport"
 )
 
 // startupStore is a store on endpoint with fast backoff and the given startup
@@ -26,16 +29,10 @@ func startupStore(t *testing.T, endpoint string, wait time.Duration) *Store {
 	return s
 }
 
-// freeAddr returns a loopback address nothing listens on.
+// freeAddr returns a loopback address that nothing but t listens on.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := l.Addr().String()
-	l.Close()
-	return addr
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(testport.Reserve(t, 1)[0]))
 }
 
 // TestProbeWaitsForStoreThatComesUp covers a boot where the object store

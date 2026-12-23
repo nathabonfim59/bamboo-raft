@@ -1,0 +1,21 @@
+# The connection check on its own, local connection: it only reads. A fake psql
+# first in PATH answers (tests/fixtures/psql-bin/psql); no database is needed.
+- name: Check the connection budget of the bbraft_server role
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - vars.yml
+  vars:
+    bbraft_server_binary_src: "{{ playbook_dir }}/fixtures/bbraft-server"
+    bbraft_server_master_key_source: "{{ playbook_dir }}/fixtures/master-key"
+  tasks:
+    - name: Validate the inputs
+      ansible.builtin.include_role:
+        name: bbraft_server
+        tasks_from: validate
+
+    - name: Check the connections
+      ansible.builtin.include_role:
+        name: bbraft_server
+        tasks_from: connections

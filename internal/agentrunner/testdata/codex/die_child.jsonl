@@ -1,0 +1,9 @@
+# hand-written: the app server dies by itself while a child it started holds its stdout.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_d","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_d","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_d","turn":{"id":"turn_d","items":[],"status":"inProgress","error":null}}}
+#child-hold-stdout
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_d","text":""},"threadId":"thr_d","turnId":"turn_d"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_d","turnId":"turn_d","itemId":"msg_d","delta":"Half"}}
+#exit 3

@@ -1198,3 +1198,75 @@ type disksnapHeadErrorStore struct {
 func (s *disksnapHeadErrorStore) Head(context.Context, string) (objstore.Info, error) {
 	return objstore.Info{}, s.err
 }
+
+// disksnapSourceDisk is a test disk with a source layer holding unchanged.
+type disksnapSourceDisk struct {
+	*disksnapTestDisk
+	unchanged []uint64
+}
+
+func (d disksnapSourceDisk) Unchanged(ctx context.Context) iter.Seq2[uint64, error] {
+	return disksnapTestIndexes(ctx, d.unchanged)
+}
+
+// TestFullScanTakesUnchangedFromSource: a full scan copies the source
+// manifest's entry (data or zero) for every unchanged chunk without reading
+// it; a chunk that is not wholly unchanged, or that the source does not list,
+// is read. An incremental generation ignores the source.
+func TestFullScanTakesUnchangedFromSource(t *testing.T) {
+	const c = snapformat.ChunkSize
+	store := memstore.New()
+	base := disksnapTestBytes(6*c, 1)
+	disk := newDisksnapTestDisk(6*c, base)
+	disk.Write(0, disksnapTestBytes(c, 2))
+	disk.Write(c, disksnapTestBytes(c, 3))
+	disk.Write(2*c, make([]byte, c))
+	disk.Write(3*c, disksnapTestBytes(c, 4))
+	source, _, err := Snapshot(t.Context(), store, disk, disksnapTestParams(disksnapTestChain(t), 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The sandbox then writes into chunk 1 and writes chunk 4.
+	disk.Write(c+4096, disksnapTestBytes(4096, 5))
+	disk.Write(4*c, disksnapTestBytes(c, 6))
+
+	p := disksnapTestParams(disksnapTestChain(t), 0)
+	p.Source = source
+	before := disk.Reads()
+	// 5 is reported unchanged but the source does not list it.
+	m, stats, err := Snapshot(t.Context(), store, disksnapSourceDisk{disk, []uint64{0, 2, 3, 5}}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads := disk.Reads() - before; reads != 2 || stats.ChunksRead != 2 || stats.ChunksFromSource != 3 {
+		t.Errorf("read %d chunks, stats %+v; want chunks 1 and 4 read, 3 from the source", reads, stats)
+	}
+	if stats.ChunksUploaded != 2 || stats.Chunks != 5 {
+		t.Errorf("stats %+v; want 5 entries, 2 uploaded", stats)
+	}
+	if got := disksnapTestRestore(t, t.Context(), store, m, base); !bytes.Equal(got, disk.Bytes()) {
+		t.Error("the generation does not restore to the disk")
+	}
+
+	p = disksnapTestParams(disksnapTestChain(t), 0)
+	p.Prev, p.Source = source, source
+	_, stats, err = Snapshot(t.Context(), store, disksnapSourceDisk{disk, []uint64{0, 1, 2, 3, 4}}, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.ChunksFromSource != 0 {
+		t.Errorf("incremental generation took %d chunks from the source", stats.ChunksFromSource)
+	}
+}
+
+// TestSourceOnAnotherImage: a source manifest of another base image is
+// refused, since its entries would be copied as they are.
+func TestSourceOnAnotherImage(t *testing.T) {
+	disk := newDisksnapTestDisk(snapformat.ChunkSize, disksnapTestBytes(snapformat.ChunkSize, 1))
+	p := disksnapTestParams(disksnapTestChain(t), 0)
+	p.Source = disksnapTestEmptyManifest(snapformat.ChunkSize)
+	p.Source.Image = "other"
+	if _, _, err := Snapshot(t.Context(), memstore.New(), disk, p); err == nil || !strings.Contains(err.Error(), "source manifest is on image") {
+		t.Fatalf("Snapshot = %v; want the source refused", err)
+	}
+}

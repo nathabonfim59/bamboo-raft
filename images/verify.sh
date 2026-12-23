@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verify a built image directory against its manifest.
 #
-#   images/verify.sh images/out/ubuntu-24.04-v1
+#   images/verify.sh images/out/ubuntu-24.04-v2
 #
 # Checks: manifest schema/id, exactly the four fixed artifact filenames, every
 # sha256 and size, that packages.json is JSON, and that root.qcow2 is a

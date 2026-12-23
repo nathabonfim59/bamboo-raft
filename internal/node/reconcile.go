@@ -94,6 +94,12 @@ func (m *Manager) recoverVM(ctx context.Context, meta storage.VMMeta, bootID str
 			m.recoverStopped(meta)
 			return nil
 		}
+		if meta.StartedAtUnixMs != 0 {
+			// It was READY once, so its disk may hold the only copy of the
+			// user's data: never an orphan, whatever lost the launch record.
+			m.recoverFailed(meta, "node restarted: the VM has no process record")
+			return nil
+		}
 		// The node crashed after creating the box but before recording a
 		// launch intent. No QEMU can own the disk, so this is a safe
 		// owned orphan.
@@ -128,8 +134,13 @@ func (m *Manager) recoverVM(ctx context.Context, meta storage.VMMeta, bootID str
 		// else is a FAILED VM with its disk kept. The dead QEMU's socket
 		// would refuse the next start.
 		m.removeStaleQMPSocket(meta.SandboxID)
-		if meta.StoppedAtUnixMs > 0 {
-			m.recoverStoppedAfterInterrupt(meta, "node restarted during a start")
+		if meta.StoppedAtUnixMs > 0 || meta.Saving != nil {
+			// A suspend in flight (Saving): the mark precedes the guest's
+			// preparation, so its guest may or may not have been frozen and
+			// its disk synced. The VM stops plainly, refused "save_failed"
+			// (settleStoppedMemory), and the journals the suspend marked end
+			// LOST.
+			m.recoverStoppedAfterInterrupt(meta, "node restarted during a start or a save")
 		} else {
 			m.recoverFailed(meta, "node restarted: the VM process from a previous host boot is gone")
 		}
@@ -144,7 +155,7 @@ func (m *Manager) recoverVM(ctx context.Context, meta storage.VMMeta, bootID str
 	if pinned == nil {
 		// No owned process remains: the recorded QEMU is proven gone.
 		m.removeStaleQMPSocket(meta.SandboxID)
-		if meta.StoppedAtUnixMs > 0 {
+		if meta.StoppedAtUnixMs > 0 || meta.Saving != nil {
 			m.recoverStoppedAfterInterrupt(meta, "the VM process exited while the node was down")
 		} else {
 			m.recoverFailed(meta, "the VM process exited while the node was down")
@@ -202,6 +213,7 @@ func (m *Manager) recoverVM(ctx context.Context, meta storage.VMMeta, bootID str
 // recoverStopped re-registers a durably stopped VM: the disk is kept and
 // accounted, the compute is free, and StartVM may boot it again.
 func (m *Manager) recoverStopped(meta storage.VMMeta) {
+	meta = m.settleStoppedMemory(meta)
 	v := &vm{
 		id:       meta.SandboxID,
 		meta:     meta,
@@ -217,7 +229,53 @@ func (m *Manager) recoverStopped(meta storage.VMMeta) {
 	m.reserveStoppedDiskLocked(v)
 	m.vms[meta.SandboxID] = v
 	m.mu.Unlock()
+	// A paused hydration reports its stored progress; StartVM continues it.
+	if err := m.resumeLazy(v); err != nil {
+		m.log.Warn("node: stopped vm's lazy restore state", "sandbox", meta.SandboxID, "error", err)
+	}
 	m.log.Info("node: recovered stopped vm", "sandbox", meta.SandboxID, "disk_gib", meta.Resources.DiskGiB)
+}
+
+// settleStoppedMemory applies D1's restart rule to a STOPPED record whose
+// QEMU is proven gone: a load or a save in flight when the node (or the
+// host) went down leaves the VM without memory, refused "interrupted" or
+// "save_failed". Memory files without a record go too: a cut save left them,
+// and none can load. It returns the record as it now is; a failure is logged
+// and the record kept as read (a snapshot without its file is refused
+// "missing" by the next StartVM).
+func (m *Manager) settleStoppedMemory(meta storage.VMMeta) storage.VMMeta {
+	id := meta.SandboxID
+	refused := ""
+	switch {
+	case meta.Loading != nil:
+		refused = refusedInterrupted
+	case meta.Saving != nil:
+		refused = refusedSaveFailed
+	case meta.Memory == nil:
+		if _, err := m.store.RemoveMemoryFiles(id, ""); err != nil {
+			m.log.Warn("node: remove memory files without a record", "sandbox", id, "error", err)
+		}
+		return meta
+	default:
+		return meta
+	}
+	m.log.Warn("node: a restart cut a memory step of a stopped vm", "sandbox", id, "memory_refused", refused)
+	if _, err := m.store.RemoveMemoryFiles(id, ""); err != nil {
+		m.log.Warn("node: remove the memory file of a cut step", "sandbox", id, "error", err)
+		return meta
+	}
+	stoppedAt := meta.StoppedAtUnixMs
+	if stoppedAt <= 0 {
+		stoppedAt = m.now().UnixMilli()
+	}
+	if err := m.store.CommitMemoryInterrupted(id, stoppedAt, refused); err != nil {
+		m.log.Warn("node: record the cut memory step", "sandbox", id, "error", err)
+		return meta
+	}
+	meta.Memory, meta.Loading, meta.Saving, meta.MemoryRefused = nil, nil, nil, refused
+	// The snapshot is gone, and with it the commands it kept running.
+	m.endSuspendedOf(id)
+	return meta
 }
 
 // recoverStoppedAfterInterrupt settles a start that a node restart
@@ -264,6 +322,7 @@ func (m *Manager) adopt(ctx context.Context, meta storage.VMMeta, pinned *pinned
 // adoptRef is adopt for a process whose jail reservation ref owns (zero for
 // an unjailed adoption).
 func (m *Manager) adoptRef(ctx context.Context, meta storage.VMMeta, pinned *pinnedProc, qmpClient *qmp.Client, ref jailer.Ref) {
+	refused := m.memoryRestartRefusal(meta)
 	proc := newAdoptedProcess(meta.SandboxID, pinned, qmpClient)
 	v := &vm{
 		id:       meta.SandboxID,
@@ -298,16 +357,38 @@ func (m *Manager) adoptRef(ctx context.Context, meta storage.VMMeta, pinned *pin
 	m.drains.Go(func() {
 		drainEvents(proc)
 	})
+	if refused != "" {
+		// D1's restart rule: a load or a save the restart cut. The QEMU is
+		// killed at once, never adopted or continued; the VM is STOPPED
+		// without memory.
+		m.log.Warn("node: a restart cut a memory step; killing its QEMU", "sandbox", meta.SandboxID, "memory_refused", refused)
+		if kerr := killAdopted(proc); kerr != nil {
+			m.log.Warn("node: kill a vm whose memory step was cut", "sandbox", meta.SandboxID, "error", kerr)
+		}
+		m.settleAdoptedMemory(v, meta, proc, errors.New("a node restart cut a memory step"), refused)
+		return
+	}
 
 	probeCtx, cancel := context.WithTimeout(m.ctx, m.cfg.BootTimeout)
 	defer cancel()
+	// A hydrating VM's export is served again before its guest is probed
+	// (D17): the guest may be waiting on a read of the lazy layer.
+	if err := m.adoptLazy(probeCtx, v, proc); err != nil {
+		if kerr := killAdopted(proc); kerr != nil {
+			m.log.Warn("node: kill adopted vm after its lazy export failed", "sandbox", meta.SandboxID, "error", kerr)
+		}
+		m.closeLazy(v, true)
+		m.settleAdopted(v, meta, proc, nil, err, true, "")
+		return
+	}
+	var envRevision uint64
 	conn, err := m.dialer.Dial(probeCtx, meta.VsockCID)
 	if err == nil {
 		guest := guestv1.NewGuestClient(conn)
 		v.mu.Lock()
 		v.conn, v.client = conn, guest
 		v.mu.Unlock()
-		err = m.pingGuest(probeCtx, guest)
+		envRevision, err = m.pingGuest(probeCtx, guest)
 		if err == nil {
 			// A node crash mid-save can leave the guest filesystem frozen
 			// with a lease token this new process never saw. Ping still
@@ -331,14 +412,19 @@ func (m *Manager) adoptRef(ctx context.Context, meta storage.VMMeta, pinned *pin
 	if meta.StoppedAtUnixMs > 0 || startedAt == 0 {
 		startedAt = m.now().UnixMilli()
 	}
+	// The adopted machine keeps the raw ports its allocation holds.
+	alloc, _ := m.networkAllocation(v.id)
 	v.mu.Lock()
-	if cerr := m.store.CommitReady(v.id, startedAt); cerr != nil {
+	v.ports.setLocked(alloc)
+	hydratedAt, cerr := m.store.CommitReady(v.id, startedAt)
+	if cerr != nil {
 		v.mu.Unlock()
 		m.settleAdoptedFailure(v, meta, proc, conn, fmt.Errorf("record ready metadata: %w", cerr))
 		return
 	}
 	v.state = nodev1.VMState_VM_STATE_READY
-	v.readyCommitted(startedAt)
+	m.startSessionWorkLocked(v.enterReadyLocked(m.ctx, envRevision))
+	v.readyCommitted(startedAt, hydratedAt)
 	close(v.bootDone)
 	v.mu.Unlock()
 	m.log.Info("node: recovered running vm", "sandbox", meta.SandboxID, "pid", pinned.pid)
@@ -351,11 +437,28 @@ func (m *Manager) adoptRef(ctx context.Context, meta storage.VMMeta, pinned *pin
 // death, disk flush or manifest write is unproven keeps the full
 // reservation.
 func (m *Manager) settleAdoptedFailure(v *vm, meta storage.VMMeta, proc VMProcess, conn *grpc.ClientConn, cause error) {
+	m.settleAdopted(v, meta, proc, conn, cause, false, "")
+}
+
+// settleAdoptedMemory settles an adopted VM killed by D1's restart rule: as
+// settleAdoptedFailure, but it returns to STOPPED also when it was READY (a
+// cut save), its memory files go, and the STOPPED record carries refused
+// (storage.CommitMemoryInterrupted) and no memory.
+func (m *Manager) settleAdoptedMemory(v *vm, meta storage.VMMeta, proc VMProcess, cause error, refused string) {
+	m.settleAdopted(v, meta, proc, nil, cause, false, refused)
+}
+
+// settleAdopted is settleAdoptedFailure; lazyFailed records a lazy export
+// that could not be served again (adoptLazy) as FAILED with cause as its
+// error, even for an interrupted start (D11: the disk cannot be read).
+// memRefused, set by the restart rule (settleAdoptedMemory), settles the VM
+// STOPPED without memory with that reason.
+func (m *Manager) settleAdopted(v *vm, meta storage.VMMeta, proc VMProcess, conn *grpc.ClientConn, cause error, lazyFailed bool, memRefused string) {
 	if conn != nil {
 		conn.Close()
 	}
 	v.mu.Lock()
-	v.conn, v.client = nil, nil
+	v.detachGuestLocked(errSessionFailed)
 	v.mu.Unlock()
 	stopErr := stopProcess(proc)
 	var jailErr error
@@ -367,17 +470,20 @@ func (m *Manager) settleAdoptedFailure(v *vm, meta storage.VMMeta, proc VMProces
 	// A VM that was stopped before its interrupted start returns to STOPPED
 	// (the start simply never completed); anything else is a FAILED record
 	// with its disk kept.
-	toStopped := meta.StoppedAtUnixMs > 0 && stopErr == nil && jailErr == nil
+	toStopped := (meta.StoppedAtUnixMs > 0 || memRefused != "") && stopErr == nil && jailErr == nil && !lazyFailed
 	v.mu.Lock()
 	switch {
 	case toStopped:
-		v.state = nodev1.VMState_VM_STATE_STOPPED
+		v.setStateLocked(nodev1.VMState_VM_STATE_STOPPED, errSessionStopped)
 		v.errMsg = ""
 	case jailErr != nil:
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 		v.errMsg = fmt.Sprintf("recovered vm did not become ready: %v; releasing its jail failed (retry with StopVM or DeleteVM): %v", cause, jailErr)
+	case lazyFailed:
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
+		v.errMsg = cause.Error()
 	default:
-		v.state = nodev1.VMState_VM_STATE_FAILED
+		v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 		v.errMsg = fmt.Sprintf("recovered vm did not become ready: %v", cause)
 	}
 	if stopErr == nil {
@@ -399,16 +505,31 @@ func (m *Manager) settleAdoptedFailure(v *vm, meta storage.VMMeta, proc VMProces
 		if err := m.store.SyncVMData(v.id); err != nil {
 			persistErr = fmt.Errorf("flush disk: %w", err)
 		}
+		if persistErr == nil && memRefused != "" {
+			// A cut load's file is gone already; a cut save's is not valid.
+			if _, err := m.store.RemoveMemoryFiles(v.id, ""); err != nil {
+				persistErr = fmt.Errorf("remove the memory file: %w", err)
+			}
+		}
 		if persistErr == nil {
-			if err := m.store.CommitStopped(v.id, m.now().UnixMilli()); err != nil {
+			var err error
+			if memRefused != "" {
+				err = m.store.CommitMemoryInterrupted(v.id, m.now().UnixMilli(), memRefused)
+			} else {
+				err = m.store.CommitStopped(v.id, m.now().UnixMilli())
+			}
+			if err != nil {
 				persistErr = fmt.Errorf("record stopped: %w", err)
 			}
+		}
+		if persistErr == nil && memRefused != "" {
+			v.meta.Memory, v.meta.Loading, v.meta.Saving, v.meta.MemoryRefused = nil, nil, nil, memRefused
 		}
 		if persistErr != nil {
 			// Not durably stopped: FAILED with everything retained, the
 			// same durability rule as runStop.
 			settleFailed = true
-			v.state = nodev1.VMState_VM_STATE_FAILED
+			v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 			v.errMsg = "recovered start could not be recorded as stopped: " + persistErr.Error()
 		}
 	} else {
@@ -416,17 +537,25 @@ func (m *Manager) settleAdoptedFailure(v *vm, meta storage.VMMeta, proc VMProces
 	}
 	close(v.bootDone)
 	v.mu.Unlock()
+	if memRefused != "" && toStopped && !settleFailed {
+		// The restart rule erased the snapshot: end its suspended journals now,
+		// whatever settleJournals will make of this VM (it can still count as
+		// maybe-alive there, and then nothing else would end them).
+		m.endSuspendedOf(v.id)
+	}
 	m.mu.Lock()
+	v.mu.Lock()
 	switch {
 	case stopErr != nil || jailErr != nil || settleFailed:
 		// Death unproven, jail retained or stop not durably recorded: keep
 		// the whole reservation; a StopVM retry or DeleteVM settles it.
 	case !toStopped:
-		m.releaseReservationLocked(v)
+		m.releaseFailedLocked(v)
 	default:
 		m.releaseComputeLocked(v)
 		m.reserveStoppedDiskLocked(v)
 	}
+	v.mu.Unlock()
 	m.mu.Unlock()
 	m.log.Warn("node: recovered vm stopped", "sandbox", meta.SandboxID, "error", cause, "stop", stopErr, "jail", jailErr, "returned_to_stopped", toStopped)
 	if persistErr != nil {
@@ -557,10 +686,15 @@ func (m *Manager) addRecoveredRef(meta storage.VMMeta, msg string, pinned *pinne
 		}
 		return
 	}
-	if unresolved {
+	switch {
+	case unresolved:
 		// Account possible live usage conservatively; DeleteVM releases it
 		// only after proving the process absent.
 		m.reserveForceLocked(v)
+	case v.keepsDiskLocked():
+		// Nothing else may take the room its StartVM needs. No lock: the
+		// record is not published yet.
+		m.reserveStoppedDiskLocked(v)
 	}
 	m.vms[meta.SandboxID] = v
 	m.mu.Unlock()

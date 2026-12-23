@@ -42,13 +42,27 @@ func (h *lifecycleHandlers) updateSandbox(w http.ResponseWriter, r *http.Request
 		}
 		return
 	}
-	apierr.Write(w, http.StatusOK, TypeSandboxInfo, NewSandboxInfoResponse(sandbox))
+	newDesktopFeatureProbe(h.store, h.logger).mark(r.Context(), &sandbox, row)
+	views := []Sandbox{sandbox}
+	labelAccepted(r.Context(), h.store, h.logger, owner, views, []db.Sandbox{row})
+	apierr.Write(w, http.StatusOK, TypeSandboxInfo, NewSandboxInfoResponse(views[0]))
 }
 
 // stopSandbox serves POST /api/v1/sandboxes/{sandboxId}/stop. A new or pending
 // stop is 202 with the canonical operation; an already archived sandbox is 200
 // with its last completed stop.
 func (h *lifecycleHandlers) stopSandbox(w http.ResponseWriter, r *http.Request) {
+	h.stop(w, r, false)
+}
+
+// suspendSandbox serves POST /api/bbraft/sandboxes/{sandboxId}/suspend: the
+// v1 stop's answer for a stop that keeps the guest's memory.
+func (h *lifecycleHandlers) suspendSandbox(w http.ResponseWriter, r *http.Request) {
+	h.stop(w, r, true)
+}
+
+// stop is the stop and the suspend: one code, so the two answers can't differ.
+func (h *lifecycleHandlers) stop(w http.ResponseWriter, r *http.Request, suspend bool) {
 	owner, apiErr := coreOwner(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
@@ -64,7 +78,16 @@ func (h *lifecycleHandlers) stopSandbox(w http.ResponseWriter, r *http.Request) 
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	operation, row, _, _, err := h.store.AcceptSandboxStop(r.Context(), owner, sandboxID, force)
+	var (
+		operation db.StopOperation
+		row       db.Sandbox
+		err       error
+	)
+	if suspend {
+		operation, row, _, _, err = h.store.AcceptSandboxSuspend(r.Context(), owner, sandboxID, force, h.memory)
+	} else {
+		operation, row, _, _, err = h.store.AcceptSandboxStop(r.Context(), owner, sandboxID, force)
+	}
 	if err != nil {
 		if apiErr := stopFailure(r.Context(), h.logger, err); apiErr != nil {
 			apierr.WriteError(w, r, apiErr)
@@ -72,7 +95,7 @@ func (h *lifecycleHandlers) stopSandbox(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	operationView := operationFromRow(operation, false)
-	sandbox := sandboxFromRow(row)
+	sandbox := labeledSandbox(r.Context(), h.store, h.logger, owner, row)
 	sandbox.Stop = &operationView
 	status := http.StatusAccepted
 	responseType := TypeSandboxStopping
@@ -147,10 +170,12 @@ func (h *lifecycleHandlers) resumeSandbox(w http.ResponseWriter, r *http.Request
 		apierr.WriteError(w, r, sandboxNotReady())
 		return
 	}
-	// A sandbox with snapshots off has its disk erased by its stop,
-	// so a stopping or stopped one has nothing to resume; the flag never
-	// changes, so this check cannot race the stop.
-	if !row.SnapshotsEnabled && (row.State == db.StateArchiving || row.State == db.StateArchived) {
+	// A requested stop erases the disk of a sandbox with snapshots off, so a
+	// stopping or stopped one has nothing to resume. A stop the server made
+	// itself (it has a reason) keeps the disk. The admission checks both again
+	// under the row lock.
+	if !row.SnapshotsEnabled && ((row.State == db.StateArchiving && row.ErrorReason == "") ||
+		(row.State == db.StateArchived && row.DiskNodeID == nil)) {
 		apierr.WriteError(w, r, snapshotsDisabledResume())
 		return
 	}
@@ -171,6 +196,7 @@ func (h *lifecycleHandlers) resumeSandbox(w http.ResponseWriter, r *http.Request
 		TTL:             input.ttl,
 		SupersedeStopID: supersede,
 		FailFast:        input.failFast,
+		Environment:     input.environment,
 	})
 	if err != nil {
 		current := row
@@ -196,5 +222,7 @@ func (h *lifecycleHandlers) resumeSandbox(w http.ResponseWriter, r *http.Request
 		}
 		return
 	}
-	apierr.Write(w, http.StatusAccepted, TypeSandboxResuming, NewResumeActionResponse(sandboxID, sandbox))
+	views := []Sandbox{sandbox}
+	labelAccepted(r.Context(), h.store, h.logger, owner, views, []db.Sandbox{result.Sandbox})
+	apierr.Write(w, http.StatusAccepted, TypeSandboxResuming, NewResumeActionResponse(sandboxID, views[0]))
 }

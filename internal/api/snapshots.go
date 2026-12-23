@@ -15,6 +15,7 @@ import (
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
+	"github.com/nathabonfim59/bamboo-raft/internal/authz"
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/machinetype"
 )
@@ -48,6 +49,10 @@ var _ SavedSnapshotStore = (*db.Store)(nil)
 type SavedSnapshotOptions struct {
 	Store  SavedSnapshotStore
 	Logger *slog.Logger
+	// ObjectStore reports that the installation has an object store. A save
+	// then pins a generation (a fresh one of a ready source, the latest
+	// completed one of a stopped source) instead of a node artifact.
+	ObjectStore bool
 }
 
 // SavedSnapshotHandlers is the saved-snapshot route set. A nil handler leaves
@@ -59,8 +64,46 @@ type SavedSnapshotHandlers struct {
 	Delete http.HandlerFunc
 }
 
+// snapshotTypes are the success discriminators one handler set answers with.
+// The saved and named routes share every handler and differ only here.
+type snapshotTypes struct {
+	list, info, saving, deleted string
+}
+
+// savedSnapshotTypes returns the discriminators of /api/v1/saved-snapshots.
+func savedSnapshotTypes() snapshotTypes {
+	return snapshotTypes{
+		list:    TypeSavedSnapshotList,
+		info:    TypeSavedSnapshotInfo,
+		saving:  TypeSavedSnapshotSaving,
+		deleted: TypeSavedSnapshotDeleted,
+	}
+}
+
+// namedSnapshotTypes returns the discriminators of /api/v1/named-snapshots.
+func namedSnapshotTypes() snapshotTypes {
+	return snapshotTypes{
+		list:    TypeNamedSnapshotList,
+		info:    TypeNamedSnapshotInfo,
+		saving:  TypeNamedSnapshotSaving,
+		deleted: TypeNamedSnapshotDeleted,
+	}
+}
+
 // NewSavedSnapshotHandlers builds the four handlers without registering them.
 func NewSavedSnapshotHandlers(options SavedSnapshotOptions) (SavedSnapshotHandlers, error) {
+	return newSnapshotHandlers(options, savedSnapshotTypes())
+}
+
+// NewNamedSnapshotHandlers builds the handlers of the named-snapshot routes
+// (see [RegisterNamedSnapshots]): the saved-snapshot handlers on the same
+// store, whose answers carry the snapshot.named.* types and are otherwise
+// identical.
+func NewNamedSnapshotHandlers(options SavedSnapshotOptions) (SavedSnapshotHandlers, error) {
+	return newSnapshotHandlers(options, namedSnapshotTypes())
+}
+
+func newSnapshotHandlers(options SavedSnapshotOptions, types snapshotTypes) (SavedSnapshotHandlers, error) {
 	if options.Store == nil {
 		return SavedSnapshotHandlers{}, errors.New("api: saved snapshot handlers need a store")
 	}
@@ -68,7 +111,7 @@ func NewSavedSnapshotHandlers(options SavedSnapshotOptions) (SavedSnapshotHandle
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	h := &savedSnapshotHandlers{store: options.Store, logger: logger}
+	h := &savedSnapshotHandlers{store: options.Store, logger: logger, generationBacked: options.ObjectStore, types: types}
 	return SavedSnapshotHandlers{
 		Save:   h.save,
 		Get:    h.get,
@@ -78,7 +121,7 @@ func NewSavedSnapshotHandlers(options SavedSnapshotOptions) (SavedSnapshotHandle
 }
 
 // RegisterSavedSnapshots maps the API saved-snapshot routes on mux.
-func RegisterSavedSnapshots(mux *http.ServeMux, handlers SavedSnapshotHandlers) {
+func RegisterSavedSnapshots(mux authz.Mux, handlers SavedSnapshotHandlers) {
 	handle := func(pattern string, handler http.HandlerFunc) {
 		if handler != nil {
 			mux.HandleFunc(pattern, handler)
@@ -93,6 +136,10 @@ func RegisterSavedSnapshots(mux *http.ServeMux, handlers SavedSnapshotHandlers) 
 type savedSnapshotHandlers struct {
 	store  SavedSnapshotStore
 	logger *slog.Logger
+	// generationBacked makes every save pin an object-store generation.
+	generationBacked bool
+	// types are the success discriminators of this handler set.
+	types snapshotTypes
 }
 
 // save serves POST /api/v1/saved-snapshots. The body is strict
@@ -123,7 +170,10 @@ func (h *savedSnapshotHandlers) save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	row, err := h.store.AcceptSnapshotSave(r.Context(), db.AcceptSnapshotSaveParams{
-		Owner: owner, SandboxID: request.SandboxID, Name: request.Name,
+		Owner:            owner,
+		SandboxID:        request.SandboxID,
+		Name:             request.Name,
+		GenerationBacked: h.generationBacked,
 	})
 	if err != nil {
 		if apiErr := h.saveFailure(r.Context(), err); apiErr != nil {
@@ -136,8 +186,9 @@ func (h *savedSnapshotHandlers) save(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	apierr.Write(w, http.StatusAccepted, TypeSavedSnapshotSaving,
-		NewSavedSnapshotSavingResponse(snapshot))
+	response := NewSavedSnapshotSavingResponse(snapshot)
+	response.Type = h.types.saving
+	apierr.Write(w, http.StatusAccepted, h.types.saving, response)
 }
 
 // get serves GET /api/v1/saved-snapshots/{name}. There is no 400 here: a
@@ -165,8 +216,9 @@ func (h *savedSnapshotHandlers) get(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	apierr.Write(w, http.StatusOK, TypeSavedSnapshotInfo,
-		NewSavedSnapshotInfoResponse(snapshot))
+	response := NewSavedSnapshotInfoResponse(snapshot)
+	response.Type = h.types.info
+	apierr.Write(w, http.StatusOK, h.types.info, response)
 }
 
 // list serves GET /api/v1/saved-snapshots. The pin has no pagination: filters
@@ -191,8 +243,7 @@ func (h *savedSnapshotHandlers) list(w http.ResponseWriter, r *http.Request) {
 	// An exact empty name can never be a saved snapshot; answer empty
 	// without translating it into "no filter".
 	if query.Name != nil && *query.Name == "" {
-		apierr.Write(w, http.StatusOK, TypeSavedSnapshotList,
-			NewSavedSnapshotListResponse([]SavedSnapshot{}))
+		h.writeList(w, nil)
 		return
 	}
 	dbQuery := db.SnapshotListQuery{Owner: owner}
@@ -218,8 +269,14 @@ func (h *savedSnapshotHandlers) list(w http.ResponseWriter, r *http.Request) {
 		}
 		snapshots[i] = snapshot
 	}
-	apierr.Write(w, http.StatusOK, TypeSavedSnapshotList,
-		NewSavedSnapshotListResponse(snapshots))
+	h.writeList(w, snapshots)
+}
+
+// writeList answers a listing with this handler set's list type.
+func (h *savedSnapshotHandlers) writeList(w http.ResponseWriter, snapshots []SavedSnapshot) {
+	response := NewSavedSnapshotListResponse(snapshots)
+	response.Type = h.types.list
+	apierr.Write(w, http.StatusOK, h.types.list, response)
 }
 
 // delete serves DELETE /api/v1/saved-snapshots/{name}. A save in progress
@@ -243,14 +300,21 @@ func (h *savedSnapshotHandlers) delete(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	apierr.Write(w, http.StatusOK, TypeSavedSnapshotDeleted,
-		NewSavedSnapshotDeletedResponse(name))
+	response := NewSavedSnapshotDeletedResponse(name)
+	response.Type = h.types.deleted
+	apierr.Write(w, http.StatusOK, h.types.deleted, response)
 }
 
 // saveFailure maps accepted durable save errors to the finite wire matrix.
 func (h *savedSnapshotHandlers) saveFailure(ctx context.Context, err error) *apierr.Error {
 	if ctx.Err() != nil {
 		return nil
+	}
+	if apiErr := quotaFailure(err); apiErr != nil {
+		return apiErr
+	}
+	if apiErr := retentionFailure(err); apiErr != nil {
+		return apiErr
 	}
 	switch {
 	case errors.Is(err, db.ErrInvalidSnapshotName), errors.Is(err, db.ErrInvalidSnapshotArtifact):

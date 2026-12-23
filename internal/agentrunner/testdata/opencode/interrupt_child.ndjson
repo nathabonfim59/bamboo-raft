@@ -1,0 +1,6 @@
+# hand-written: a process with a child (a tool it started) that waits to be interrupted.
+#child
+{"type":"step-start","sessionID":"ses_h6","part":{"id":"prt_s","sessionID":"ses_h6","messageID":"msg_h6","type":"step-start"}}
+{"type":"text","sessionID":"ses_h6","part":{"id":"prt_6","sessionID":"ses_h6","messageID":"msg_h6","type":"text","text":"Busy"}}
+#wait-sigint
+#exit 130

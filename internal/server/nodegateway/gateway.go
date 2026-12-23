@@ -403,3 +403,179 @@ func (g *Gateway) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest)
 func (g *Gateway) ResetVM(ctx context.Context, req *nodev1.ResetVMRequest) (*nodev1.VM, error) {
 	return g.forward(ctx, req, nodev1.NodeClient.ResetVM)
 }
+
+// OpenPort relays one port stream both ways (see relayBidi).
+func (g *Gateway) OpenPort(stream grpc.BidiStreamingServer[nodev1.PortFrame, nodev1.PortFrame]) error {
+	return relayBidi(stream, nodev1.NodeClient.OpenPort)
+}
+
+// GuestCalls relays the guest-call channel both ways (see relayBidi): the
+// node's calls go to the caller, the caller's results go to the node.
+func (g *Gateway) GuestCalls(stream grpc.BidiStreamingServer[nodev1.GuestCallResult, nodev1.GuestCall]) error {
+	return relayBidi(stream, nodev1.NodeClient.GuestCalls)
+}
+
+// PublishPort forwards to the node.
+func (g *Gateway) PublishPort(ctx context.Context, req *nodev1.PublishPortRequest) (*nodev1.PublishedPort, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.PublishPort)
+}
+
+// UnpublishPort forwards to the node.
+func (g *Gateway) UnpublishPort(ctx context.Context, req *nodev1.UnpublishPortRequest) (*nodev1.UnpublishPortResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.UnpublishPort)
+}
+
+// EnsureDesktop forwards to the node.
+func (g *Gateway) EnsureDesktop(ctx context.Context, req *nodev1.EnsureDesktopRequest) (*nodev1.Desktop, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.EnsureDesktop)
+}
+
+// CollectOutput relays the output collection stream both ways (see
+// relayBidi): the node's events go to the caller, the caller's acks go to
+// the node. The gateway neither buffers nor merges collectors: a second
+// caller reaches the node, which ends the first one with ABORTED.
+func (g *Gateway) CollectOutput(stream grpc.BidiStreamingServer[nodev1.OutputAck, nodev1.OutputEvent]) error {
+	return relayBidi(stream, nodev1.NodeClient.CollectOutput)
+}
+
+// ReadCommandOutput forwards to the node.
+func (g *Gateway) ReadCommandOutput(ctx context.Context, req *nodev1.ReadCommandOutputRequest) (*nodev1.ReadCommandOutputResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.ReadCommandOutput)
+}
+
+// ApplyEnvironment forwards to the node.
+func (g *Gateway) ApplyEnvironment(ctx context.Context, req *nodev1.ApplyEnvironmentRequest) (*nodev1.ApplyEnvironmentResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.ApplyEnvironment)
+}
+
+// ListProcesses forwards to the node.
+func (g *Gateway) ListProcesses(ctx context.Context, req *nodev1.ListProcessesRequest) (*nodev1.ProcessList, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.ListProcesses)
+}
+
+// SandboxStats forwards to the node.
+func (g *Gateway) SandboxStats(ctx context.Context, req *nodev1.SandboxStatsRequest) (*nodev1.SandboxStatsResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.SandboxStats)
+}
+
+// EraseSandbox forwards to the node.
+func (g *Gateway) EraseSandbox(ctx context.Context, req *nodev1.EraseSandboxRequest) (*nodev1.EraseSandboxResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.EraseSandbox)
+}
+
+// DropChunks forwards to the node.
+func (g *Gateway) DropChunks(ctx context.Context, req *nodev1.DropChunksRequest) (*nodev1.DropChunksResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.DropChunks)
+}
+
+// SuspendVM forwards to the node.
+func (g *Gateway) SuspendVM(ctx context.Context, req *nodev1.SuspendVMRequest) (*nodev1.VM, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.SuspendVM)
+}
+
+// DropMemory forwards to the node.
+func (g *Gateway) DropMemory(ctx context.Context, req *nodev1.DropMemoryRequest) (*nodev1.DropMemoryResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.DropMemory)
+}
+
+// AssignVM forwards to the node.
+func (g *Gateway) AssignVM(ctx context.Context, req *nodev1.AssignVMRequest) (*nodev1.VM, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.AssignVM)
+}
+
+// OpenInspector forwards to the node and blocks with it until the
+// inspector is ready.
+func (g *Gateway) OpenInspector(ctx context.Context, req *nodev1.OpenInspectorRequest) (*nodev1.Inspector, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.OpenInspector)
+}
+
+// CloseInspector forwards to the node.
+func (g *Gateway) CloseInspector(ctx context.Context, req *nodev1.CloseInspectorRequest) (*nodev1.CloseInspectorResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.CloseInspector)
+}
+
+// InspectTree forwards the request and relays the node's messages like Exec.
+func (g *Gateway) InspectTree(req *nodev1.InspectTreeRequest, stream grpc.ServerStreamingServer[nodev1.InspectTreeResponse]) error {
+	return relay(req, stream, nodev1.NodeClient.InspectTree)
+}
+
+// InspectRead forwards the request and relays the node's messages like Exec.
+func (g *Gateway) InspectRead(req *nodev1.InspectReadRequest, stream grpc.ServerStreamingServer[nodev1.InspectReadResponse]) error {
+	return relay(req, stream, nodev1.NodeClient.InspectRead)
+}
+
+// SearchFiles forwards to the node.
+func (g *Gateway) SearchFiles(ctx context.Context, req *nodev1.SearchFilesRequest) (*nodev1.SearchFilesResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.SearchFiles)
+}
+
+// FindInFiles forwards to the node.
+func (g *Gateway) FindInFiles(ctx context.Context, req *nodev1.FindInFilesRequest) (*nodev1.FindInFilesResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.FindInFiles)
+}
+
+// ReplaceInFiles forwards to the node.
+func (g *Gateway) ReplaceInFiles(ctx context.Context, req *nodev1.ReplaceInFilesRequest) (*nodev1.ReplaceInFilesResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.ReplaceInFiles)
+}
+
+// RemoveSSHKeys forwards to the node.
+func (g *Gateway) RemoveSSHKeys(ctx context.Context, req *nodev1.RemoveSSHKeysRequest) (*nodev1.RemoveSSHKeysResponse, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.RemoveSSHKeys)
+}
+
+// relayBidi forwards one bidirectional stream. The node call runs under a
+// context derived from the caller's, so a caller that goes away cancels
+// it. One goroutine pumps caller → node, in lockstep (one message
+// buffered), and turns the caller's half-close into CloseSend; the
+// handler pumps node → caller the same way and returns the node's final
+// status as is (OK on the node's EOF), which ends the caller's stream.
+//
+// When the handler returns, the pump may still be blocked in the caller's
+// Recv; gRPC unblocks it as the stream ends, and its later Sends to the
+// node fail on the cancelled context. Nothing it does after that reaches
+// either side.
+func relayBidi[In, Out any](stream grpc.BidiStreamingServer[In, Out],
+	call func(nodev1.NodeClient, context.Context, ...grpc.CallOption) (grpc.BidiStreamingClient[In, Out], error),
+) error {
+	link, err := linkOf(stream.Context())
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	up, err := call(link.Client, ctx)
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			msg, err := stream.Recv()
+			if errors.Is(err, io.EOF) {
+				up.CloseSend()
+				return
+			}
+			if err != nil {
+				cancel() // the caller is gone: reset the node stream
+				return
+			}
+			if err := up.Send(msg); err != nil {
+				// io.EOF: the node ended the stream; its status comes
+				// from up.Recv below.
+				return
+			}
+		}
+	}()
+	for {
+		msg, err := up.Recv()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := stream.Send(msg); err != nil {
+			return err
+		}
+	}
+}

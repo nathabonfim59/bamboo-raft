@@ -1,0 +1,7 @@
+# System git configuration of the image. Git asks this helper for the
+# credentials of https remotes; it asks the platform each time, which decides
+# whether this sandbox may have the token. Nothing is stored on the disk, so
+# no snapshot or copy holds a token. Only does something when the sandbox was
+# given git access.
+[credential]
+	helper = /usr/local/bin/bbraft-guest git-credential

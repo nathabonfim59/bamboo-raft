@@ -1,0 +1,24 @@
+[Unit]
+Description=bamboo-raft agent server (integrated agents)
+# Runs the agent harnesses as the sandbox user. It listens on the guest
+# loopback address only (127.0.0.1:7999, every request behind a token made at
+# each start) and reaches the platform through the guest agent's socket, so
+# it starts after the guest agent but does not need it to start: it says hello
+# again once the socket answers. It holds no platform credential.
+After=bbraft-guest.service network-online.target
+Wants=bbraft-guest.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=user
+Group=user
+WorkingDirectory=~
+ExecStart=/usr/local/bin/bbraft-guest agent-server
+Restart=always
+RestartSec=1
+# The harness processes belong to this unit's cgroup: a stop or a restart
+# ends them with it (the default KillMode=control-group).
+
+[Install]
+WantedBy=multi-user.target

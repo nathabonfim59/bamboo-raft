@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/jsontext"
-	"encoding/json/v2"
 	"errors"
 	"io"
 	"maps"
@@ -208,8 +207,15 @@ type attachResult struct {
 // any response bytes, then streams frames until a terminal event, reconnect or
 // client cancellation. One pump goroutine owns Recv and is joined before
 // return. The HTTP context only cancels this RPC; it never signals the process.
+//
+// The request's API key is read again while the stream is open
+// ([auth.WatchKey]); once it is revoked or expires the stream ends with an
+// api_key_revoked or api_key_expired error frame at the emitted offsets
+// (the process keeps running, as for any detach).
 func (h *commandAttachHandler) serveAttach(w http.ResponseWriter, r *http.Request, client nodev1.NodeClient, state SandboxState, owner uuid.UUID, sandboxID string, processID uint32, stdoutOffset, stderrOffset int64) {
-	streamCtx, cancelStream := context.WithCancel(r.Context())
+	keyCtx, stopKeyWatch := auth.WatchKey(r.Context())
+	defer stopKeyWatch()
+	streamCtx, cancelStream := context.WithCancel(keyCtx)
 	results, pumpDone := h.startAttachPump(streamCtx, client, &nodev1.AttachProcessRequest{
 		SandboxId:    sandboxID,
 		ProcessId:    processID,
@@ -227,6 +233,12 @@ func (h *commandAttachHandler) serveAttach(w http.ResponseWriter, r *http.Reques
 	select {
 	case <-r.Context().Done():
 		return
+	case <-keyCtx.Done():
+		if r.Context().Err() != nil {
+			return
+		}
+		apierr.WriteError(w, r, auth.KeyEndedError(auth.KeyEnded(keyCtx), false))
+		return
 	case <-bootstrap.C:
 		h.commands.logger.WarnContext(r.Context(), "api: command attach bootstrap timed out",
 			"process_id", processID)
@@ -235,6 +247,10 @@ func (h *commandAttachHandler) serveAttach(w http.ResponseWriter, r *http.Reques
 	case res, ok := <-results:
 		if !ok {
 			if r.Context().Err() != nil {
+				return
+			}
+			if keyErr := auth.KeyEnded(keyCtx); keyErr != nil {
+				apierr.WriteError(w, r, auth.KeyEndedError(keyErr, false))
 				return
 			}
 			h.commands.logger.WarnContext(r.Context(), "api: command attach ended before attached",
@@ -246,6 +262,10 @@ func (h *commandAttachHandler) serveAttach(w http.ResponseWriter, r *http.Reques
 	}
 	bootstrap.Stop()
 	if r.Context().Err() != nil {
+		return
+	}
+	if keyErr := auth.KeyEnded(keyCtx); keyErr != nil {
+		apierr.WriteError(w, r, auth.KeyEndedError(keyErr, false))
 		return
 	}
 	if first.err != nil {
@@ -328,6 +348,12 @@ func (h *commandAttachHandler) serveAttach(w http.ResponseWriter, r *http.Reques
 		select {
 		case <-r.Context().Done():
 			return
+		case <-keyCtx.Done():
+			if r.Context().Err() != nil {
+				return
+			}
+			h.writeAttachKeyEnded(encoder, controller, processID, stdout, stderr, auth.KeyEnded(keyCtx))
+			return
 		case <-reconnect.C:
 			_ = h.writeAttachReconnect(encoder, controller, stdout, stderr)
 			return
@@ -340,6 +366,11 @@ func (h *commandAttachHandler) serveAttach(w http.ResponseWriter, r *http.Reques
 			heartbeat.Reset(h.heartbeat)
 		case res, ok := <-results:
 			if r.Context().Err() != nil {
+				return
+			}
+			if keyErr := auth.KeyEnded(keyCtx); keyErr != nil {
+				// The pump saw the key's cancel first.
+				h.writeAttachKeyEnded(encoder, controller, processID, stdout, stderr, keyErr)
 				return
 			}
 			if !ok {
@@ -623,6 +654,13 @@ func (h *commandAttachHandler) writeAttachStreamError(encoder *jsontext.Encoder,
 	_ = h.writeFrame(encoder, controller, frame)
 }
 
+// writeAttachKeyEnded writes the terminal error frame of a stream whose API
+// key was revoked or expired, at the emitted offsets like any stream error.
+// keyErr is what auth.KeyEnded returned.
+func (h *commandAttachHandler) writeAttachKeyEnded(encoder *jsontext.Encoder, controller *http.ResponseController, processID uint32, stdout, stderr attachStreamOffset, keyErr error) {
+	h.writeAttachStreamError(encoder, controller, processID, stdout, stderr, auth.KeyEndedError(keyErr, true))
+}
+
 // writeAttachSetupError writes a pre-header failure as a normal API error
 // envelope, mapping the node status like the status endpoint.
 func (h *commandAttachHandler) writeAttachSetupError(w http.ResponseWriter, r *http.Request, processID uint32, state SandboxState, err error) {
@@ -651,33 +689,8 @@ func (h *commandAttachHandler) writeAttachProtocolError(w http.ResponseWriter, r
 // deadlines. A genuine deadline-set, encode, flush or deadline-clear error is a
 // writer failure: the caller cancels the RPC, joins the pump and writes no
 // second terminal frame.
-func (h *commandAttachHandler) writeFrame(encoder *jsontext.Encoder, controller *http.ResponseController, frame CommandAttachFrame) (err error) {
-	deadlineSet := false
-	if h.writeTimeout > 0 {
-		setErr := controller.SetWriteDeadline(time.Now().Add(h.writeTimeout))
-		switch {
-		case setErr == nil:
-			deadlineSet = true
-		case errors.Is(setErr, http.ErrNotSupported):
-		default:
-			return setErr
-		}
-	}
-	if deadlineSet {
-		defer func() {
-			clearErr := controller.SetWriteDeadline(time.Time{})
-			if clearErr != nil && !errors.Is(clearErr, http.ErrNotSupported) && err == nil {
-				err = clearErr
-			}
-		}()
-	}
-	if err = json.MarshalEncode(encoder, frame); err != nil {
-		return err
-	}
-	if err = controller.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-		return err
-	}
-	return nil
+func (h *commandAttachHandler) writeFrame(encoder *jsontext.Encoder, controller *http.ResponseController, frame CommandAttachFrame) error {
+	return writeFrameDeadline(encoder, controller, h.writeTimeout, frame)
 }
 
 // startAttachPump starts the one goroutine that calls AttachProcess and reads
@@ -777,8 +790,8 @@ func commandAttachExitFrame(process *nodev1.Process, stdoutOffset, stderrOffset 
 		if process.Exit.ExitCode != nil {
 			frame.ExitCode = Some(int(*process.Exit.ExitCode))
 		}
-		if process.Exit.Signal != "" {
-			frame.Signal = Some(process.Exit.Signal)
+		if signal := nodeSignal(process.Exit.Signal); signal != "" {
+			frame.Signal = Some(signal)
 		}
 	}
 	return frame

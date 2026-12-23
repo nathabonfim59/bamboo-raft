@@ -41,6 +41,17 @@ func ActiveStates() []SandboxState {
 	}
 }
 
+// StartingState reports whether a sandbox in the state is being started: it has
+// or gets a machine, and nobody is let in yet.
+func StartingState(state SandboxState) bool {
+	switch state {
+	case StateInit, StateProvisioning, StateProvisioned, StateCloning:
+		return true
+	default:
+		return false
+	}
+}
+
 // Sandbox is one sandbox row. Plaintext env is not part of the row: it is
 // sealed at rest (env_sealed) and only [Store.DecryptSandboxEnvForNode]
 // opens it, so no ordinary read, log line or error can leak it.
@@ -90,6 +101,10 @@ type Sandbox struct {
 	// SnapshotsEnabled is false for sandboxes created with snapshots off: the
 	// worker never uploads their disk.
 	SnapshotsEnabled bool
+	// Monitoring is false for sandboxes created (or forked) with monitoring
+	// off: no command or process output, process list or sample is kept for
+	// them, and their history, processes and metrics reads answer 409.
+	Monitoring bool
 	// NextSnapshotAt is when the snapshot worker should take the next
 	// generation; nil means due now.
 	NextSnapshotAt *time.Time
@@ -98,11 +113,46 @@ type Sandbox struct {
 	DiskNodeID *string
 	// HydratedAt, DataExpiredAt and LastRecoverAt record disk hydration from
 	// the object store, expiry of the stored data and the last recovery.
+	// HydratedAt is nil while a restore is pending and for a sandbox that
+	// never restored.
 	HydratedAt, DataExpiredAt, LastRecoverAt *time.Time
+	// HydrationPending is true from the admission of a restore from the
+	// object store until its disk is fully local (the node reported the VM
+	// hydrated). A sandbox that restored nothing is never pending.
+	HydrationPending bool
+	// KeptDiskUnsaved is true while the stopped disk on DiskNodeID holds
+	// writes that no completed generation has: the server archived the sandbox
+	// itself and could not snapshot the disk. The sandbox then only resumes on
+	// that node and its disk is never evicted. READY clears it, and so does a
+	// later stop that saved the disk.
+	KeptDiskUnsaved bool
+	// EnvironmentVersionID is the pinned environment version; nil for a noEnv
+	// sandbox and for one from before migration 00026. NoEnv is one-way.
+	EnvironmentVersionID *uuid.UUID
+	NoEnv                bool
+	// EnvironmentRevision is the last revision committed for an
+	// ApplyEnvironment call, EnvDelivery how variables reach the guest, and
+	// Disk what the disk may still hold of an environment (see
+	// start_environment.go).
+	EnvironmentRevision int64
+	EnvDelivery         EnvDelivery
+	Disk                DiskRecord
+	// EnvApplyingVersionID is set from the commit of an upgrade's revision until
+	// its outcome is recorded: a call may have put this version in force in the
+	// running VM although the pin names another (environment_upgrade.go).
+	EnvApplyingVersionID *uuid.UUID
 	// SSH is the endpoint+host-key pair a successful AddSSHKey produced for
 	// the current boot. It is nil until the API stores one and is cleared by
 	// every state change that leaves the ready-ish states.
-	SSH       *SSHAccess
+	SSH *SSHAccess
+	// Degraded is set while the sandbox is running but its node cannot fully
+	// reach the guest agent; nil means healthy. It is cleared by every change
+	// that ends the boot (see health.go).
+	Degraded *Degradation
+	// MachineID is the sandbox's 32-hex machine id, assigned once when the row
+	// is made and never changed; empty for a sandbox from before Phase 5
+	// (migration 00036), which keeps the machine id and hostname of its disk.
+	MachineID string
 	CreatedAt time.Time
 	UpdatedAt time.Time
 	DeletedAt *time.Time
@@ -131,7 +181,10 @@ const sandboxCols = `id, owner_id, state, machine_type, name, labels, node_id,
 	version, expires_at, error_reason, snapshot_id, snapshot_pin, from_snapshot_id,
 	created_at, updated_at, deleted_at, ssh_endpoint, ssh_host_key,
 	chain_id, snapshots_enabled, next_snapshot_at, disk_node_id,
-	hydrated_at, data_expired_at, last_recover_at, from_manifest_key`
+	hydrated_at, data_expired_at, last_recover_at, from_manifest_key, hydration_pending,
+	health, health_reason, degraded_since, kept_disk_unsaved,
+	environment_version_id, no_env, environment_revision, env_delivery,
+	disk_env_versions::text[], disk_foreign, monitoring, env_applying_version_id, machine_id`
 
 func scanSandbox(row scanner) (Sandbox, error) {
 	var (
@@ -145,6 +198,11 @@ func scanSandbox(row scanner) (Sandbox, error) {
 		desiredDisk  int64
 		sshEndpoint  *string
 		sshHostKey   *string
+		health       *string
+		healthReason *string
+		degradedAt   *time.Time
+		diskVersions []string
+		machineID    *string
 	)
 	err := row.Scan(&s.ID, &s.OwnerID, &s.State, &s.MachineType, &s.Name,
 		&labels, &s.NodeID,
@@ -157,9 +215,28 @@ func scanSandbox(row scanner) (Sandbox, error) {
 		&s.CreatedAt, &s.UpdatedAt, &s.DeletedAt,
 		&sshEndpoint, &sshHostKey,
 		&s.ChainID, &s.SnapshotsEnabled, &s.NextSnapshotAt, &s.DiskNodeID,
-		&s.HydratedAt, &s.DataExpiredAt, &s.LastRecoverAt, &s.FromManifestKey)
+		&s.HydratedAt, &s.DataExpiredAt, &s.LastRecoverAt, &s.FromManifestKey, &s.HydrationPending,
+		&health, &healthReason, &degradedAt, &s.KeptDiskUnsaved,
+		&s.EnvironmentVersionID, &s.NoEnv, &s.EnvironmentRevision, &s.EnvDelivery,
+		&diskVersions, &s.Disk.Foreign, &s.Monitoring, &s.EnvApplyingVersionID, &machineID)
 	if err != nil {
 		return Sandbox{}, err
+	}
+	if machineID != nil {
+		s.MachineID = *machineID
+	}
+	if s.Disk.Versions, err = parseUUIDs(diskVersions); err != nil {
+		return Sandbox{}, err
+	}
+	if health != nil {
+		d := &Degradation{}
+		if healthReason != nil {
+			d.Reason = *healthReason
+		}
+		if degradedAt != nil {
+			d.Since = *degradedAt
+		}
+		s.Degraded = d
 	}
 	s.Reserved = Resources{VCPUs: uint32(reservedVCPU), MemoryMiB: uint64(reservedMem), DiskGiB: uint64(reservedDisk)}
 	s.Desired = Resources{VCPUs: uint32(desiredVCPU), MemoryMiB: uint64(desiredMem), DiskGiB: uint64(desiredDisk)}
@@ -194,14 +271,48 @@ type CreateSandboxParams struct {
 	Name        string
 	Labels      map[string]string
 	Env         map[string]string
+	// Subdomain, when set, stores a caller-chosen subdomain instead of a
+	// generated one: it is validated like a PATCH subdomain
+	// ([ErrInvalidSubdomain]) and a collision answers [ErrSubdomainTaken]
+	// rather than triggering a retry.
+	Subdomain   *string
 	ExpiresAt   *time.Time
 	TTLSeconds  *int
 	NodeID      string
 	Reserve     Resources
 	MaxAttempts int
+
+	// TakePool asks for a ready pool VM of MachineType sized exactly
+	// Reserve (see [takePoolVMTx]) on a node whose inventory is newer than
+	// PoolFresh, not stale for PoolMaxAge (-pool.max-age, required). With one, the sandbox gets the pool VM's id, node and
+	// machine id (ID and NodeID are replaced; env and setup are sealed to the
+	// new id) and the provision job assigns the VM instead of creating one.
+	// Without one the create answers [ErrNoPoolVM] and writes nothing. Only
+	// for a create from nothing: not with Restore, FromManifest, ShareID or
+	// HostedPorts (whose tokens are bound to the id the caller minted).
+	TakePool   bool
+	PoolFresh  time.Duration
+	PoolMaxAge time.Duration
+	// PoolAgents is the server's canonical -pool.agents: a take only hands out
+	// a VM installed with exactly that set ([PoolVM.Agents]).
+	PoolAgents string
+	// YieldPool lets the reservation on NodeID, when the node is full, give
+	// up ready pool VMs on it (see [yieldPoolTx]); the provision job deletes
+	// them before its CreateVM.
+	YieldPool bool
+
 	// SnapshotsEnabled turns periodic object-store snapshots on or off for
 	// the sandbox; nil means on.
 	SnapshotsEnabled *bool
+	// Monitoring turns the recording of command and process output on or off
+	// for the sandbox. nil takes the setting a copy of the same account was made
+	// with (Restore, FromManifest); without one, or with a copy of another
+	// account, it means on.
+	Monitoring *bool
+
+	// CreatedByKeyID is the api_keys row of the key that made the request; nil
+	// for no key.
+	CreatedByKeyID *uuid.UUID
 
 	// IdempotencyKey and RequestSHA256 together opt into exactly-once
 	// create. RequestSHA256 is the hash of the raw request body.
@@ -216,23 +327,48 @@ type CreateSandboxParams struct {
 	Restore *SnapshotSource
 
 	// FromManifest, when set, creates the sandbox from one completed
-	// object-store generation: the row keeps the manifest key, the provision
-	// job boots CreateVM from_manifest and records SourceGenerationID (which
-	// must name the generation whose manifest_key is FromManifest) so the
-	// chunk collector keeps its chunks while the job is active. The
+	// object-store generation: the row keeps the manifest key, starts with
+	// hydration_pending set and SourceGenerationID (which must name the
+	// generation whose manifest_key is FromManifest) as its restore source,
+	// and the provision job boots CreateVM from_manifest and records
+	// SourceGenerationID too, so the chunk collector keeps its chunks while
+	// the job is active and the restore hydrates. The
 	// transaction locks the generation row FOR SHARE and refuses with
 	// [ErrSnapshotNotFound] unless it is completed, unpurged and has that
 	// manifest key, and with [ErrSnapshotDiskTooSmall] when Reserve.DiskGiB
-	// is smaller than its disk. It does NOT check the generation's owner:
+	// is smaller than its disk. A generation its owner deleted is refused
+	// too, unless the create restores through a ready saved snapshot of it
+	// (SavedSnapshotID, or the one ShareID deploys). It does NOT check the
+	// generation's owner:
 	// the caller authorizes the source (a share deploys another account's
 	// generation). Exclusive with Restore.
 	FromManifest       string
 	SourceGenerationID *uuid.UUID
 
+	// SavedSnapshotID, when set with FromManifest, is the saved_snapshots
+	// row the generation was resolved from (the name's current row at
+	// admission). The sandbox records it so its restores use, and the
+	// owner's own restores teach, that snapshot's prefetch list. It is kept
+	// only if the row still points at SourceGenerationID.
+	SavedSnapshotID *uuid.UUID
+
 	// ShareID, when set, is the snapshot_shares row that authorized a
 	// cross-account restore. The create records one use of it in the same
 	// transaction (a code revoked meanwhile answers [ErrSnapshotNotFound]).
 	ShareID string
+
+	// HostedPorts are hosted with the sandbox, in the same transaction. The
+	// ports must be distinct and at most [MaxHostedPorts].
+	HostedPorts []HostedPortSpec
+
+	// Environment chooses the environment version to pin: its latest, or the
+	// default environment's. An unknown name answers [ErrUnknownEnvironment];
+	// variables that are too many or too large together with Env answer a
+	// *[environments.ValidationError]. A copy of a noEnv sandbox is noEnv
+	// whatever is asked.
+	Environment EnvironmentChoice
+	// Setup is what the first start does once.
+	Setup SetupInput
 }
 
 // MaxTTLSeconds is the Phase 0.5 upper bound for create TTLSeconds (30
@@ -296,6 +432,9 @@ func (s *Store) CreateSandbox(ctx context.Context, p CreateSandboxParams) (Creat
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
+	if err := s.ensurePinnable(ctx, prep.p.Owner, prep.p.Environment); err != nil {
+		return CreateSandboxResult{}, err
+	}
 	var out CreateSandboxResult
 	err = s.runTx(ctx, "create sandbox", func(ctx context.Context, tx pgx.Tx) error {
 		// Replay lives inside the capacity transaction, after a per
@@ -314,13 +453,26 @@ func (s *Store) CreateSandbox(ctx context.Context, p CreateSandboxParams) (Creat
 				return nil
 			}
 		}
-		res, err := createSandboxTx(ctx, tx, prep)
+		// After the replay: a replayed create starts nothing and counts
+		// nothing.
+		account, err := s.lockQuotaTx(ctx, tx, prep.p.Owner)
 		if err != nil {
+			return err
+		}
+		res, err := s.createSandboxTx(ctx, tx, prep)
+		if err != nil {
+			return err
+		}
+		if err := admitStartsTx(ctx, tx, account, startCreate, res.Sandbox); err != nil {
 			return err
 		}
 		out = res
 		if prep.p.IdempotencyKey != "" {
-			return insertCreateKeyTx(ctx, tx, prep.p, nil)
+			// The key names the sandbox made: a pool take's id, not the one
+			// the caller minted.
+			keyed := prep.p
+			keyed.ID = res.Sandbox.ID
+			return insertCreateKeyTx(ctx, tx, keyed, nil)
 		}
 		return nil
 	})
@@ -350,9 +502,17 @@ func (s *Store) prepareCreate(p CreateSandboxParams) (preparedCreate, error) {
 	if (p.FromManifest == "") != (p.SourceGenerationID == nil) {
 		return preparedCreate{}, errors.New("db: create from a manifest needs both the manifest key and its generation id")
 	}
+	if err := validateCreateHostedPorts(p.HostedPorts); err != nil {
+		return preparedCreate{}, err
+	}
 	labels, err := marshalStringMap(p.Labels)
 	if err != nil {
 		return preparedCreate{}, err
+	}
+	if p.Subdomain != nil {
+		if err := ValidateSubdomain(*p.Subdomain); err != nil {
+			return preparedCreate{}, err
+		}
 	}
 	envSealed, err := s.sealEnv(p.Env, p.Owner, p.ID)
 	if err != nil {
@@ -370,9 +530,34 @@ func (s *Store) prepareCreate(p CreateSandboxParams) (preparedCreate, error) {
 // createSandboxTx reserves capacity on the chosen node and writes the
 // sandbox, its first event and the provision job inside the caller's
 // transaction. The idempotency key is the caller's.
-func createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCreate) (CreateSandboxResult, error) {
+func (s *Store) createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCreate) (CreateSandboxResult, error) {
 	p := prep.p
 	var out CreateSandboxResult
+
+	// A pool take comes first and replaces the id and the node: everything
+	// below writes the pool VM's id.
+	var pooled *PoolVM
+	if p.TakePool {
+		if p.Restore != nil || p.FromManifest != "" || p.ShareID != "" || len(p.HostedPorts) > 0 || p.YieldPool {
+			return CreateSandboxResult{}, errors.New("db: only a create from nothing may take a pool vm")
+		}
+		vm, err := takePoolVMTx(ctx, tx, p.MachineType, p.Reserve, p.PoolFresh, p.PoolMaxAge, p.PoolAgents)
+		if err != nil {
+			return CreateSandboxResult{}, err
+		}
+		pooled = &vm
+		p.ID, p.NodeID, p.Reserve = vm.ID, vm.NodeID, vm.Reserved
+		if prep.envSealed, err = s.sealEnv(p.Env, p.Owner, p.ID); err != nil {
+			return CreateSandboxResult{}, err
+		}
+	}
+
+	// The account's snapshots and monitoring defaults, read under the lock a
+	// change of them waits for (accountDefaultsTx).
+	var err error
+	if p.SnapshotsEnabled, p.Monitoring, err = accountDefaultsTx(ctx, tx, p.Owner, p.SnapshotsEnabled, p.Monitoring); err != nil {
+		return CreateSandboxResult{}, err
+	}
 
 	// A restore pins its exact generation before anything else so the
 	// artifact cannot be retired and cleaned up while this transaction is
@@ -380,6 +565,11 @@ func createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCreate) (Creat
 	var (
 		snapshotRowID  *uuid.UUID
 		fromSnapshotID string
+		// A fresh disk holds nothing of an environment.
+		disk           = DiskRecord{Versions: []uuid.UUID{}}
+		inheritedNoEnv bool
+		// What a create that names no setting gets.
+		monitoring = true
 	)
 	if p.Restore != nil {
 		snapshot, err := lockRestoreSourceTx(ctx, tx, p.Owner, p.NodeID, p.Reserve, *p.Restore)
@@ -389,16 +579,27 @@ func createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCreate) (Creat
 		rowID := snapshot.ID
 		snapshotRowID = &rowID
 		fromSnapshotID = snapshot.ArtifactID
+		copied, err := savedDiskTx(ctx, tx, rowID)
+		if err != nil {
+			return CreateSandboxResult{}, err
+		}
+		disk, inheritedNoEnv = copied.recordFor(p.Owner), copied.noEnv
+		monitoring = copied.monitoringFor(p.Owner)
 	}
-	var image string
+	var (
+		image       string
+		sourceOwner any // the generation's owner (prefetch source lookup); nil without a manifest
+	)
 	if p.FromManifest != "" {
 		var (
 			genOwner uuid.UUID
 			err      error
 		)
-		if image, genOwner, err = lockGenerationSourceTx(ctx, tx, *p.SourceGenerationID, p.FromManifest, p.Reserve); err != nil {
+		if image, genOwner, err = lockGenerationSourceTx(ctx, tx, *p.SourceGenerationID, p.FromManifest, p.Reserve,
+			p.SavedSnapshotID, p.ShareID); err != nil {
 			return CreateSandboxResult{}, err
 		}
+		sourceOwner = genOwner
 		// A generation may belong to another account only through an
 		// active share code, checked and use-counted here in the same
 		// transaction. Without one it is indistinguishable from a missing
@@ -410,37 +611,51 @@ func createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCreate) (Creat
 		} else if genOwner != p.Owner {
 			return CreateSandboxResult{}, ErrSnapshotNotFound
 		}
+		copied, err := generationDiskTx(ctx, tx, *p.SourceGenerationID)
+		if err != nil {
+			return CreateSandboxResult{}, err
+		}
+		if err := savedMonitoringTx(ctx, tx, &copied, p.SavedSnapshotID, *p.SourceGenerationID); err != nil {
+			return CreateSandboxResult{}, err
+		}
+		disk, inheritedNoEnv = copied.recordFor(p.Owner), copied.noEnv
+		monitoring = copied.monitoringFor(p.Owner)
+	}
+	pin, err := pinCreateTx(ctx, tx, p.Owner, p.Environment, inheritedNoEnv)
+	if err != nil {
+		return CreateSandboxResult{}, err
+	}
+	if err := s.checkMergedEnvTx(ctx, tx, pin, func() (map[string]string, error) { return p.Env, nil }); err != nil {
+		return CreateSandboxResult{}, err
 	}
 
+	// Capacity next: the node row lock serializes concurrent reservations
+	// for the same node. A pool take already holds its VM's reservation.
+	var yielded []string
+	if pooled == nil {
+		if yielded, err = reserveCreateTx(ctx, tx, p.NodeID, p.Reserve, p.YieldPool); err != nil {
+			return CreateSandboxResult{}, err
+		}
+	}
 	payload, err := marshalJobPayload(ProvisionPayload{
 		NodeID:       p.NodeID,
 		Resources:    p.Reserve,
 		FromSnapshot: fromSnapshotID,
 		FromManifest: p.FromManifest,
 		Image:        image,
+		FromPool:     pooled != nil,
+		YieldPool:    yielded,
 	})
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
 
-	// Capacity next: the node row lock serializes concurrent reservations
-	// for the same node.
-	tag, err := tx.Exec(ctx, `
-		UPDATE nodes SET
-			reserved_vcpus = reserved_vcpus + $2,
-			reserved_memory_mib = reserved_memory_mib + $3,
-			reserved_disk_gib = reserved_disk_gib + $4,
-			updated_at = now()
-		WHERE id = $1
-		  AND reserved_vcpus + $2 <= total_vcpus
-		  AND reserved_memory_mib + $3 <= total_memory_mib
-		  AND reserved_disk_gib + $4 <= total_disk_gib`,
-		p.NodeID, p.Reserve.VCPUs, p.Reserve.MemoryMiB, p.Reserve.DiskGiB)
+	machineID, err := newMachineID()
 	if err != nil {
-		return CreateSandboxResult{}, fmtError("create sandbox reserve", err)
+		return CreateSandboxResult{}, err
 	}
-	if tag.RowsAffected() == 0 {
-		return CreateSandboxResult{}, noCapacityOrMissing(ctx, tx, p.NodeID)
+	if pooled != nil {
+		machineID = pooled.MachineID
 	}
 
 	var expires any
@@ -455,26 +670,47 @@ func createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCreate) (Creat
 	if snapshotRowID != nil {
 		snapshotArg = *snapshotRowID
 	}
-	row := tx.QueryRow(ctx, `
-		INSERT INTO sandboxes (id, owner_id, state, machine_type, name, labels, env_sealed,
-			node_id, reserved_vcpus, reserved_memory_mib, reserved_disk_gib,
-			desired_vcpus, desired_memory_mib, desired_disk_gib,
-			expires_at, ttl_seconds,
-			snapshot_id, snapshot_pin, from_snapshot_id,
-			chain_id, snapshots_enabled, disk_node_id, from_manifest_key, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11,
-			$9, $10, $11,
-			CASE WHEN $12::integer IS NULL THEN $13 ELSE now() + make_interval(secs => $12::integer) END,
-			$12,
-			$14, $15, $16,
-			$17, COALESCE($18::boolean, true), $8, $19, now())
-		RETURNING `+sandboxCols,
-		p.ID, p.Owner, StateProvisioning, p.MachineType, p.Name, prep.labels, prep.envSealed,
-		p.NodeID, p.Reserve.VCPUs, p.Reserve.MemoryMiB, p.Reserve.DiskGiB, ttl, expires,
-		snapshotArg, p.Restore != nil, fromSnapshotID, uuid.NewV7(), p.SnapshotsEnabled, p.FromManifest)
-	out.Sandbox, err = scanSandbox(row)
+	out.Sandbox, err = s.insertSandboxSlugTx(ctx, tx, "create sandbox", p.Subdomain, func(subdomain string) (Sandbox, error) {
+		row := tx.QueryRow(ctx, `
+			INSERT INTO sandboxes (id, owner_id, state, machine_type, name, labels, env_sealed,
+				node_id, reserved_vcpus, reserved_memory_mib, reserved_disk_gib,
+				desired_vcpus, desired_memory_mib, desired_disk_gib,
+				expires_at, ttl_seconds,
+				snapshot_id, snapshot_pin, from_snapshot_id,
+				chain_id, snapshots_enabled, disk_node_id, from_manifest_key,
+				hydration_pending, restore_source_generation_id,
+				from_saved_snapshot_id, from_share_id, subdomain, created_at,
+				environment_version_id, no_env, disk_env_versions, disk_foreign, monitoring, machine_id, created_by_key_id)
+			VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11,
+				$9, $10, $11,
+				CASE WHEN $12::integer IS NULL THEN $13 ELSE now() + make_interval(secs => $12::integer) END,
+				$12,
+				$14, $15, $16,
+				$17, COALESCE($18::boolean, true), $8, $19,
+				$20::uuid IS NOT NULL, $20,
+				-- the saved snapshot row admission resolved, kept only if it still
+				-- is the generation's own row of the generation's owner; it
+				-- decides whose prefetch list a restore uses
+				(SELECT sv.id FROM saved_snapshots sv
+				 WHERE sv.id = $21::uuid AND sv.generation_id = $20 AND sv.owner_id = $22::uuid),
+				NULLIF($23::text, ''), $24, now(),
+				$25::uuid, $26, $27::text[]::uuid[], $28, COALESCE($29::boolean, $30::boolean), $31, $32)
+			RETURNING `+sandboxCols,
+			p.ID, p.Owner, StateProvisioning, p.MachineType, p.Name, prep.labels, prep.envSealed,
+			p.NodeID, p.Reserve.VCPUs, p.Reserve.MemoryMiB, p.Reserve.DiskGiB, ttl, expires,
+			snapshotArg, p.Restore != nil, fromSnapshotID, uuid.NewV7(), p.SnapshotsEnabled, p.FromManifest,
+			p.SourceGenerationID, p.SavedSnapshotID, sourceOwner, p.ShareID, subdomain,
+			pin.versionID(), pin.noEnv, uuidTexts(disk.Versions), disk.Foreign, p.Monitoring, monitoring, machineID, p.CreatedByKeyID)
+		return scanSandbox(row)
+	})
 	if err != nil {
-		return CreateSandboxResult{}, fmtError("create sandbox insert", err)
+		return CreateSandboxResult{}, err
+	}
+	if err := s.insertSetupTx(ctx, tx, p.Owner, p.ID, p.Setup); err != nil {
+		return CreateSandboxResult{}, err
+	}
+	if err := insertCreateHostedPortsTx(ctx, tx, p.Owner, p.ID, p.HostedPorts); err != nil {
+		return CreateSandboxResult{}, err
 	}
 
 	if err := insertEventTx(ctx, tx, out.Sandbox, EventInput{Type: EventStatePrefix + string(StateProvisioning)}); err != nil {
@@ -589,6 +825,34 @@ func (s *Store) SetIdempotencyResponse(ctx context.Context, owner uuid.UUID, key
 	return nil
 }
 
+// reserveCreateTx makes a create's reservation on nodeID. With yield, a full
+// node first gives up ready pool VMs ([yieldPoolTx]) and their ids are
+// answered; otherwise a full node is [ErrNoCapacity] and an unknown one
+// [ErrNotFound].
+func reserveCreateTx(ctx context.Context, tx pgx.Tx, nodeID string, need Resources, yield bool) ([]string, error) {
+	tag, err := tx.Exec(ctx, `
+		UPDATE nodes SET
+			reserved_vcpus = reserved_vcpus + $2,
+			reserved_memory_mib = reserved_memory_mib + $3,
+			reserved_disk_gib = reserved_disk_gib + $4,
+			updated_at = now()
+		WHERE id = $1
+		  AND reserved_vcpus + $2 <= total_vcpus
+		  AND reserved_memory_mib + $3 <= total_memory_mib
+		  AND reserved_disk_gib + $4 <= total_disk_gib`,
+		nodeID, need.VCPUs, need.MemoryMiB, need.DiskGiB)
+	if err != nil {
+		return nil, fmtError("create sandbox reserve", err)
+	}
+	if tag.RowsAffected() != 0 {
+		return nil, nil
+	}
+	if !yield {
+		return nil, noCapacityOrMissing(ctx, tx, nodeID)
+	}
+	return yieldPoolTx(ctx, tx, nodeID, need)
+}
+
 // noCapacityOrMissing distinguishes a full node from an unknown one after a
 // failed in-transaction reservation.
 func noCapacityOrMissing(ctx context.Context, tx pgx.Tx, nodeID string) error {
@@ -634,10 +898,34 @@ type TransitionParams struct {
 	ErrorReason     string
 	Event           EventInput
 	Job             *JobInput
-	// Hydrated sets hydrated_at to now and records a [EventSandboxHydrated]
-	// event in the same move: the disk of a restore from the object store is
-	// fully local (Restores are eager, so this goes with READY).
+	// Restored marks the READY move of a restore from the object store:
+	// [Store.TransitionSandboxJob] records the job's source generation as the
+	// sandbox's restore source (the chunk collector keeps it). It leaves
+	// hydration_pending as admission set it.
+	Restored bool
+	// Hydrated records that the restored disk is fully local in the same
+	// move: hydrated_at is set to HydratedAt, hydration_pending is cleared and
+	// an [EventSandboxHydrated] event is written. The boot sets it only when
+	// the READY VM reports itself hydrated (an eager restore); a lazy restore
+	// is finished later by [Store.MarkHydrated]. For
+	// [Store.TransitionSandboxJob] it implies Restored.
 	Hydrated bool
+	// HydratedAt is when the node reported the disk hydrated; zero means the
+	// database's now(). Used only with Hydrated.
+	HydratedAt time.Time
+	// DiskScrubbed records that this start scrubbed the disk of everything
+	// another environment left (see [DiskRecord]). Only
+	// [Store.TransitionSandboxJob] uses it, on the move to ready.
+	DiskScrubbed bool
+}
+
+// hydratedAtArg is the hydrated_at argument of a Hydrated move: nil makes
+// the SQL fall back to now().
+func hydratedAtArg(p TransitionParams) any {
+	if !p.Hydrated || p.HydratedAt.IsZero() {
+		return nil
+	}
+	return p.HydratedAt
 }
 
 // ErrNoOwner rejects writes that would operate without an explicit owner.
@@ -659,7 +947,18 @@ func (s *Store) TransitionSandbox(ctx context.Context, p TransitionParams) (Sand
 	}
 	var out Sandbox
 	err := s.runTx(ctx, "transition sandbox", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if p.To == StateArchived {
+			if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+				return err
+			}
+		}
+
 		if err := validateFollowUpJob(&p); err != nil {
+			return err
+		}
+		previous, err := lockSandboxStateTx(ctx, tx, p.Owner, p.SandboxID)
+		if err != nil {
 			return err
 		}
 		row := tx.QueryRow(ctx, `
@@ -667,12 +966,15 @@ func (s *Store) TransitionSandbox(ctx context.Context, p TransitionParams) (Sand
 				state = $3, version = version + 1, error_reason = $4,
 				ssh_endpoint = CASE WHEN $3 IN ('ready', 'idle', 'running') THEN ssh_endpoint ELSE NULL END,
 				ssh_host_key = CASE WHEN $3 IN ('ready', 'idle', 'running') THEN ssh_host_key ELSE NULL END,
-				hydrated_at = CASE WHEN $7 THEN now() ELSE hydrated_at END,
+				hydrated_at = CASE WHEN $7 THEN COALESCE($8::timestamptz, now()) ELSE hydrated_at END,
+				hydration_pending = hydration_pending AND NOT $7,
+				good_generation_id = CASE WHEN $3 = 'ready' THEN NULL ELSE good_generation_id END,
+				kept_disk_unsaved = kept_disk_unsaved AND $3 <> 'ready',
 				updated_at = now()
 			WHERE id = $1 AND owner_id = $6 AND version = $2 AND state = ANY($5) AND deleted_at IS NULL
 			RETURNING `+sandboxCols,
-			p.SandboxID, p.ExpectedVersion, p.To, p.ErrorReason, statesToStrings(p.FromStates), p.Owner, p.Hydrated)
-		var err error
+			p.SandboxID, p.ExpectedVersion, p.To, p.ErrorReason, statesToStrings(p.FromStates), p.Owner, p.Hydrated,
+			hydratedAtArg(p))
 		out, err = scanSandbox(row)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return transitionError(ctx, tx, p)
@@ -682,8 +984,14 @@ func (s *Store) TransitionSandbox(ctx context.Context, p TransitionParams) (Sand
 			// not re-classify it as a guard mismatch.
 			return fmtError("transition sandbox", err)
 		}
-		if err := insertEventTx(ctx, tx, out, p.Event); err != nil {
+		if err := insertStateEventTx(ctx, tx, out, previous, p.Event); err != nil {
 			return err
+		}
+		if p.To == StateArchived {
+			// Zero data retention: no writer of the archived state keeps a sandbox.
+			if out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false); err != nil {
+				return err
+			}
 		}
 		if p.Hydrated {
 			if err := insertEventTx(ctx, tx, out, EventInput{Type: EventSandboxHydrated}); err != nil {
@@ -848,14 +1156,27 @@ func (s *Store) ListSandboxes(ctx context.Context, q SandboxListQuery) ([]Sandbo
 
 // SandboxesExpiring returns up to limit live sandboxes in an active state
 // whose TTL passed before the given time, oldest deadline first. The TTL
-// reaper turns each into an accepted deletion.
+// reaper turns each into an accepted deletion. A sandbox is skipped while an
+// agent's prompt run is running in it AND its agent showed activity in the
+// last [AgentActiveWindow] (an event written or replaced, message text
+// appended, a run started): its run start and its agent events push the
+// deadline (agent_state.go). A VM that reported a run running and then went
+// silent is reaped like any other.
 func (s *Store) SandboxesExpiring(ctx context.Context, before time.Time, limit int) ([]Sandbox, error) {
 	limit = clamp(limit, 1, 500, 100)
 	rows, err := s.pool.Query(ctx, `SELECT `+sandboxCols+` FROM sandboxes
 		WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at <= $1
 		  AND state = ANY($2)
+		  AND NOT (
+		    EXISTS (SELECT 1 FROM prompt_runs r WHERE r.sandbox_id = sandboxes.id AND r.status = 'running')
+		    AND (EXISTS (SELECT 1 FROM agent_events e
+		                 WHERE e.sandbox_id = sandboxes.id AND e.updated_at > now() - $4 * interval '1 second')
+		      OR EXISTS (SELECT 1 FROM agent_texts x
+		                 WHERE x.sandbox_id = sandboxes.id AND x.updated_at > now() - $4 * interval '1 second')
+		      OR EXISTS (SELECT 1 FROM prompt_runs r WHERE r.sandbox_id = sandboxes.id AND r.status = 'running'
+		                 AND r.started_at > now() - $4 * interval '1 second')))
 		ORDER BY expires_at, id LIMIT $3`,
-		before, statesToStrings(ActiveStates()), limit)
+		before, statesToStrings(ActiveStates()), limit, int64(AgentActiveWindow/time.Second))
 	if err != nil {
 		return nil, fmtError("list expiring", err)
 	}

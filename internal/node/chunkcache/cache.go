@@ -44,7 +44,7 @@ var errClosed = errors.New("chunkcache: cache is closed")
 // Options configures a Cache opened by Open.
 type Options struct {
 	// Dir is the cache directory (created 0700 if missing) opened via os.OpenRoot.
-	// Required when MaxBytes > 0; untouched when MaxBytes == 0.
+	// Required when MaxBytes > 0. With MaxBytes == 0 only a drop touches it.
 	Dir string
 	// MaxBytes caps the total bytes of cached compressed objects on disk.
 	// Zero disables disk caching (pass-through mode). Negative values are rejected.
@@ -52,14 +52,18 @@ type Options struct {
 	// Log receives operational warnings (such as corrupt cached files).
 	// If nil, log output is discarded.
 	Log *slog.Logger
+	// Ops replaces file operations; for tests.
+	Ops FileOps
 }
 
 // Cache is a concurrent on-disk LRU cache of snapshot chunk objects.
 // All methods are safe for concurrent use.
 type Cache struct {
-	root     *os.Root
+	root     *os.Root // nil with maxBytes 0
+	dir      string
 	maxBytes int64
 	log      *slog.Logger
+	ops      FileOps
 
 	wg sync.WaitGroup
 
@@ -70,7 +74,10 @@ type Cache struct {
 	lru           lruList
 	pins          map[snapformat.Hash]int
 	pendingDelete map[snapformat.Hash]struct{}
-	inflight      map[snapformat.Hash]*flight
+	inflight      map[snapformat.Hash]*flight // the one a new Get joins
+	flights       map[*flight]struct{}        // every one that runs
+	temps         map[string]*flight          // by name in tmpDir
+	drops         map[*drop]struct{}          // running
 }
 
 type cacheEntry struct {
@@ -121,6 +128,8 @@ func (l *lruList) moveToFront(e *cacheEntry) {
 }
 
 type flight struct {
+	hash    snapformat.Hash
+	stale   bool // a drop covers it: never cached; guarded by Cache.mu
 	done    chan struct{}
 	cancel  context.CancelFunc
 	waiters int // guarded by Cache.mu
@@ -154,9 +163,13 @@ func Open(ctx context.Context, opts Options) (*Cache, error) {
 	}
 	if opts.MaxBytes == 0 {
 		return &Cache{
+			dir:      opts.Dir,
 			maxBytes: 0,
 			log:      log,
+			ops:      opts.Ops.withDefaults(),
 			inflight: make(map[snapformat.Hash]*flight),
+			flights:  make(map[*flight]struct{}),
+			drops:    make(map[*drop]struct{}),
 		}, nil
 	}
 	if opts.Dir == "" {
@@ -181,12 +194,17 @@ func Open(ctx context.Context, opts Options) (*Cache, error) {
 
 	c := &Cache{
 		root:          root,
+		dir:           opts.Dir,
 		maxBytes:      opts.MaxBytes,
 		log:           log,
+		ops:           opts.Ops.withDefaults(),
 		entries:       make(map[snapformat.Hash]*cacheEntry, len(scanned)),
 		pins:          make(map[snapformat.Hash]int),
 		pendingDelete: make(map[snapformat.Hash]struct{}),
 		inflight:      make(map[snapformat.Hash]*flight),
+		flights:       make(map[*flight]struct{}),
+		temps:         make(map[string]*flight),
+		drops:         make(map[*drop]struct{}),
 	}
 	// Oldest mtime first so pushing each to the front leaves oldest at tail (LRU).
 	slices.SortFunc(scanned, func(a, b scannedEntry) int {
@@ -281,7 +299,7 @@ func (c *Cache) Close() error {
 		return nil
 	}
 	c.closed = true
-	for _, f := range c.inflight {
+	for f := range c.flights {
 		f.cancel()
 	}
 	c.mu.Unlock()
@@ -319,27 +337,41 @@ func (c *Cache) tryReadCached(h snapformat.Hash, dst []byte) ([]byte, bool, erro
 		c.wg.Done()
 	}()
 
+	var data []byte
+	var hit bool
+	data, hit, corrupt = c.readPinned(h, e, dst)
+	if corrupt {
+		c.log.Warn("chunkcache: corrupt cached chunk removed", "hash", h.String())
+	}
+	return data, hit, nil
+}
+
+// readPinned reads and verifies the file of h, whose entry was e when the
+// caller pinned it.
+func (c *Cache) readPinned(h snapformat.Hash, e *cacheEntry, dst []byte) (data []byte, hit, corrupt bool) {
 	_, rel := chunkPath(h)
 	f, err := c.root.Open(rel)
 	if err != nil {
-		corrupt = true
-		c.log.Warn("chunkcache: corrupt cached chunk removed", "hash", h.String())
-		return nil, false, nil
+		// Without an entry it was dropped since: a miss.
+		return nil, false, !errors.Is(err, fs.ErrNotExist) || c.indexed(h, e)
 	}
-	obj, okRead := readCachedFile(f)
+	obj, ok := readCachedFile(f)
 	_ = f.Close()
-	if !okRead {
-		corrupt = true
-		c.log.Warn("chunkcache: corrupt cached chunk removed", "hash", h.String())
-		return nil, false, nil
+	if !ok {
+		return nil, false, true
 	}
-	data, err := snapformat.DecodeChunk(h, obj, dst)
+	data, err = snapformat.DecodeChunk(h, obj, dst)
 	if err != nil {
-		corrupt = true
-		c.log.Warn("chunkcache: corrupt cached chunk removed", "hash", h.String())
-		return nil, false, nil
+		return nil, false, true
 	}
-	return data, true, nil
+	return data, true, false
+}
+
+// indexed reports whether e is still h's entry.
+func (c *Cache) indexed(h snapformat.Hash, e *cacheEntry) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.entries[h] == e
 }
 
 func (c *Cache) unpin(h snapformat.Hash, e *cacheEntry, corrupt bool) {
@@ -400,11 +432,16 @@ func (c *Cache) acquireFlight(ctx context.Context, store objstore.Store, h snapf
 	}
 	fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	f := &flight{
+		hash:    h,
 		done:    make(chan struct{}),
 		cancel:  cancel,
 		waiters: 1,
 	}
+	for d := range c.drops {
+		f.stale = f.stale || d.covers(h)
+	}
 	c.inflight[h] = f
+	c.flights[f] = struct{}{}
 	c.wg.Go(func() {
 		c.runFlight(fetchCtx, store, h, f)
 	})
@@ -415,6 +452,7 @@ func (c *Cache) runFlight(ctx context.Context, store objstore.Store, h snapforma
 	defer func() {
 		f.cancel()
 		c.mu.Lock()
+		delete(c.flights, f)
 		if c.inflight[h] == f {
 			delete(c.inflight, h)
 		}
@@ -428,7 +466,7 @@ func (c *Cache) runFlight(ctx context.Context, store objstore.Store, h snapforma
 		return
 	}
 	if c.maxBytes > 0 && int64(len(obj)) <= c.maxBytes {
-		c.put(h, obj)
+		c.put(f, obj)
 	}
 	f.data = data
 }
@@ -456,18 +494,36 @@ func fetchAndVerify(ctx context.Context, store objstore.Store, h snapformat.Hash
 	return obj, data, nil
 }
 
-func (c *Cache) put(h snapformat.Hash, obj []byte) {
+// put caches the object a flight fetched, unless a drop covers the chunk. It
+// asks for that twice under c.mu: together with making the temporary file, so
+// that a drop knows every one there is, and together with the rename, so that
+// no chunk appears after the drop began.
+func (c *Cache) put(fl *flight, obj []byte) {
+	h := fl.hash
 	shard, rel := chunkPath(h)
-	tmpRel := tmpDir + "/" + uuid.NewV7().String()
+	tmpName := uuid.NewV7().String()
+	tmpRel := tmpDir + "/" + tmpName
 
+	c.mu.Lock()
+	if c.closed || fl.stale {
+		c.mu.Unlock()
+		return
+	}
+	c.temps[tmpName] = fl
 	f, err := c.root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.temps, tmpName)
+		c.mu.Unlock()
+	}()
 	if err != nil {
 		c.log.Warn("chunkcache: create temp file failed", "hash", h.String(), "err", err)
 		return
 	}
 	_, err = f.Write(obj)
 	if err == nil {
-		err = f.Sync()
+		err = c.ops.SyncFile(f)
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -477,14 +533,9 @@ func (c *Cache) put(h snapformat.Hash, obj []byte) {
 		c.log.Warn("chunkcache: write temp file failed", "hash", h.String(), "err", err)
 		return
 	}
-	if err := ensureShardDir(c.root, shard); err != nil {
-		_ = c.root.Remove(tmpRel)
-		c.log.Warn("chunkcache: create shard dir failed", "hash", h.String(), "err", err)
-		return
-	}
 
 	c.mu.Lock()
-	if c.closed {
+	if c.closed || fl.stale {
 		c.mu.Unlock()
 		_ = c.root.Remove(tmpRel)
 		return
@@ -493,6 +544,12 @@ func (c *Cache) put(h snapformat.Hash, obj []byte) {
 		c.lru.moveToFront(existing)
 		c.mu.Unlock()
 		_ = c.root.Remove(tmpRel)
+		return
+	}
+	if err := ensureShardDir(c.root, shard); err != nil {
+		c.mu.Unlock()
+		_ = c.root.Remove(tmpRel)
+		c.log.Warn("chunkcache: create shard dir failed", "hash", h.String(), "err", err)
 		return
 	}
 	if err := c.root.Rename(tmpRel, rel); err != nil {

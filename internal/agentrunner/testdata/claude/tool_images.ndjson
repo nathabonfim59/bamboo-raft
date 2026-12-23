@@ -1,0 +1,7 @@
+# hand-written from the documented format; M0 replaces it with a recording.
+# A tool result with a text block and an image block (the PNG signature), flagged as an error.
+#wait-user
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"assistant","message":{"id":"msg_t1","model":"claude-test-1","role":"assistant","content":[{"type":"tool_use","id":"toolu_a","name":"Read","input":{"file_path":"/work/a.png"}}]},"parent_tool_use_id":null,"session_id":"sess-1"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_a","is_error":true,"content":[{"type":"text","text":"caption"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]},"parent_tool_use_id":null,"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"sess-1","modelUsage":{"claude-test-1":{"inputTokens":1,"outputTokens":1}}}

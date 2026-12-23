@@ -1,0 +1,7 @@
+#M0-ENCODING raw
+{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}}
+{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {"cwd": "/home/user/m0repo", "mcpServers": []}}
+{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "session_cdf1c678-44e3-4a94-a920-fc19c0ad1e89", "prompt": [{"type": "text", "text": "M1STDIN acp-one"}]}}
+{"jsonrpc": "2.0", "id": 4, "method": "session/prompt", "params": {"sessionId": "session_cdf1c678-44e3-4a94-a920-fc19c0ad1e89", "prompt": [{"type": "text", "text": "M1SLEEP acp-cancel"}]}}
+{"jsonrpc": "2.0", "id": 0, "result": {"outcome": {"outcome": "selected", "optionId": "approve_once"}}}
+{"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "session_cdf1c678-44e3-4a94-a920-fc19c0ad1e89"}}

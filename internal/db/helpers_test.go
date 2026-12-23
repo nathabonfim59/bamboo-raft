@@ -1,7 +1,7 @@
 package db_test
 
 // Fixtures shared by the internal/db integration tests: every test gets its
-// own schema through dbtest.Open, so cross-test interference is impossible
+// own database through dbtest.Open, so cross-test interference is impossible
 // and helpers only save typing.
 
 import (

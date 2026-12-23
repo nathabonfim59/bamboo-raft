@@ -76,7 +76,7 @@ func TestAttachRequestValidation(t *testing.T) {
 		{name: "foreign sandbox record", owner: processTestOwner, processID: "7", seed: true, status: db.CommandRunning,
 			mutate: func(r *db.CommandRecord) { r.SandboxID = "bx_other" }, want: http.StatusInternalServerError, code: "http_500"},
 		{name: "wrong mode record", owner: processTestOwner, processID: "7", seed: true, status: db.CommandRunning,
-			mutate: func(r *db.CommandRecord) { r.Mode = "sync" }, want: http.StatusInternalServerError, code: "http_500"},
+			mutate: func(r *db.CommandRecord) { r.Mode = "sync" }, want: http.StatusNotFound, code: "not_found"},
 		{name: "not ready", owner: processTestOwner, processID: "7", seed: true, status: db.CommandRunning,
 			targets: []api.CommandTarget{{State: api.StateArchived}}, want: http.StatusConflict, code: "sandbox_not_ready"},
 		{name: "starting stays starting", owner: processTestOwner, processID: "7", seed: true, status: db.CommandRunning,
@@ -875,7 +875,7 @@ func TestAttachReconnectMidChunkReplaysUnsentBytes(t *testing.T) {
 	releaseNow()
 	processAttachTestWaitDone(t, done)
 
-	frames := gate.inner.frames(t)
+	frames := gate.inner.framesDone(t)
 	if len(frames) < 2 || frames[0].Type != api.CommandAttachAttached {
 		t.Fatalf("frames = %+v", frames)
 	}
@@ -1006,7 +1006,7 @@ func TestAttachExitSizeAndEOFOrdering(t *testing.T) {
 			t.Errorf("reconnect = %+v", reconnect)
 		}
 		processAttachTestWaitDone(t, done)
-		for _, frame := range writer.frames(t) {
+		for _, frame := range writer.framesDone(t) {
 			if frame.Type == api.CommandAttachExit {
 				t.Error("emitted exit before the node closed the stream")
 			}

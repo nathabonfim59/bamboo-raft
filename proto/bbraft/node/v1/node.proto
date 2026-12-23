@@ -14,11 +14,75 @@
 //   OUT_OF_RANGE         ReadFile larger than max_bytes   → 413 file_too_large
 //   UNAVAILABLE          SSH host key not generated yet   → 503 ssh_host_key_unavailable
 //
+// Phase 3 rows (OpenPort, GuestCalls, PublishPort, EnsureDesktop; each RPC
+// below says which apply):
+//   UNAVAILABLE          OpenPort: target refused, reset or relay failed;
+//                        a stream ended by StopVM/ResetVM/DeleteVM or a
+//                        node restart                     → edge 502
+//   DEADLINE_EXCEEDED    OpenPort: the connect bound (10 s) passed → edge 504
+//   RESOURCE_EXHAUSTED   OpenPort: over max_port_streams_per_vm  → edge 503;
+//                        PublishPort: the raw port pool is empty → 503
+//   INVALID_ARGUMENT     bad port, frame order or frame size, bad protocol
+//   UNIMPLEMENTED        the node lacks the capability (InfoResponse
+//                        port_streams, guest_calls, raw_ports, desktop) or,
+//                        for EnsureDesktop, the VM's image has no desktop
+//
+// Phase 4 rows (Exec and StartProcess with capture, CollectOutput,
+// ReadCommandOutput, ApplyEnvironment, ListProcesses, SandboxStats,
+// EraseSandbox, DropChunks; each RPC below says which apply):
+//   ALREADY_EXISTS       command_id taken; an environment revision sent
+//                        again with other content          → 500, a server bug
+//   ABORTED              CollectOutput: a newer stream replaced this one
+//                                                         → check the lease
+//   NOT_FOUND            ReadCommandOutput: the node holds no such output
+//                                                         → read the index again
+//   UNAVAILABLE          Exec, StartProcess: the output journal could not be
+//                        created; the command did not start.
+//                        ReadCommandOutput: the output can't be read now and
+//                        may still be there (see the RPC)
+//   UNIMPLEMENTED        the node lacks the capability (InfoResponse
+//                        command_output, environment, processes, erase) or the
+//                        VM's guest agent is too old
+//
+// Phase 5 rows (SuspendVM, DropMemory, AssignVM, StartVMRequest.memory,
+// CreateVMRequest.pool; each RPC below says which apply):
+//   INVALID_ARGUMENT     a malformed MemoryKey, a pool VM with a hostname,
+//                        a bad hostname
+//   FAILED_PRECONDITION  SuspendVM of a BOOTING VM; AssignVM of a VM that is
+//                        not READY, not a pool VM, or assigned to another
+//                        hostname
+//   UNIMPLEMENTED        the node lacks the capability (InfoResponse
+//                        memory_snapshots, assign) or, for AssignVM, the VM's
+//                        guest agent is too old
+// A memory snapshot that can't be kept or used is never an error: the VM is
+// stopped or booted from its disk anyway, and VM.memory_refused says why.
+//
+// Phase 7 rows (the inspector, SearchFiles, FindInFiles, ReplaceInFiles,
+// RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins; each RPC
+// below says which apply):
+//   INVALID_ARGUMENT     a bad inspector path, glob or regular expression,
+//                        a bad fingerprint, a limit broken
+//   NOT_FOUND            an unknown or expired inspector (InspectError
+//                        UNKNOWN_INSPECTOR → open it again), a path missing
+//                        from the snapshot (NO_SUCH_PATH → 404)
+//   FAILED_PRECONDITION  InspectRead of an unchanged base image file
+//                        (BASE_IMAGE_FILE → 409 base_image_file) or through
+//                        a symlink (IS_SYMLINK → 409 is_symlink); OpenInspector
+//                        of a manifest whose image is not on this node
+//   RESOURCE_EXHAUSTED   OpenInspector at InfoResponse.inspectors_max, or no
+//                        room for one more inspector
+//   UNIMPLEMENTED        the node lacks the capability (InfoResponse
+//                        inspector, file_search, logins) or the VM's guest
+//                        agent is too old
+//
 // FAILED_PRECONDITION always means "the VM is not in a state that allows
 // this call" (not READY, or for StopVM still BOOTING). Never use it for a
 // file-level condition; those are INVALID_ARGUMENT, NOT_FOUND or
 // ALREADY_EXISTS as each RPC documents, and NOT_FOUND for a missing path is
-// only returned once the sandbox itself is known.
+// only returned once the sandbox itself is known. The one exception is the
+// inspector (Phase 7): its file-level refusals are FAILED_PRECONDITION and,
+// like every inspector NOT_FOUND, carry an InspectError in the status
+// details, which the node passes on from the guest unchanged.
 //
 // Phase 1 additions (stop/start, detached processes, files, SSH) keep the
 // Phase 0.5 RPCs unchanged.
@@ -57,12 +121,21 @@ service Node {
   // aborted (its CreateVM fails, code ABORTED) and waited for, and nothing of
   // it stays on disk. Only a CreateVM that starts after DeleteVM returned can
   // create the VM again.
+  //
+  // Phase 4: DeleteVM keeps the VM's output journals (see "Command output"):
+  // it also serves evictions, after which the history must stay readable.
+  // EraseSandbox removes them.
+  //
+  // Phase 5: DeleteVM erases the VM's memory snapshot with its disk.
   rpc DeleteVM(DeleteVMRequest) returns (DeleteVMResponse);
 
   // Exec runs `bash -lc <command>` in the guest as the unprivileged user
   // `user` (HOME=/home/user) and streams its output. The stream is exactly:
   // one `started`, any number of `stdout`/`stderr` chunks in write order, then
   // one `exit`. Cancelling the RPC kills the command's whole process group.
+  //
+  // Phase 4: with ExecRequest.capture the node also keeps the output in a
+  // journal; see "Command output" below.
   rpc Exec(ExecRequest) returns (stream ExecEvent);
 
   // PutFile writes one file in the guest. The first message is the header,
@@ -101,6 +174,12 @@ service Node {
   // for the same stop. A FAILED VM stops too (QEMU killed if still running).
   // A VM that is BOOTING (CreateVM or StartVM in flight) is
   // FAILED_PRECONDITION: the caller retries after the boot ends.
+  //
+  // Phase 4: before the shutdown starts, the node takes the output of every
+  // captured detached process up to its current end, for at most 10 s in
+  // total. That time is not part of grace_seconds; callers add it to their
+  // deadline. When StopVM returns, every captured command of the VM has
+  // ended in its journal (see "Command output").
   rpc StopVM(StopVMRequest) returns (VM);
 
   // StartVM boots a STOPPED VM from its kept disk and returns once its guest
@@ -113,6 +192,23 @@ service Node {
   // Idempotent: a READY VM returns at once; a BOOTING one is waited for.
   // STOPPING is waited for and then started. A FAILED VM is
   // FAILED_PRECONDITION (StopVM it first). NOT_FOUND for an unknown VM.
+  //
+  // Phase 5: with memory, StartVM resumes the VM from its memory snapshot
+  // (see "Memory snapshots") when the VM holds one with memory.memory_id that
+  // the sealed key opens (sealed to the node's current key pair for this
+  // sandbox_id and memory_id), taken with the same vCPUs, memory and disk
+  // size, by the same QEMU, CPU model and machine type, over the disk as it
+  // is. The
+  // snapshot is tried once. Any refusal or failure erases it and boots the
+  // disk instead, in the same call; VM.restored_from then says DISK and
+  // VM.memory_refused why. A memory resume skips the boot: the guest keeps
+  // its processes, its environment (VM.environment_revision as before the
+  // suspend), its SSH host key and its clock until the agent sets it, which
+  // happens with randomness, the network address and the hostname before
+  // READY and before any command of the user runs again. hold_ingress
+  // applies as for a disk boot. Without memory, a VM that holds a snapshot
+  // boots the disk and the snapshot is erased. A malformed memory is
+  // INVALID_ARGUMENT, as for SuspendVM; nothing is erased then.
   rpc StartVM(StartVMRequest) returns (VM);
 
   // --- Detached processes (Phase 1) -------------------------------------------
@@ -228,7 +324,791 @@ service Node {
   // processes report LOST afterwards. FAILED_PRECONDITION for BOOTING,
   // STOPPING, STOPPED, or a FAILED VM without a QEMU process; NOT_FOUND for
   // an unknown VM.
+  //
+  // Phase 4: the reset empties guest RAM, so the VM's environment is gone
+  // (VM.environment_revision is 0) until the server calls ApplyEnvironment
+  // again. VM.ingress_held does not change.
   rpc ResetVM(ResetVMRequest) returns (VM);
+
+  // --- Phase 2b: lazy restore, hydration, prefetch, self-fence ---------------
+  //
+  // No new RPCs. CreateVM from_manifest is lazy by default where the node
+  // supports it (InfoResponse.lazy_restore): it still blocks until READY, but
+  // a READY VM may not be hydrated yet. It serves every read correctly
+  // (missing data is fetched from the object store on demand) while the rest
+  // is copied in the background; GetVM and ListVMs report the progress in
+  // VM.hydration. A store failure never returns wrong data to the guest:
+  // reads wait and retry, and a failure past the node's bound makes the VM
+  // FAILED with an error that names hydration.
+  //
+  // While a VM is not hydrated: SnapshotVM (READY or STOPPED) is allowed and
+  // writes a complete manifest; StopVM is allowed and leaves a STOPPED VM
+  // with hydrated=false; StartVM continues hydrating; DeleteVM ends it; a
+  // node restart continues it; ResetVM keeps it going.
+  //
+  // Self-fence: a node with InfoResponse.self_fence_seconds > 0 that has had
+  // no server link for that long stops every running VM at once (no final
+  // snapshot; the disk is kept) and marks it with VM.fenced_at_unix_ms.
+
+  // --- Phase 3: ports, guest calls, raw ports, desktop, health ---------------
+  //
+  // Capabilities: each group exists on a node only when InfoResponse says
+  // so (port_streams, guest_calls, raw_ports, desktop, health). A node
+  // without one answers its RPCs with UNIMPLEMENTED and the server degrades
+  // (no hosted URLs, no in-VM `host`, no raw ports, no desktop, health
+  // UNKNOWN). See docs/node.md.
+
+  // OpenPort relays ONE TCP connection to a port of a READY VM. Frames:
+  //
+  //   client → node: exactly one `open` first (anything else first, or a
+  //     second `open`, or any `opened`, is INVALID_ARGUMENT), then any
+  //     number of `data` frames, then optionally one `close_write`
+  //     (equivalent to CloseSend) that half-closes the connection toward
+  //     the target. After `close_write` the client sends nothing more
+  //     (INVALID_ARGUMENT otherwise).
+  //   node → client: exactly one `opened` once the target accepted the
+  //     connection, before any `data`; then `data` frames in the order the
+  //     target wrote them. The node never sends `open` or `close_write`.
+  //
+  // `data` frames carry 1..65536 bytes (empty ones are ignored); a larger
+  // frame is INVALID_ARGUMENT, in both directions. When the target closes
+  // its side (EOF), the node sends the remaining data and ends the RPC
+  // with OK; the connection is then closed both ways (a target that
+  // half-closes and keeps reading is not supported). A client that cancels
+  // the RPC resets the connection. HTTP/2 per-stream flow control is the
+  // backpressure; the node buffers at most a few frames per direction.
+  //
+  // PortOpen.localhost=false dials the guest's own address from the node,
+  // so the guest's firewall applies and services bound to loopback only
+  // are not reachable (UNAVAILABLE); localhost=true is relayed by the guest
+  // agent, which dials 127.0.0.1 and then ::1 inside the guest.
+  //
+  // Errors (as the RPC status, before or after `opened`): NOT_FOUND unknown
+  // VM; FAILED_PRECONDITION VM not READY; INVALID_ARGUMENT port 0 or above
+  // 65535, frame order or size; UNAVAILABLE refused, reset or relay failed;
+  // DEADLINE_EXCEEDED the connect took more than 10 s; RESOURCE_EXHAUSTED
+  // the VM already has max_port_streams_per_vm streams open. StopVM,
+  // ResetVM, DeleteVM, the self-fence and a node restart end every open
+  // stream of the VM with UNAVAILABLE.
+  rpc OpenPort(stream PortFrame) returns (stream PortFrame);
+
+  // GuestCalls is the reverse channel for in-VM tools (`host`): the SERVER
+  // opens it and keeps it open; the NODE sends GuestCall messages and the
+  // server answers each with one GuestCallResult carrying the same call_id,
+  // in any order. Several streams may be open at once (one per api
+  // instance); each call goes to exactly one open stream.
+  //
+  // The node sets GuestCall.sandbox_id from the guest connection the call
+  // arrived on, never from guest data. call_id is unique per node for the
+  // node's lifetime. A guest's call fails without reaching the server when
+  // no stream is open (UNAVAILABLE), when its stream ends before the result
+  // (UNAVAILABLE; a call is never re-sent: calls may not be idempotent),
+  // after 30 s without a result (DEADLINE_EXCEEDED; a late result is
+  // ignored), with more than 8 calls of the VM in flight or more than 10
+  // calls of the VM delivered in the last second (RESOURCE_EXHAUSTED), or
+  // with a body over 1 MiB (INVALID_ARGUMENT). A result for an unknown or
+  // finished call_id is ignored; a result body over 1 MiB fails that call
+  // (INTERNAL to the guest). The server may end the stream at any time;
+  // only the calls in flight on it fail.
+  rpc GuestCalls(stream GuestCallResult) returns (stream GuestCall);
+
+  // PublishPort makes a guest port reachable from outside the node: the
+  // node forwards (DNAT) a port of its raw-port pool on its ingress address
+  // to guest_port. Idempotent: publishing a published (guest_port,
+  // protocol) returns the same PublishedPort. Only for a READY VM
+  // (FAILED_PRECONDITION otherwise); NOT_FOUND unknown VM; INVALID_ARGUMENT
+  // guest_port 0 or above 65535 or protocol UNSPECIFIED; RESOURCE_EXHAUSTED
+  // pool empty. Publications are listed in VM.published_ports and end when
+  // the VM stops (StopVM, self-fence) or is deleted, like the SSH
+  // forwarding; ResetVM keeps them. The server keeps the desired set and
+  // publishes again after every boot. A node in user-mode networking has
+  // InfoResponse.raw_ports=false and answers UNIMPLEMENTED.
+  rpc PublishPort(PublishPortRequest) returns (PublishedPort);
+
+  // UnpublishPort removes one publication. Idempotent: a (guest_port,
+  // protocol) that is not published is OK. Only for a READY VM
+  // (FAILED_PRECONDITION otherwise: a VM that is not READY has nothing
+  // published); NOT_FOUND unknown VM; INVALID_ARGUMENT as PublishPort.
+  rpc UnpublishPort(UnpublishPortRequest) returns (UnpublishPortResponse);
+
+  // EnsureDesktop starts the VM's desktop (X server, VNC, noVNC on guest
+  // loopback) if it is not running and returns at once: ready=false while
+  // it starts (call again), then ready=true with port, the guest-loopback
+  // TCP port of the noVNC HTTP/WebSocket server, for
+  // OpenPort{localhost:true}. Idempotent; the desktop runs until the VM
+  // stops or resets (the next call starts it again). Only for a READY VM
+  // (FAILED_PRECONDITION); NOT_FOUND unknown VM; UNIMPLEMENTED when the
+  // node has InfoResponse.desktop=false or the VM's image has no desktop.
+  // view chooses the screen: DESKTOP (also UNSPECIFIED) is the full desktop
+  // as before; BROWSER is a second display that shows only Chromium, with no
+  // clipboard and its own profile, on its own port. Both may run at once and
+  // each call is idempotent per view. A node with InfoResponse.desktop_views
+  // = false treats every request as DESKTOP and ignores chrome_profile_dir;
+  // the server checks desktop_views before asking for BROWSER.
+  // INVALID_ARGUMENT: view BROWSER with a chrome_profile_dir that is
+  // relative, over 4096 bytes, not clean (. or .. segments), not valid
+  // UTF-8, holding a control character (0x00-0x1f, 0x7f), or under /bin,
+  // /boot, /dev, /etc, /lib, /proc, /run, /sbin, /sys, /usr; a
+  // chrome_profile_dir with view DESKTOP; an unknown view value. (A proto3
+  // string cannot carry invalid UTF-8 on the wire: the call never arrives,
+  // so the UTF-8 rule only matters to callers that check without a wire.)
+  rpc EnsureDesktop(EnsureDesktopRequest) returns (Desktop);
+
+  // Health (no RPC): a node with InfoResponse.health probes every READY VM
+  // (every 15 s: the guest agent, and in tap networking a TCP connect to
+  // the guest agent's health port over the guest's address). Two failed
+  // probes in a row make the VM DEGRADED with a reason, one success makes
+  // it OK again. GetVM and ListVMs report it in VM.health; any VM that is
+  // not READY is UNKNOWN.
+
+  // --- Phase 4: command output, environments, processes, erase ---------------
+  //
+  // Capabilities: each group exists on a node only when InfoResponse says
+  // so: command_output (the capture fields, CollectOutput,
+  // ReadCommandOutput), environment (ApplyEnvironment, hold_ingress),
+  // processes (ListProcesses, SandboxStats), erase (EraseSandbox,
+  // DropChunks). A node without one answers its RPCs with UNIMPLEMENTED and
+  // IGNORES the new request fields, so the server reads Info before it
+  // relies on capture or hold_ingress.
+  //
+  // Command output
+  //
+  // A command started with capture.enabled (Exec or StartProcess) has a
+  // JOURNAL on the node: its stdout and stderr as raw bytes, each addressed
+  // by offset from 0, plus how it ended. The journal is outside the VM's
+  // directory and out of the guest's reach. It is keyed by (sandbox_id,
+  // command_id). Offsets are positions in what the command wrote; for a
+  // detached process they equal the offsets of its guest log.
+  //
+  // Writing:
+  //   - Exec: a frame is in the journal before it is sent to the caller,
+  //     and the end is recorded before the `exit` frame is sent. So a
+  //     caller that saw the exit can read the whole output with
+  //     ReadCommandOutput.
+  //   - Detached: the node follows the guest's log by itself, whether or not
+  //     anyone attaches. GetProcess and AttachProcess still read the guest
+  //     and can be ahead of the journal.
+  //   - Bytes once in the journal never change. If the sandbox shortens or
+  //     removes a process's log, capture of that stream stops at what the
+  //     journal holds and `truncated` is set; the process's end is still
+  //     recorded. A rewrite that keeps the log's length is not detected, and
+  //     neither is a log that is shortened and grows past its old length
+  //     between two looks of the node (about 1 s): the journal then goes on
+  //     with the new bytes, and `truncated` stays unset.
+  //   - A slow or absent collector never slows a command. Bytes the journal
+  //     does not take (Capture.max_stream_bytes, the node's disk budget for
+  //     journals, a write error) become a gap; the command and the live
+  //     stream go on. Over its disk budget the node first stops following
+  //     detached processes (their guest log still holds the bytes) and
+  //     makes a gap only if they end before there is room.
+  //   - The journal is synced to disk every second and at the end. A node
+  //     process crash loses nothing that was written. A host crash can lose
+  //     the last second, also of output a client already saw.
+  //
+  // The end of a command (CommandStatus) is recorded exactly once:
+  //   - it ended by itself, by KillProcess or by its timeout: EXITED;
+  //   - the Exec RPC was cancelled or its link dropped: KILLED;
+  //   - StopVM, DeleteVM, EraseSandbox or the self-fence ended its VM:
+  //     STOPPED. Only StopVM drains first (see StopVM); what a process
+  //     writes after that cut is not kept;
+  //   - the node process restarted during an Exec, the VM died, ResetVM, a
+  //     host crash: LOST. The journal then holds a correct prefix. So does a
+  //     detached process whose start the node could not confirm with the guest
+  //     for 10 minutes after the journal was made, while its VM stayed up: if
+  //     the process runs after all, it runs without capture (a repeated
+  //     StartProcess still returns it).
+  // A node restart does not end a detached process: the node follows it
+  // again from the journal's end, without a gap or a repeat.
+  //
+  // Lifetime: a journal survives StopVM, StartVM, ResetVM, DeleteVM and node
+  // restarts. It goes away only when the server acknowledged its end
+  // (OutputAck.finished), discarded it (OutputAck.discard) or erased the
+  // sandbox (EraseSandbox). Before that the node may already release bytes
+  // that were acknowledged.
+
+  // CollectOutput moves journals to the server. The SERVER opens it and
+  // keeps it open; the node sends OutputEvents for every command whose
+  // journal it holds, of any sandbox, deleted ones included; the server
+  // answers with OutputAcks. There is no opening message.
+  //
+  // Events of one command on one stream, in this order:
+  //   1. one `started`, with the offsets this stream begins at;
+  //   2. `chunk` and `gap` events. Per output stream (stdout, stderr) they
+  //      are contiguous: each begins where the previous one ended, the
+  //      first at the `started` offset. stdout and stderr interleave freely,
+  //      and so do commands;
+  //   3. one `finished`, after the last chunk and gap of both streams, which
+  //      then end exactly at stdout_bytes and stderr_bytes.
+  // A chunk leaves once 1 MiB of its stream waits, at the latest 30 s after
+  // the first waiting byte arrived, and at once when the command ended. Only
+  // bytes already synced to the node's disk are sent, so after any crash the
+  // journal holds at least what the server saw. A gap leaves once its end is
+  // known: when later output was kept or the command ended.
+  //
+  // Acknowledgement: OutputAck offsets are cumulative ("I durably hold, or
+  // gave up, every byte below this") and only move forward; a lower offset
+  // than before is ignored. An offset inside a chunk or a gap is valid. An
+  // offset above what this stream sent is valid too (the server stored it
+  // from an earlier stream whose ack was lost): the node skips ahead. One
+  // above the journal's end counts as its end. The node persists the
+  // acknowledged offsets; `finished` and `discard` are described at
+  // OutputAck. An ack for a command the node does not hold is ignored.
+  //
+  // Delivery is AT LEAST ONCE. A new stream starts every command again at
+  // its last acknowledged offsets, with a new `started`, and repeats
+  // `finished` until it is acknowledged. Repeated bytes are identical, but
+  // chunk boundaries can differ, so the server compares offsets, never
+  // chunks: below its own stored offset it drops the overlap and keeps the
+  // rest. The node may also repeat bytes that were acknowledged just before
+  // it crashed. A `started` offset above the server's stored offset means
+  // that the server lost what it had acknowledged (a restored database): it
+  // tries ReadCommandOutput for the part in between, else records it as
+  // lost.
+  //
+  // Window: at most 8 MiB of chunk data are unacknowledged on one
+  // CollectOutput stream, all commands together; then the node waits. The
+  // server therefore acknowledges every command it receives, also those it
+  // does not want: output over a budget by its offsets, a command that is
+  // unknown to it or erased with `discard`. Commands take turns.
+  //
+  // Two collectors: a node serves ONE stream. A newer CollectOutput replaces
+  // the older, which ends with ABORTED. From then on acks from the older
+  // stream are ignored, and the newer stream sends its first event only
+  // after the older one was cut, which must also work when the older one's
+  // client no longer reads. Both servers may still write what they
+  // received, so the server's store must itself refuse bytes that do not
+  // continue at its stored offset. A server that gets ABORTED checks that it
+  // still holds its lease on the node before it opens a new stream; it never
+  // simply retries.
+  //
+  // End: after a CloseSend the node applies the acks it received and ends
+  // the RPC with OK. A lost link or a node restart ends it with UNAVAILABLE.
+  // StopVM, ResetVM and DeleteVM do not end it. UNIMPLEMENTED without
+  // InfoResponse.command_output.
+  rpc CollectOutput(stream OutputAck) returns (stream OutputEvent);
+
+  // ReadCommandOutput reads one stream of a command from the journal, in any
+  // state of the VM and also after DeleteVM. It never asks the guest and
+  // never waits for new output. It also returns bytes not yet sent to the
+  // collector, or not yet synced to disk.
+  //
+  // data starts at the returned `offset`, which is greater than the request's
+  // only when the bytes in between are a gap; data never spans a gap. An
+  // offset past the end returns no data at the stream's end.
+  //
+  // NOT_FOUND: the node has no such output (or no longer, at that offset)
+  // and never will have it again for that command: it was never captured
+  // here, was collected completely, discarded or erased, its start was
+  // abandoned, or the bytes at `offset` were acknowledged and already
+  // released. A reader then reads the server's index again: the bytes were
+  // stored there in between.
+  //
+  // UNAVAILABLE: the output can't be read now and may still be there. Either
+  // the node could not read the command's journal, or its sandbox's journals,
+  // when it started (the next node start tries again, and EraseSandbox ends
+  // it), or the journal exists and the node does not know yet whether the
+  // command started: a reader tries again later, and must not take it for
+  // proof that the output is gone. That state ends: see LOST under
+  // "Command output".
+  //
+  // INVALID_ARGUMENT: a bad id, stream UNSPECIFIED, a negative offset, or
+  // limit above 1 MiB.
+  rpc ReadCommandOutput(ReadCommandOutputRequest) returns (ReadCommandOutputResponse);
+
+  // ApplyEnvironment puts a set of variables and secret files in force in a
+  // READY VM and returns once they are. It replaces the previous set as a
+  // whole: what is not in the request is removed.
+  //
+  // Secrets stay in guest RAM: the guest keeps them in a tmpfs under
+  // /run/bbraft/ that is never swapped, so no snapshot contains them; the
+  // node never writes them to disk and never logs them, nor quotes a value
+  // in an error. They end with the guest's RAM: after StopVM, ResetVM or a
+  // crash VM.environment_revision is 0 and the server applies them again. A
+  // node restart keeps them.
+  //
+  //   env: visible to every Exec, StartProcess, login shell and `ssh host
+  //     cmd` that starts afterwards; running processes keep what they had.
+  //     Precedence, lowest first: the guest's base variables, this env,
+  //     the VM's env (CreateVM, StartVM), the call's env. The node keeps the
+  //     VM's env on its disk, so a server that uses ApplyEnvironment leaves
+  //     that one empty.
+  //   files: each becomes a file in the tmpfs, owned by `user`, and a symlink
+  //     to it at its path under /home/user; missing parent directories are
+  //     created. A path that can't be used is left alone and reported in
+  //     `skipped`; the call still succeeds, also when the file system there
+  //     is read-only, full or failing (NOT_WRITABLE). Anything at the path
+  //     that is not a symlink ApplyEnvironment made belongs to the user: it
+  //     is kept and the file is skipped (EXISTS), on later calls too. Files
+  //     left out of a later request lose their symlink, unless the user
+  //     replaced it. The symlinks leave /home/user, so the file RPCs do not
+  //     read through them; PutFile replaces the symlink.
+  //   scrub: first removes what may be left of another environment on a disk
+  //     that came from a snapshot: everything applied before in this boot,
+  //     then under /home/user .git-credentials, .config/gh/hosts.yml and
+  //     .ssh/id_*, then scrub_paths. These are removed whoever wrote them,
+  //     the symlink and not its target; authorized_keys stays. A missing
+  //     path is fine, a directory or a bad path is reported in `skipped`. If
+  //     something that should go can't be removed the call fails. A scrub
+  //     removes files, not old disk blocks.
+  //   git_credentials: whether the guest's git credential helper asks the
+  //     server (POST /api/bbraft/sandboxes/self/git-credential over
+  //     GuestCalls). Off, it answers nothing. It is no protection by itself:
+  //     the server decides about every request.
+  //   open_ingress: after everything else succeeded, ends a hold_ingress for
+  //     the rest of this boot. Without a hold it changes nothing. A call acts
+  //     only on the start it arrived in: one that waited (for another call of
+  //     the VM) while the VM stopped or was reset is FAILED_PRECONDITION, does
+  //     nothing, and the hold stays. A request that reaches the node only
+  //     after a new start counts as meant for that start, so the server keeps
+  //     the order of its calls. A call whose caller is gone (deadline or
+  //     cancel) at the end of its wait or right before the open is
+  //     DEADLINE_EXCEEDED or CANCELLED, and the hold stays.
+  //
+  // Revisions are chosen by the server, rise per sandbox and are never
+  // reused for other content. Compared with the one in force:
+  //   higher: applied;
+  //   equal: nothing is applied again and the first result returns, but
+  //     open_ingress acts. ALREADY_EXISTS when env, files or git_credentials
+  //     differ (scrub and scrub_paths are not compared);
+  //   lower: a late call; nothing changes, open_ingress included, and the
+  //     response carries the revision in force;
+  //   0: only opens the ingress. open_ingress must be set and every other
+  //     field empty. It does not involve the guest agent.
+  // Calls for one VM are serialized. A failed or cancelled call can leave a
+  // mix of the old and the new set; the revision in force is then 0 and the
+  // server repeats the call or stops the VM.
+  //
+  // Limits (INVALID_ARGUMENT): 1024 variables with names matching
+  // [A-Za-z_][A-Za-z0-9_]* and values without NUL, 128 KiB - 2 bytes per name
+  // plus value, 1 MiB for all; 128 files with 2 MiB of contents together,
+  // mode at most 0777, no path twice; 256 scrub_paths, which need scrub; a
+  // request that breaks the rules for revision 0. NOT_FOUND unknown VM;
+  // FAILED_PRECONDITION not READY; UNIMPLEMENTED node without
+  // InfoResponse.environment, or a guest agent that predates it (then the VM
+  // stays as it was, and the server passes variables with each call).
+  //
+  // Phase 7: wipe_creator_logins removes what the sandbox's creator left of
+  // their own logins, before a sandbox is shared with others. It acts with
+  // the rest of the call, so only when the revision is applied (a higher
+  // one), after the scrub and before open_ingress, and is not compared on an
+  // equal revision. It implies scrub, and then removes, whoever wrote them
+  // and without following a symlink: a symlink at one of these paths, or
+  // on the way to one below /home/user (.aws, .config, ...), is removed
+  // itself, never its target, and nothing below it is then looked at:
+  //   - the VM's env that the node keeps (CreateVMRequest.env,
+  //     StartVMRequest.env), until a later StartVM sets one again;
+  //   - under /home/user, each removed whole: .git-credentials,
+  //     .config/gh/hosts.yml, .netrc, .aws/credentials, the files
+  //     credentials.db, access_tokens.db and
+  //     application_default_credentials.json and the directory
+  //     legacy_credentials of .config/gcloud;
+  //   - every [credential] and [credential "<url>"] section of .gitconfig
+  //     and .config/git/config, and every [url "<url>"] section there whose
+  //     <url> carries a password (scheme://user:password@host/..., an
+  //     insteadOf rewrite with credentials), the rest of each file kept;
+  //   - every line of .npmrc whose key is _authToken, _auth or _password,
+  //     alone or after a registry prefix (//registry.example/:_authToken=),
+  //     the other lines kept;
+  //   - every entry of the "auths" object of .docker/config.json, the rest
+  //     kept; a file that is not one JSON object is removed whole.
+  // A rewritten file keeps its mode and owner. Other files stay. If
+  // something on the list exists and can't be removed or rewritten, the
+  // call fails, as for the scrub, and the ingress stays held. The server
+  // sends it in the first ApplyEnvironment of a start with hold_ingress, so
+  // it runs before anyone else can log in. UNIMPLEMENTED without
+  // InfoResponse.logins. A guest agent that predates it would ignore the
+  // field: when a call carries wipe_creator_logins and the guest applied
+  // its revision (a higher one), the node checks
+  // ApplyEnvironmentResponse.wiped, and when it is false fails the call
+  // with UNIMPLEMENTED; the ingress stays held and the server stops the VM.
+  // A call at the revision in force (equal) returns the first result, its
+  // wiped included, without this check, as for any repeated call; a lower
+  // one returns wiped false. Only the call that applied a revision proves
+  // its wipe.
+  rpc ApplyEnvironment(ApplyEnvironmentRequest) returns (ApplyEnvironmentResponse);
+
+  // ListProcesses reads the guest's processes now: user-space processes only
+  // (no kernel threads), busiest first (cpu_percent, then memory, then pid).
+  // Only for a READY VM (FAILED_PRECONDITION); NOT_FOUND unknown VM;
+  // INVALID_ARGUMENT limit above 500; UNIMPLEMENTED node without
+  // InfoResponse.processes or a guest agent that predates it. The answer
+  // comes from the guest: the node bounds its size, not its truth.
+  rpc ListProcesses(ListProcessesRequest) returns (ProcessList);
+
+  // SandboxStats samples every READY VM, sorted by sandbox_id. A VM whose
+  // guest does not answer within 5 s, or is too old to answer, is left out;
+  // it fails neither the call nor the others. An empty answer is OK.
+  // UNIMPLEMENTED without InfoResponse.processes.
+  rpc SandboxStats(SandboxStatsRequest) returns (SandboxStatsResponse);
+
+  // EraseSandbox removes everything this node holds of a sandbox: what
+  // DeleteVM removes, its output journals, and every quarantined copy of its
+  // disk that a past failure left behind, and (Phase 5) its memory
+  // snapshot. Snapshots taken with SaveSnapshot stay (DeleteSnapshot), and
+  // chunk copies in the node's cache are DropChunks's.
+  //
+  // It fences like DeleteVM, and more: when it returns OK, no CreateVM, Exec,
+  // StartProcess or SnapshotVM that started before can still write anything
+  // of the sandbox on this node or to the object store, and CollectOutput
+  // sends no further event of it. Events already on their way can still
+  // arrive, and nothing announces the erase on the stream: the server
+  // refuses output of an erased sandbox itself and acknowledges it with
+  // `discard`.
+  //
+  // OK always means that the node looked again after removing;
+  // remaining_items counts what it still found, a memory snapshot's file
+  // included. Only 0 proves the erase;
+  // otherwise the caller retries. Blocks until done. Idempotent: an unknown
+  // sandbox_id is scanned for and returns 0. A failed or cancelled call may
+  // have removed a part; calling again finishes it. INVALID_ARGUMENT for an
+  // empty or malformed sandbox_id; any other error means nothing is proven.
+  rpc EraseSandbox(EraseSandboxRequest) returns (EraseSandboxResponse);
+
+  // DropChunks removes chunks the server deleted from the object store from
+  // the node's chunk cache, and records that this was done up to `epoch`.
+  // Disks and running VMs are not touched; a VM that still needs a dropped
+  // chunk reads the store again. When it returns, the listed copies are gone
+  // and a transfer that started before cannot bring them back.
+  //
+  // Epochs are numbered 1, 2, 3, ... by the server, one per call it has to
+  // make, never reused. A node reports the last one it completed in
+  // InfoResponse.cache_epoch; 0 on a new data directory. It persists.
+  //   epoch == cache_epoch + 1: the hashes are dropped;
+  //   all, epoch > cache_epoch: the whole cache is dropped;
+  //   epoch <= cache_epoch: done before, nothing happens;
+  //   epoch > cache_epoch + 1 without all: the node missed an epoch. It
+  //     drops nothing and its epoch stays.
+  // The response carries the node's cache_epoch afterwards. If it is below
+  // the request's, the caller sends `all`. A round with more hashes than
+  // fit in one call uses several epochs, or `all`. A server that finds a
+  // cache_epoch above its own last one (a restored database) continues above
+  // it, else the node would take new epochs for old ones.
+  //
+  // INVALID_ARGUMENT: epoch 0, a hash that is not 32 bytes, more than 65536
+  // hashes, hashes together with all. A node without an object store has no
+  // cache and only records the epoch.
+  rpc DropChunks(DropChunksRequest) returns (DropChunksResponse);
+
+  // --- Phase 5: memory snapshots and the warm pool ---------------------------
+  //
+  // Capabilities: each group exists on a node only when InfoResponse says
+  // so: memory_snapshots (SuspendVM, DropMemory, StartVMRequest.memory),
+  // assign (AssignVM, CreateVMRequest.pool). A node without one answers its
+  // RPCs with UNIMPLEMENTED and IGNORES the new request fields: StartVM then
+  // boots the disk, and CreateVM makes an ordinary VM. So the server reads
+  // Info before it suspends a VM or fills a pool on a node.
+  //
+  // Memory snapshots
+  //
+  // A memory snapshot is the guest RAM of one STOPPED VM, kept on this node's
+  // disk and encrypted with a key the server sends (MemoryKey). It is a
+  // secret, whole and always: it serves exactly one later StartVM of the same
+  // VM on this node and nothing else. It never leaves the node, and
+  // SaveSnapshot, SnapshotVM and every fork read the disk only.
+  //
+  // The key: the server makes a random key per snapshot and keeps it sealed
+  // in its database. It sends it sealed to the node's memory key pair
+  // (InfoResponse.memory_key_public, internal/memkey: HPKE with X25519,
+  // HKDF-SHA256 and AES-256-GCM, bound to sandbox_id and memory_id), so the
+  // plain key never passes through bbraft-node, its gRPC buffers or the
+  // link. Only a short-lived helper process opens it with the node's private
+  // key (a root-only file that bbraft-node itself never reads), streams the
+  // RAM and exits; the plain key and the plain RAM never reach bbraft-node's
+  // memory, its disk, vm.json, a log or an error. Without the key the file
+  // can't be read; the server erases a snapshot by deleting its key first and
+  // then calling DropMemory. A node whose key pair is lost or replaced can't
+  // open any sealed key: it erases all its snapshots at its start
+  // (memory_refused "version").
+  //
+  // RAM and disk belong together: a snapshot is valid only over the disk as
+  // it was when it was taken. Any boot of the disk ends it, so the VM holds
+  // at most one snapshot and loses it at its next StartVM, used or not.
+  //
+  // A VM's snapshot is erased by: the StartVM that uses it (the file is
+  // unlinked before the first byte is loaded) or boots the disk instead,
+  // DropMemory, DeleteVM, EraseSandbox, and a node start that finds QEMU, the
+  // CPU model, the machine type or the memory key pair changed. A node
+  // restart otherwise keeps it. A node restart during a load never continues that load: the VM is
+  // STOPPED afterwards, without memory, and the next StartVM boots the disk.
+  //
+  // Command output across a memory snapshot: an Exec in flight at SuspendVM
+  // ends, its journal LOST (truncated); the command itself is kept in the RAM
+  // and may go on after a resume, without capture. A captured detached
+  // process is drained after the guest was frozen, as by StopVM, and its
+  // journal stays open, "suspended": no end is recorded and CollectOutput
+  // sends no `finished`. After a memory resume the node follows it on from
+  // the journal's end, without a gap or a repeat; GetProcess shows it
+  // RUNNING. When the snapshot is erased in any other way, the suspended
+  // journals end LOST (truncated) at that moment and the processes report
+  // LOST, as after a StopVM.
+  //
+  // Warm pool
+  //
+  // A pool VM is created with CreateVMRequest.pool: an ordinary boot from
+  // the base image, without a hostname and with its SSH ingress held, so
+  // that no one's code runs in it and it holds no secret. The server later
+  // gives it to a sandbox: AssignVM (the hostname), then the usual start
+  // (ApplyEnvironment, files, open_ingress). The sandbox keeps the pool VM's
+  // sandbox_id; nothing is renamed on the node. VM.pool marks a VM that was
+  // created for the pool and not assigned yet.
+
+  // SuspendVM stops a READY VM and keeps its RAM on this node, encrypted
+  // with the key sealed in memory, as memory snapshot memory.memory_id. State afterwards:
+  // STOPPED, as after StopVM, with VM.memory set. Before the save the guest
+  // agent freezes every command and service of the user, syncs and freezes
+  // the file systems, so the kept disk is as good as after StopVM, and the
+  // node waits (at most 30 s) until the guest has given its free pages back.
+  //
+  // When the RAM can't be kept the VM is stopped as by StopVM, with
+  // grace_seconds, and VM.memory_refused says why (one of "failed",
+  // "hydrating", "nested_kvm", "no_space", "no_key", "guest",
+  // "save_failed"; see VM.memory_refused): the caller asked for a stop and
+  // gets one.
+  //
+  // Idempotent by memory_id: a SuspendVM of a STOPPED VM returns it at once,
+  // whatever the request says; VM.memory tells whether this memory_id's RAM
+  // was kept. A concurrent SuspendVM or StopVM waits for the same stop. A
+  // BOOTING VM is FAILED_PRECONDITION, as for StopVM; a FAILED VM is stopped
+  // as by StopVM (refused "failed"). The suspend belongs to the node once it
+  // began: a caller that gives up finds the VM STOPPED, with or without
+  // memory. Draining detached output takes at most 10 s as in StopVM, and the
+  // save takes about 1 s per GiB of RAM the guest has used; callers set the
+  // deadline accordingly.
+  //
+  // Command output: see "Memory snapshots" above. Unlike StopVM, captured
+  // detached commands have NOT ended when SuspendVM returns with VM.memory.
+  //
+  // INVALID_ARGUMENT: no memory, a memory_id that is not 1 to 64 characters
+  // of [A-Za-z0-9_-], an empty key_id, a sealed_key that is empty or longer
+  // than 256 bytes (the error never quotes it). NOT_FOUND unknown VM.
+  // UNIMPLEMENTED without InfoResponse.memory_snapshots.
+  rpc SuspendVM(SuspendVMRequest) returns (VM);
+
+  // DropMemory erases a STOPPED VM's memory snapshot: when it returns OK the
+  // file is gone from the node's disk, and a later StartVM boots the disk.
+  // Its suspended journals end LOST (truncated) and its detached processes
+  // report LOST. An empty memory_id erases whatever snapshot the VM holds; a
+  // memory_id the VM does not hold changes nothing. A SuspendVM or StartVM of
+  // the VM in flight is waited for first.
+  //
+  // Idempotent: an unknown sandbox_id or memory_id is OK, with dropped false.
+  // INVALID_ARGUMENT for an empty or malformed sandbox_id or a malformed
+  // memory_id. UNIMPLEMENTED without InfoResponse.memory_snapshots.
+  rpc DropMemory(DropMemoryRequest) returns (DropMemoryResponse);
+
+  // AssignVM gives a pool VM (VM.pool) its hostname and ends its pool state.
+  // The guest agent sets the hostname before the call returns. The SSH
+  // ingress stays held until ApplyEnvironment opens it; nothing else changes.
+  //
+  // Once only: an AssignVM of an assigned VM with the same hostname returns
+  // it (idempotent); another hostname is FAILED_PRECONDITION, and so is a VM
+  // that was not created with pool. Only for a READY VM
+  // (FAILED_PRECONDITION). INVALID_ARGUMENT an empty or bad hostname (as
+  // CreateVMRequest.hostname); NOT_FOUND unknown VM; UNIMPLEMENTED without
+  // InfoResponse.assign, or when the VM's guest agent predates it (the VM
+  // then stays a pool VM).
+  rpc AssignVM(AssignVMRequest) returns (VM);
+
+  // --- Phase 7: snapshot inspection, file search, logins ---------------------
+  //
+  // Capabilities: each group exists on a node only when InfoResponse says
+  // so: inspector (OpenInspector, CloseInspector, InspectTree, InspectRead),
+  // file_search (SearchFiles, FindInFiles, ReplaceInFiles), logins
+  // (RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins). A node
+  // without one answers its RPCs with UNIMPLEMENTED; a node without logins
+  // ignores wipe_creator_logins, so the server reads Info before it relies
+  // on it.
+  //
+  // The inspector
+  //
+  // An inspector is a small VM that reads one manifest's disk and serves
+  // its files, without booting the sandbox's system: the node's kernel and
+  // an initramfs whose PID 1 is bbraft-guest in inspector mode (serving
+  // bbraft.guest.v1.Inspector). Its first disk is the manifest's own base
+  // image, its second the manifest's disk over that image, both read-only
+  // and mounted read-only without journal replay, setuid, devices or exec.
+  // It has no network, only vsock. The guest kernel parses the (possibly
+  // hostile) file system inside the jail; the node never mounts it.
+  //
+  // An inspector has its own id, is not a sandbox, is never listed by
+  // ListVMs and is not counted in a sandbox's resources. It takes 1 vCPU
+  // and 512 MiB of the node's capacity, as a VM does. The node deletes it
+  // `idle_seconds` after the end of its last InspectTree or InspectRead (a
+  // call in flight keeps it), and at the latest 30 minutes after it became
+  // ready, whatever its calls; calls in flight then end with UNAVAILABLE.
+  // A node deletes every inspector when it starts: they are never adopted.
+  // Any call for a deleted inspector is NOT_FOUND (UNKNOWN_INSPECTOR); the
+  // server opens it again.
+  //
+  // Inspector paths are absolute paths on the snapshot's disk ("/" is its
+  // root), clean (no ".", ".." or empty element, no trailing "/" except
+  // "/" itself), without NUL, at most 4096 bytes and valid UTF-8; anything
+  // else is INVALID_ARGUMENT. They are resolved on the disk without
+  // following any symlink. The guest checks them, and the node checks again
+  // every path, size and link target the guest returns, and ends the call
+  // with INTERNAL on the first that breaks these rules (it never forwards
+  // it). Tar data is passed on as it is; its readers check its names.
+  //
+  // User data: a regular file or symlink of the snapshot is BASE when its
+  // base image holds the same path with the same inode number, size,
+  // modification time, change time (in ns) and mode; everything else is
+  // user data (new, changed, or with changed metadata). The change time
+  // can't be set from user space and any write updates it, so only an
+  // untouched base file matches. Directories are never entries: the paths
+  // of the user data imply them. Files deleted from the base are not shown.
+  // The rule holds only against the base the manifest was cut over, which
+  // is why an inspector always uses the manifest's image and never the
+  // node's default one: against another base, every file is user data.
+
+  // OpenInspector boots an inspector for one manifest and returns once its
+  // guest agent answers, or fails. It blocks for the whole boot (about 2 s);
+  // the caller sets the deadline. Idempotent on inspector_id: an existing
+  // inspector for the same manifest_key is returned (a boot in flight is
+  // waited for) and its idle time starts again; the same inspector_id with
+  // another manifest_key is ALREADY_EXISTS.
+  //
+  // If the caller gives up, the boot may go on or stop; a booted inspector
+  // that is never used goes away after its idle time. CloseInspector fences
+  // boots as DeleteVM does: an OpenInspector in flight for that id fails
+  // with ABORTED and leaves nothing behind.
+  //
+  // INVALID_ARGUMENT: a bad inspector_id, a bad manifest_key, an image that
+  // is not the manifest's, idle_seconds above 1800, a bad prefetch_chunks
+  // (as CreateVMRequest.prefetch_chunks). NOT_FOUND: the manifest does not
+  // exist. FAILED_PRECONDITION: the manifest's image is not on this node.
+  // RESOURCE_EXHAUSTED: the node already holds inspectors_max inspectors,
+  // or has no room for one more. UNIMPLEMENTED without
+  // InfoResponse.inspector.
+  rpc OpenInspector(OpenInspectorRequest) returns (Inspector);
+
+  // CloseInspector deletes an inspector and ends its calls in flight
+  // (UNAVAILABLE). Idempotent: an unknown or expired inspector_id is OK.
+  // INVALID_ARGUMENT for a bad inspector_id; UNIMPLEMENTED without
+  // InfoResponse.inspector.
+  rpc CloseInspector(CloseInspectorRequest) returns (CloseInspectorResponse);
+
+  // InspectTree walks the whole snapshot disk and streams its user data
+  // (see "User data"): one `entry` per regular file or symlink that is not
+  // base, then exactly one `summary`, the last message. The walk is depth
+  // first and takes the names of each directory in byte order; it never
+  // follows a symlink. Base entries, directories and every other kind of
+  // entry are not sent; the summary counts what was left out.
+  //
+  // When more user data follows max_entries entries, the walk stops there
+  // and the summary says truncated; only the caller's deadline bounds the
+  // time. A directory the
+  // guest can't read is skipped and counted in summary.unreadable. NOT_FOUND
+  // (UNKNOWN_INSPECTOR) for an unknown inspector; INVALID_ARGUMENT for
+  // max_entries above 1,000,000; UNIMPLEMENTED without
+  // InfoResponse.inspector.
+  rpc InspectTree(InspectTreeRequest) returns (stream InspectTreeResponse);
+
+  // InspectRead streams one regular file or one directory of the snapshot:
+  // first one `header`, then `data` chunks of at most 1 MiB in order.
+  //
+  // A regular file that is user data: header.info describes it (type
+  // REGULAR, size the whole file), then its bytes from offset, at most
+  // length of them (0: to the end). An offset above the size is
+  // OUT_OF_RANGE before any message; an offset equal to it sends the header
+  // and no data.
+  //
+  // A directory ("/" included): header.info has type DIRECTORY, and the
+  // data is one tar archive (PAX) of the user data under it, in the walk
+  // order of InspectTree: a regular file entry per user-data file, a
+  // symlink entry per user-data symlink (its target as it is, never
+  // followed), and before them an entry for each directory on their way,
+  // so that a directory holding no user data does not appear. Names are
+  // relative to the requested directory, without a leading "/" or "..";
+  // modes and modification times are the disk's, uid and gid are numeric,
+  // without user or group names. The header counts what the archive holds
+  // (file_count, total_bytes) and the base files left out (skipped_base),
+  // so the guest walks the directory before it sends anything. A directory
+  // without user data is an archive without entries. offset and length must
+  // be 0 for a directory (INVALID_ARGUMENT).
+  //
+  // FAILED_PRECONDITION (IS_SYMLINK): the path, or any directory on its
+  // way, is a symlink; this is checked first. FAILED_PRECONDITION
+  // (BASE_IMAGE_FILE): a regular file that is base. NOT_FOUND
+  // (NO_SUCH_PATH): no such path on the disk; (UNKNOWN_INSPECTOR) for an
+  // unknown inspector. INVALID_ARGUMENT: a bad path, or an entry that is
+  // neither a regular file nor a directory (device, fifo, socket).
+  // UNIMPLEMENTED without InfoResponse.inspector.
+  rpc InspectRead(InspectReadRequest) returns (stream InspectReadResponse);
+
+  // --- File search (Phase 7) ---------------------------------------------------
+  //
+  // SearchFiles, FindInFiles and ReplaceInFiles run in a READY VM as `user`,
+  // with the path rules of the Phase 1 file RPCs (under /home/user or /tmp,
+  // relative paths under /home/user), and never follow a symlink: a symlink
+  // is a name to search, never a directory to enter or a file to read or
+  // write. The starting path of a search or find is not followed either:
+  // a symlink there is INVALID_ARGUMENT.
+  //
+  // Walks (SearchFiles, FindInFiles) are depth first, with the names of each
+  // directory in byte order, and report in that order. A directory that
+  // can't be read adds one line to `errors` (at most 100 lines; later ones
+  // are left out) and the walk goes on. A walk also stops after it visited
+  // 500,000 entries or ran 30 s, whatever it found by then, with truncated
+  // set: a huge tree can't hold the guest forever. A name that is not valid
+  // UTF-8 is left out and adds a line to `errors`.
+  //
+  // NOT_FOUND unknown VM or a missing starting path; FAILED_PRECONDITION VM
+  // not READY; UNIMPLEMENTED without InfoResponse.file_search, or a guest
+  // agent that predates it.
+
+  // SearchFiles lists every file, directory and symlink under path (not
+  // path itself) whose name, the last element, matches the glob pattern
+  // (Go path.Match: *, ?, [...] and \ escapes; "*.py"). At most 10,000
+  // paths, then truncated. INVALID_ARGUMENT: a bad path, a path that is not
+  // a directory, an empty or bad pattern, a pattern over 1024 bytes.
+  rpc SearchFiles(SearchFilesRequest) returns (SearchFilesResponse);
+
+  // FindInFiles lists every line that contains pattern, in each regular
+  // file under path (or in path, if it is a regular file). pattern is plain
+  // text, matched byte for byte; with regex it is a regular expression in
+  // Go's RE2 syntax (POSIX extended features without backreferences or
+  // lookaround; matching takes linear time). Lines end at "\n"; a "\r"
+  // before it is not part of the line. Files over 5 MiB, binary files (a NUL
+  // byte in their first 8 KiB), symlinks and other entries are skipped
+  // without an error. One match per matching line, numbered from 1, its
+  // content cut to its first 500 characters (Unicode code points; invalid
+  // UTF-8 becomes U+FFFD). At most 1,000 matches, then truncated.
+  // INVALID_ARGUMENT: a bad path, an empty pattern, a pattern over 1024
+  // bytes, a regex that does not compile.
+  rpc FindInFiles(FindInFilesRequest) returns (FindInFilesResponse);
+
+  // ReplaceInFiles replaces every occurrence of pattern by new_value, byte
+  // for byte, in each listed regular file; the rest of the file does not
+  // change. Each path gets one result, in request order; a path that fails
+  // does not stop the others. A file with a replacement is written to a new
+  // file in the same directory and renamed over the old one, with its mode
+  // and owner: it gets a new inode, so hard links to it keep the old
+  // contents. A file without an occurrence is not written.
+  //
+  // Per path, ReplaceResult.error is one of: "invalid_path" (breaks the
+  // path rules), "not_found", "is_symlink", "not_a_file" (a directory or
+  // other entry), "too_large" (over 5 MiB, or over 64 MiB after the
+  // replace), "failed" (read or write failed; the file is unchanged).
+  // INVALID_ARGUMENT for the call: no path or more than 100, an empty
+  // pattern, pattern or new_value over 64 KiB. NOT_FOUND unknown VM;
+  // FAILED_PRECONDITION VM not READY; UNIMPLEMENTED as above.
+  rpc ReplaceInFiles(ReplaceInFilesRequest) returns (ReplaceInFilesResponse);
+
+  // --- Logins (Phase 7) --------------------------------------------------------
+
+  // RemoveSSHKeys removes from the guest user's ~/.ssh/authorized_keys
+  // every line whose key has one of these fingerprints, whatever its
+  // options and comment; other lines stay as they are. The file is
+  // rewritten as `user` (a new file renamed over it, mode 0600) only when a
+  // line goes. Idempotent: a fingerprint that is not there, or no file,
+  // changes nothing. It does not end SSH sessions already open. Only for a
+  // READY VM (FAILED_PRECONDITION); the server removes keys of a stopped VM
+  // at its next start. INVALID_ARGUMENT: a fingerprint not in the form
+  // "SHA256:" and 43 characters of unpadded standard base64 (as ssh-keygen
+  // -l prints it), more than 1024 of them. An empty list changes nothing.
+  // NOT_FOUND unknown VM; UNIMPLEMENTED without InfoResponse.logins or a
+  // guest agent that predates it.
+  rpc RemoveSSHKeys(RemoveSSHKeysRequest) returns (RemoveSSHKeysResponse);
 }
 
 message InfoRequest {}
@@ -246,6 +1126,56 @@ message InfoResponse {
   repeated Image images = 7;
   repeated Snapshot snapshots = 8;
   string default_image = 9;
+  // Phase 2b: 0 = off; otherwise the node stops every running VM after this
+  // many seconds without a server link (see the Phase 2b section above).
+  uint32 self_fence_seconds = 10;
+  // Phase 2b: manifest keys this node restored or wrote recently, most
+  // recent first, at most 64. Their chunks are likely in its local cache.
+  repeated string recent_manifests = 11;
+  // Phase 2b: whether CreateVM from_manifest restores lazily on this node.
+  bool lazy_restore = 12;
+  // Phase 3 capabilities; false means the matching RPCs are UNIMPLEMENTED.
+  bool port_streams = 13;  // OpenPort (both localhost=false and true)
+  bool guest_calls = 14;   // GuestCalls
+  bool raw_ports = 15;     // PublishPort, UnpublishPort
+  bool desktop = 16;       // EnsureDesktop (an image may still lack it)
+  bool health = 17;        // VM.health is probed
+  // Phase 3: open OpenPort streams allowed per VM (RESOURCE_EXHAUSTED
+  // above); 0 when port_streams is false.
+  uint32 max_port_streams_per_vm = 18;
+  // Phase 4 capabilities; false means the matching RPCs are UNIMPLEMENTED
+  // and the matching request fields are ignored.
+  bool command_output = 19;  // Capture, CollectOutput, ReadCommandOutput
+  bool environment = 20;     // ApplyEnvironment, hold_ingress
+  bool processes = 21;       // ListProcesses, SandboxStats
+  bool erase = 22;           // EraseSandbox, DropChunks
+  // Phase 4: the last DropChunks epoch this node completed; 0 if none.
+  uint64 cache_epoch = 23;
+  // Phase 4: disk space the output journals use now.
+  uint64 journal_bytes = 24;
+  // Phase 5 capabilities; false means the matching RPCs are UNIMPLEMENTED
+  // and the matching request fields are ignored.
+  bool memory_snapshots = 25;  // SuspendVM, DropMemory, StartVMRequest.memory
+  // Phase 5: disk space the memory snapshots use now; disk_free_mib is net
+  // of it.
+  uint64 memory_snapshot_bytes = 26;
+  bool assign = 27;  // AssignVM, CreateVMRequest.pool, VM.pool
+  // Phase 5: the public half of the node's memory key pair (X25519, 32
+  // bytes), to which the server seals every MemoryKey for this node, and
+  // its id (internal/memkey.KeyID). Empty without memory_snapshots. The pair
+  // is made once per data directory and kept across restarts.
+  bytes memory_key_public = 28;
+  string memory_key_id = 29;
+  // Phase 7 capabilities; false means the matching RPCs are UNIMPLEMENTED
+  // and the matching request fields are ignored.
+  bool inspector = 30;    // OpenInspector, CloseInspector, InspectTree, InspectRead
+  bool file_search = 31;  // SearchFiles, FindInFiles, ReplaceInFiles
+  // Phase 7: inspectors the node holds at most at once (-node.inspectors-max);
+  // 0 without inspector.
+  uint32 inspectors_max = 32;
+  bool logins = 33;  // RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins
+  // Phase 6 (30-33 are another change's).
+  bool desktop_views = 34;  // EnsureDesktopRequest.view and chrome_profile_dir honoured
 }
 
 message Image {
@@ -282,6 +1212,40 @@ message CreateVMRequest {
   // FAILED_PRECONDITION when its image is not on this node. resources.disk_gib
   // smaller than the manifest's disk is INVALID_ARGUMENT; larger grows it.
   string from_manifest = 7;
+  // Phase 2b: chunk indexes (snapformat Entry.Index) to fetch first, in this
+  // order (a read order recorded by an earlier restore of the same manifest,
+  // VM.hydration.read_order). Only with from_manifest (else
+  // INVALID_ARGUMENT). An index that is not one of the manifest's entries, or
+  // a repeated index, is INVALID_ARGUMENT; at most 65536 entries.
+  // It changes only the fetch order, never the data.
+  repeated uint32 prefetch_chunks = 8;
+  // Phase 2b: restore the whole disk before READY (the Phase 2a behaviour),
+  // so the VM is hydrated at READY. Only with from_manifest (else
+  // INVALID_ARGUMENT). A node without lazy support always restores eagerly.
+  bool eager = 9;
+  // Phase 4: no SSH connection from outside reaches the VM until
+  // ApplyEnvironment with open_ingress (VM.ingress_held). It holds from
+  // before the guest boots and across node restarts and ResetVM, and fails
+  // closed. AddSSHKey works meanwhile. Only SSH is held: every other way in
+  // (OpenPort, PublishPort, Exec) is a call the server makes or not. Ignored
+  // for a VM that already exists.
+  bool hold_ingress = 10;
+  // Phase 5: a VM for the warm pool (see "Warm pool" in the service): it
+  // holds its ingress as with hold_ingress, has no hostname, and is
+  // VM.pool until AssignVM. With a hostname: INVALID_ARGUMENT. Ignored for a
+  // VM that already exists, and by a node without InfoResponse.assign.
+  bool pool = 11;
+  // Phase 5: the guest's machine id, 32 lowercase hex digits, not all zeros
+  // (otherwise INVALID_ARGUMENT). The server chooses it at random per
+  // sandbox and sends the same value for every CreateVM of that sandbox, on
+  // any node (a restore, a move after node loss); a fork gets a new one.
+  // The node keeps it with the VM and passes it to the guest at every boot
+  // (systemd.machine_id=), so systemd writes it to /etc/machine-id before
+  // any unit starts. Empty: no machine id is passed and the guest keeps the
+  // one on its disk (VMs from before Phase 5). Not secret, but never
+  // derived from the sandbox id. Ignored for a VM that already exists, and
+  // by a node without InfoResponse.assign (it passes none).
+  string machine_id = 12;
 }
 
 message VM {
@@ -299,13 +1263,75 @@ message VM {
   // from a manifest is hydrated from the start. In Phase 2a restores are
   // eager, so a READY VM is always hydrated; Phase 2b makes them lazy.
   Hydration hydration = 10;
+  // Phase 2b: when the node's self-fence stopped this VM (it is then
+  // STOPPED with its disk kept); 0 otherwise. StartVM clears it.
+  int64 fenced_at_unix_ms = 11;
+  // Phase 3: the VM's raw port publications (PublishPort), sorted by
+  // protocol then guest_port. Empty unless READY.
+  repeated PublishedPort published_ports = 12;
+  // Phase 3: the node's view of the VM's health. Set when
+  // InfoResponse.health is true; state UNKNOWN for any VM not READY.
+  Health health = 13;
+  // Phase 4: the environment revision in force (ApplyEnvironment); 0 when
+  // none is, and for any VM not READY.
+  uint64 environment_revision = 14;
+  // Phase 4: SSH ingress is held (hold_ingress). False for a STOPPED VM: the
+  // next StartVM decides anew.
+  bool ingress_held = 15;
+  // Phase 5: the memory snapshot this STOPPED VM holds (SuspendVM); unset
+  // when it holds none, and for any VM that is not STOPPED.
+  MemorySnapshot memory = 16;
+  // Phase 5: why the VM's RAM was not kept or not used, for the latest of: a
+  // SuspendVM that kept none, a StartVM with memory that booted the disk, a
+  // snapshot the node erased by itself. Empty after a SuspendVM that kept the
+  // RAM, after a memory resume, and when none of these happened. DropMemory,
+  // DeleteVM and EraseSandbox do not set it. Values:
+  //   SuspendVM: "failed" (the VM was FAILED), "hydrating" (its disk is not
+  //     all local yet), "nested_kvm" (the guest uses KVM), "no_space" (disk
+  //     or the node's memory snapshot budget), "no_key" (key_id is not the
+  //     node's current one, or the sealed key does not open), "guest" (the
+  //     guest agent could not prepare, or predates it), "save_failed" (the
+  //     save itself);
+  //   StartVM: "missing" (no snapshot with that memory_id), "resources"
+  //     (other vCPUs, memory or disk size), "version" (QEMU, CPU model,
+  //     machine type or the node's key pair changed, or key_id is not the
+  //     node's current one), "epoch" (the disk changed since), "corrupt"
+  //     (the sealed key does not open, or the file failed authentication:
+  //     wrong key, cut or altered), "load_failed" (QEMU did not load it),
+  //     "guest" (the guest agent did not finish its resume);
+  //   the node by itself: "version" (at its start, also for a lost or
+  //     replaced key pair), "interrupted" (a node restart cut a load).
+  // A node may add values; the server shows an unknown one as it is.
+  string memory_refused = 17;
+  // Phase 5: how the VM's current or last boot began: MEMORY after a StartVM
+  // that resumed from a memory snapshot, DISK after any other boot. Kept
+  // while the VM is STOPPED; UNSPECIFIED for a node without
+  // InfoResponse.memory_snapshots.
+  RestoredFrom restored_from = 18;
+  // Phase 5: created with CreateVMRequest.pool and not assigned yet
+  // (AssignVM). Kept across StopVM, StartVM and node restarts.
+  bool pool = 19;
 }
 
+// Hydration is how much of a restored disk is local. Rules: hydrated never
+// goes back to false for a VM; chunks_done <= chunks_total; hydrated implies
+// chunks_done == chunks_total and hydrated_at_unix_ms != 0. chunks_total
+// counts the manifest's data entries (zero entries need nothing). A VM not
+// created from a manifest, or created eager, is hydrated at READY with an
+// empty, final read_order.
 message Hydration {
   bool hydrated = 1;
   int64 hydrated_at_unix_ms = 2;  // 0 while not hydrated
   uint64 chunks_done = 3;         // of the manifest's chunks, local so far
   uint64 chunks_total = 4;
+  // Phase 2b: chunk indexes (snapformat Entry.Index) of the manifest's data
+  // entries in the order the guest first read them after a lazy restore,
+  // without repeats, at most 4096. Only guest reads count, not the
+  // background copy.
+  repeated uint32 read_order = 5;
+  // Phase 2b: recording ended (hydrated, or the node's recording window
+  // passed); read_order no longer changes.
+  bool read_order_final = 6;
 }
 
 message GetVMRequest { string sandbox_id = 1; }
@@ -326,6 +1352,25 @@ message ExecRequest {
   map<string, string> env = 4;
   // 0: no limit. On expiry the process group is killed and exit.timed_out set.
   uint32 timeout_seconds = 5;
+  // Phase 4: names the command's journal; needed with capture.enabled,
+  // ignored without. 1 to 64 characters of [A-Za-z0-9_-] (else
+  // INVALID_ARGUMENT), chosen by the server, unique per sandbox and never
+  // reused, not even for a retry. While the node holds a journal with this
+  // id, Exec is ALREADY_EXISTS whatever the request says: a command never
+  // runs twice under one id. A call that fails before the command starts
+  // leaves no journal and no events.
+  string command_id = 6;
+  Capture capture = 7;
+}
+
+// Capture says whether and how much of a command's output the node keeps
+// (Phase 4, "Command output" in the service).
+message Capture {
+  // false or no Capture: no journal, no events, nothing on the node's disk.
+  bool enabled = 1;
+  // Keep only the bytes of each stream below this offset; the rest is one
+  // gap. The command and its live output go on. 0: no cap.
+  uint64 max_stream_bytes = 2;
 }
 
 message ExecEvent {
@@ -394,7 +1439,18 @@ message StartVMRequest {
   string sandbox_id = 1;
   Resources resources = 2;      // unset: unchanged
   map<string, string> env = 3;  // replaces the VM's env
-  string hostname = 4;          // empty: unchanged
+  // Empty: unchanged. Phase 5: a pool VM (VM.pool) gets its hostname only
+  // through AssignVM, so a StartVM of a STOPPED pool VM with a hostname is
+  // INVALID_ARGUMENT (nothing starts).
+  string hostname = 4;
+  // Phase 4: as CreateVMRequest.hold_ingress, for this boot. Ignored when the
+  // VM is already READY or BOOTING. Phase 5: a pool VM boots with its
+  // ingress held whatever this says, until AssignVM and ApplyEnvironment.
+  bool hold_ingress = 5;
+  // Phase 5: resume from this memory snapshot (StartVM). Ignored when the VM
+  // is already READY or BOOTING, and by a node without
+  // InfoResponse.memory_snapshots.
+  MemoryKey memory = 6;
 }
 
 enum ProcessState {
@@ -427,6 +1483,14 @@ message StartProcessRequest {
   string command = 3;     // run by bash -lc
   string cwd = 4;         // as ExecRequest.cwd
   map<string, string> env = 5;  // merged over the VM's env, like Exec
+  // Phase 4: as ExecRequest.command_id, but StartProcess stays idempotent:
+  // the same process_id with the same command_id returns the process. While
+  // the node holds the journal of either one, a command_id used with another
+  // process_id or command text, or a captured process_id sent with another
+  // command_id, is ALREADY_EXISTS. Once the journal is gone only process_id
+  // counts, as before.
+  string command_id = 6;
+  Capture capture = 7;
 }
 
 // GetProcessRequest selects a window of each log.
@@ -618,3 +1682,589 @@ message Generation {
 }
 
 message ResetVMRequest { string sandbox_id = 1; }
+
+// --- Phase 3 messages ---------------------------------------------------------
+
+// PortFrame is one message of an OpenPort stream (see OpenPort for the
+// order in each direction).
+message PortFrame {
+  oneof frame {
+    PortOpen open = 1;      // client, first and only once
+    PortOpened opened = 2;  // node, first and only once
+    bytes data = 3;         // 1..65536 bytes
+    bool close_write = 4;   // client: no more data toward the target (true)
+  }
+}
+
+message PortOpen {
+  string sandbox_id = 1;
+  uint32 port = 2;  // 1..65535
+  // Dial the guest's loopback through the guest agent instead of the
+  // guest's address from the node.
+  bool localhost = 3;
+}
+
+// PortOpened says the target accepted the connection.
+message PortOpened {}
+
+// GuestCall is one HTTP-shaped request an in-VM tool makes to the
+// platform. The server executes it as the sandbox's owner, scoped to
+// sandbox_id, against its own allowlist of routes.
+message GuestCall {
+  uint64 call_id = 1;  // chosen by the node, unique per node
+  // Set by the node from the guest connection the call came in on; any
+  // value the guest put here is overwritten.
+  string sandbox_id = 2;
+  string method = 3;  // "GET", "POST", "DELETE", ...
+  string path = 4;    // e.g. /api/v1/sandboxes/self (query allowed)
+  bytes body = 5;     // at most 1 MiB; JSON when not empty
+}
+
+// GuestCallResult answers one GuestCall.
+message GuestCallResult {
+  uint64 call_id = 1;
+  uint32 status = 2;  // HTTP status
+  string content_type = 3;
+  bytes body = 4;  // at most 1 MiB
+  // Set only on the node → guest leg (bbraft.guest.v1.Guest.Calls) for a
+  // call that failed before the server answered: a gRPC status code
+  // (UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, INVALID_ARGUMENT,
+  // INTERNAL) and a message; status is 0 then. The server leaves both
+  // unset on GuestCalls, and the node ignores them there.
+  uint32 code = 5;
+  string message = 6;
+}
+
+enum Protocol {
+  PROTOCOL_UNSPECIFIED = 0;
+  PROTOCOL_TCP = 1;
+  PROTOCOL_UDP = 2;
+}
+
+message PublishPortRequest {
+  string sandbox_id = 1;
+  uint32 guest_port = 2;  // 1..65535
+  Protocol protocol = 3;
+}
+
+// PublishedPort is one publication: host:port on the node's ingress
+// address forwards to guest_port.
+message PublishedPort {
+  uint32 guest_port = 1;
+  Protocol protocol = 2;
+  string host = 3;  // the node's ingress address
+  uint32 port = 4;  // from the node's raw-port pool
+}
+
+message UnpublishPortRequest {
+  string sandbox_id = 1;
+  uint32 guest_port = 2;
+  Protocol protocol = 3;
+}
+
+message UnpublishPortResponse {}
+
+// DesktopView is which screen EnsureDesktop starts.
+enum DesktopView {
+  DESKTOP_VIEW_UNSPECIFIED = 0;  // DESKTOP
+  DESKTOP_VIEW_DESKTOP = 1;      // the full desktop (display :0)
+  DESKTOP_VIEW_BROWSER = 2;      // only Chromium, no clipboard (display :1)
+}
+
+message EnsureDesktopRequest {
+  string sandbox_id = 1;
+  DesktopView view = 2;
+  // BROWSER only: absolute guest path of Chromium's profile directory; empty
+  // means the default profile under the user's home.
+  string chrome_profile_dir = 3;
+}
+
+// Desktop is the state of a VM's desktop.
+message Desktop {
+  bool ready = 1;    // false: starting, call EnsureDesktop again
+  uint32 port = 2;   // guest-loopback noVNC port when ready; 0 otherwise
+  string message = 3;  // human-readable progress or detail; may be empty
+}
+
+enum HealthState {
+  HEALTH_STATE_UNKNOWN = 0;   // not READY, or not probed yet
+  HEALTH_STATE_OK = 1;
+  HEALTH_STATE_DEGRADED = 2;  // two probes in a row failed; see reason
+}
+
+// Health is the node's probe view of one VM.
+message Health {
+  HealthState state = 1;
+  // DEGRADED only: "network_unreachable" (the guest address does not
+  // answer) or "guest_agent_unreachable" (the guest agent does not answer).
+  string reason = 2;
+  int64 since_unix_ms = 3;       // when state last changed; 0 if UNKNOWN
+  int64 checked_at_unix_ms = 4;  // the last probe; 0 if never
+}
+
+// --- Phase 4 messages ---------------------------------------------------------
+
+enum OutputStream {
+  OUTPUT_STREAM_UNSPECIFIED = 0;
+  OUTPUT_STREAM_STDOUT = 1;
+  OUTPUT_STREAM_STDERR = 2;
+}
+
+// CommandStatus is how a captured command ended ("Command output" in the
+// service says when each applies).
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;
+  COMMAND_STATUS_EXITED = 1;   // exit is set, also for a signal or a timeout
+  COMMAND_STATUS_KILLED = 2;   // the Exec's caller went away
+  COMMAND_STATUS_STOPPED = 3;  // the VM was stopped or deleted under it
+  COMMAND_STATUS_LOST = 4;     // nobody saw the end
+}
+
+// OutputAck is one server message of a CollectOutput stream.
+message OutputAck {
+  string sandbox_id = 1;
+  string command_id = 2;
+  // Cumulative; see CollectOutput.
+  int64 stdout_offset = 3;
+  int64 stderr_offset = 4;
+  // The server durably recorded the command's end too. Takes effect only when
+  // the command has ended and the acknowledged offsets reach stdout_bytes
+  // and stderr_bytes (counting this ack); the node then drops the journal.
+  // Otherwise only the offsets count, so a wrong ack never loses output.
+  bool finished = 5;
+  // The server wants nothing of this command: it does not know it, or its
+  // sandbox was erased. The node drops the journal at once and stops
+  // capturing. A command that still runs goes on. The other fields are
+  // ignored. This loses output for good.
+  bool discard = 6;
+}
+
+// OutputEvent is one node message of a CollectOutput stream.
+message OutputEvent {
+  string sandbox_id = 1;
+  string command_id = 2;
+  oneof event {
+    OutputStarted started = 3;
+    OutputChunk chunk = 4;
+    OutputGap gap = 5;
+    OutputFinished finished = 6;
+  }
+}
+
+// OutputStarted opens a command on a CollectOutput stream. It repeats on
+// every new stream.
+message OutputStarted {
+  int64 started_at_unix_ms = 1;
+  uint32 process_id = 2;  // 0 for an Exec
+  // The acknowledged offsets: where this stream's chunks begin.
+  int64 stdout_offset = 3;
+  int64 stderr_offset = 4;
+}
+
+// OutputChunk is a run of kept bytes of one stream.
+message OutputChunk {
+  OutputStream stream = 1;
+  int64 offset = 2;  // of the first byte
+  bytes data = 3;    // 1 to 256 KiB
+  // When the node received the write that holds the first byte: a number that
+  // counts the writes of both streams of this command from 1, and the time.
+  // A chunk can span several writes. Both stay the same when the same offset
+  // is sent again.
+  uint64 seq = 4;
+  int64 at_unix_ms = 5;
+}
+
+// OutputGap says that the bytes [from, to) of one stream were not kept.
+message OutputGap {
+  OutputStream stream = 1;
+  int64 from = 2;
+  int64 to = 3;  // > from
+}
+
+// OutputFinished closes a command.
+message OutputFinished {
+  CommandStatus status = 1;
+  ExecEvent.Exit exit = 2;  // set only for EXITED
+  // Where each stream ends, gaps included.
+  int64 stdout_bytes = 3;
+  int64 stderr_bytes = 4;
+  // Output the command wrote is or may be missing: there was a gap, the
+  // sandbox shortened its log, or the node can't rule out that the last
+  // output before a STOPPED, KILLED or LOST end never reached it. Always set
+  // after a host crash, and for an Exec that did not end by itself. For a
+  // detached process a StopVM that drained in time does not set it.
+  bool truncated = 5;
+  int64 finished_at_unix_ms = 6;  // LOST: when the node found out
+}
+
+message ReadCommandOutputRequest {
+  string sandbox_id = 1;
+  string command_id = 2;
+  OutputStream stream = 3;
+  int64 offset = 4;
+  uint32 limit = 5;  // 0: 1 MiB; at most 1 MiB
+}
+
+message ReadCommandOutputResponse {
+  bytes data = 1;
+  int64 offset = 2;  // of the first byte of data
+  int64 size = 3;    // the stream's end so far, gaps included
+  // The command has ended and offset + len(data) == size: nothing follows.
+  bool done = 4;
+}
+
+message ApplyEnvironmentRequest {
+  string sandbox_id = 1;
+  uint64 revision = 2;
+  map<string, string> env = 3;
+  repeated SecretFile files = 4;
+  bool scrub = 5;
+  repeated string scrub_paths = 6;  // relative to /home/user
+  bool git_credentials = 7;
+  bool open_ingress = 8;
+  // Phase 7: see ApplyEnvironment. Needs a revision above 0.
+  bool wipe_creator_logins = 9;
+}
+
+message SecretFile {
+  // Relative to /home/user. At most 1024 bytes.
+  string path = 1;
+  bytes contents = 2;
+  uint32 mode = 3;  // permission bits; 0 means 0600
+}
+
+message ApplyEnvironmentResponse {
+  uint64 revision = 1;  // in force after the call
+  // Of `files` and then of scrub_paths, in request order.
+  repeated SkippedFile skipped = 2;
+  // Phase 7: this call carried out wipe_creator_logins. Set by the guest
+  // (bbraft.guest.v1.Guest.ApplyEnvironment) only when it applied the
+  // revision; one that predates the wipe leaves it false, and the node then
+  // fails the call (see ApplyEnvironment). An equal revision returns the
+  // first result's value; a lower one false.
+  bool wiped = 3;
+}
+
+message SkippedFile {
+  string path = 1;  // as in the request
+  SkipReason reason = 2;
+}
+
+enum SkipReason {
+  SKIP_REASON_UNSPECIFIED = 0;
+  SKIP_REASON_INVALID = 1;    // empty, too long, NUL, or names /home/user itself
+  SKIP_REASON_ABSOLUTE = 2;
+  SKIP_REASON_ESCAPES = 3;    // leaves /home/user, by ".." or by a symlink
+  SKIP_REASON_EXISTS = 4;     // files: something of the user's is there
+  SKIP_REASON_NOT_A_DIRECTORY = 5;  // a parent is not a directory
+  SKIP_REASON_IS_A_DIRECTORY = 6;   // scrub_paths: never removed
+  SKIP_REASON_NOT_WRITABLE = 7;  // read-only, full or failing file system
+}
+
+message ListProcessesRequest {
+  string sandbox_id = 1;
+  uint32 limit = 2;  // 0: 500; at most 500
+}
+
+message ProcessList {
+  int64 sampled_at_unix_ms = 1;
+  uint32 total = 2;  // before the limit
+  repeated ProcessInfo processes = 3;
+}
+
+// ProcessInfo is one process of a guest.
+message ProcessInfo {
+  int32 pid = 1;
+  int32 parent_pid = 2;
+  string user = 3;
+  // Over the time since the previous sample, or since the process started;
+  // 100 is one vCPU fully used.
+  double cpu_percent = 4;
+  uint64 memory_bytes = 5;  // resident
+  int64 started_at_unix_ms = 6;
+  // The command line, or the name of a process without one. The first 1000
+  // characters (120 in a SandboxSample), invalid UTF-8 replaced.
+  string command = 7;
+  int32 group_pid = 8;  // process group leader
+  // Set by the node, never by the guest: the captured command whose process
+  // group this is (ExecEvent.Started.pid, Process.pid); empty otherwise.
+  string command_id = 9;
+}
+
+message SandboxStatsRequest {}
+
+message SandboxStatsResponse { repeated SandboxSample samples = 1; }
+
+// SandboxSample is one VM's use of its resources.
+message SandboxSample {
+  string sandbox_id = 1;
+  int64 sampled_at_unix_ms = 2;
+  double cpu_percent = 3;  // as ProcessInfo; at most 100 * vcpus
+  uint32 vcpus = 4;
+  uint64 memory_used_bytes = 5;  // without reclaimable caches
+  uint64 memory_total_bytes = 6;
+  uint64 disk_used_bytes = 7;  // the root file system
+  uint64 disk_total_bytes = 8;
+  // Share of the last 60 s in which a process waited for I/O (PSI "some").
+  double io_pressure_percent = 9;
+  uint32 processes_total = 10;
+  repeated ProcessInfo processes = 11;  // the 12 busiest
+}
+
+message EraseSandboxRequest { string sandbox_id = 1; }
+
+message EraseSandboxResponse {
+  uint32 remaining_items = 1;  // found by the scan after removing
+}
+
+message DropChunksRequest {
+  uint64 epoch = 1;
+  repeated bytes hashes = 2;  // SHA-256 of each uncompressed chunk, 32 bytes
+  bool all = 3;
+}
+
+message DropChunksResponse {
+  uint64 epoch = 1;  // the node's cache_epoch after the call
+}
+
+// --- Phase 5 messages ---------------------------------------------------------
+
+// MemoryKey names a memory snapshot and carries its key, sealed to the
+// node. The server makes a random 32-byte key per snapshot and never reuses
+// it.
+message MemoryKey {
+  // Chosen by the server, unique per sandbox and never reused: 1 to 64
+  // characters of [A-Za-z0-9_-].
+  string memory_id = 1;
+  // internal/memkey.Seal(node's memory_key_public, sandbox_id, memory_id,
+  // key): it opens only with the node's private key and only for this
+  // sandbox_id and memory_id. At most 256 bytes. Never logged, stored or
+  // quoted by the node. debug_redact is a marker only: protobuf-go's
+  // String() and prototext still print the field, so no side ever formats
+  // a message that carries it (SuspendVMRequest, StartVMRequest) or wraps it
+  // into an error.
+  bytes sealed_key = 2 [debug_redact = true];
+  // InfoResponse.memory_key_id of the key pair it was sealed to.
+  string key_id = 3;
+}
+
+// MemorySnapshot describes the memory snapshot a STOPPED VM holds.
+message MemorySnapshot {
+  string memory_id = 1;
+  uint64 size_bytes = 2;  // the file on the node's disk
+  int64 created_at_unix_ms = 3;
+}
+
+// RestoredFrom is how a VM's boot began (VM.restored_from).
+enum RestoredFrom {
+  RESTORED_FROM_UNSPECIFIED = 0;
+  RESTORED_FROM_DISK = 1;
+  RESTORED_FROM_MEMORY = 2;
+}
+
+message SuspendVMRequest {
+  string sandbox_id = 1;
+  // For the stop when the RAM can't be kept, as StopVMRequest.grace_seconds.
+  uint32 grace_seconds = 2;
+  MemoryKey memory = 3;
+}
+
+message DropMemoryRequest {
+  string sandbox_id = 1;
+  string memory_id = 2;  // empty: whatever snapshot the VM holds
+}
+
+message DropMemoryResponse {
+  bool dropped = 1;  // this call erased a snapshot
+}
+
+message AssignVMRequest {
+  string sandbox_id = 1;
+  string hostname = 2;
+}
+
+// --- Phase 7 messages ---------------------------------------------------------
+
+message OpenInspectorRequest {
+  // Chosen by the server: 1 to 64 characters of [A-Za-z0-9_-].
+  string inspector_id = 1;
+  // The manifest to read (snapformat.ManifestKey).
+  string manifest_key = 2;
+  // Empty: the manifest's image. Anything else must be the manifest's image
+  // (INVALID_ARGUMENT otherwise): the inspector never uses another base.
+  string image = 3;
+  // 0: 300. At most 1800 (INVALID_ARGUMENT above).
+  uint32 idle_seconds = 4;
+  // As CreateVMRequest.prefetch_chunks: chunks to fetch first, for example
+  // the ones an earlier walk of the same manifest read.
+  repeated uint32 prefetch_chunks = 5;
+}
+
+// Inspector is an inspector that is ready.
+message Inspector {
+  string inspector_id = 1;
+  string manifest_key = 2;
+  string image = 3;  // the base image it uses: the manifest's
+  // When the node deletes it if no call comes before; each call moves it.
+  int64 idle_expires_at_unix_ms = 4;
+  // When the node deletes it whatever its calls (30 minutes after ready).
+  int64 expires_at_unix_ms = 5;
+}
+
+message CloseInspectorRequest { string inspector_id = 1; }
+
+message CloseInspectorResponse {}
+
+message InspectTreeRequest {
+  string inspector_id = 1;
+  // 0: 1,000,000. At most 1,000,000 (INVALID_ARGUMENT above).
+  uint32 max_entries = 2;
+}
+
+// EntryKind is what an inspector entry is.
+enum EntryKind {
+  ENTRY_KIND_UNSPECIFIED = 0;
+  ENTRY_KIND_FILE = 1;     // a regular file
+  ENTRY_KIND_SYMLINK = 2;  // a symlink, never followed
+}
+
+// InspectEntry is one regular file or symlink of a snapshot that is user
+// data.
+message InspectEntry {
+  string path = 1;  // absolute, as the inspector path rules say
+  EntryKind kind = 2;
+  uint64 size = 3;  // a symlink: the length of its target
+  int64 mtime_unix_ns = 4;
+  int64 ctime_unix_ns = 5;
+  uint32 mode = 6;  // permission bits incl. setuid/setgid/sticky (0o7777)
+  string link_target = 7;  // a symlink's target as stored; empty for a file
+  // Set by the node, never by the guest: one of the files every first boot
+  // writes (/etc/machine-id, /etc/.updated, /var/.updated,
+  // /etc/ld.so.cache). They are real user data, sent like the others;
+  // clients may fold them.
+  bool system = 8;
+}
+
+// InspectSummary ends an InspectTree stream.
+message InspectSummary {
+  uint64 file_count = 1;   // entries sent
+  uint64 total_bytes = 2;  // the sizes of the regular files sent
+  uint64 skipped_base = 3; // base regular files and symlinks left out
+  // Entries left out that are neither base nor sendable: devices, fifos,
+  // sockets, and paths or link targets that are over 4096 bytes or not
+  // valid UTF-8.
+  uint64 skipped_other = 4;
+  uint64 unreadable = 5;  // directories the guest could not read
+  bool truncated = 6;     // the walk stopped at max_entries
+}
+
+message InspectTreeResponse {
+  oneof part {
+    InspectEntry entry = 1;
+    InspectSummary summary = 2;  // exactly one, the last message
+  }
+}
+
+message InspectReadRequest {
+  string inspector_id = 1;
+  string path = 2;  // absolute, as the inspector path rules say
+  uint64 offset = 3;  // a regular file only
+  uint64 length = 4;  // a regular file only; 0: to the end
+}
+
+// InspectReadHeader is the first message of an InspectRead stream.
+message InspectReadHeader {
+  // path and name as requested ("/" has the name "/"); type REGULAR or
+  // DIRECTORY; is_symlink false. For a directory, size is total_bytes.
+  FileInfo info = 1;
+  // A regular file: 1, its size and 0. A directory: what the tar archive
+  // holds (files and symlinks; directories not counted), the sizes of its
+  // regular files, and the base regular files and symlinks under it that
+  // were left out.
+  uint64 file_count = 2;
+  uint64 total_bytes = 3;
+  uint64 skipped_base = 4;
+}
+
+message InspectReadResponse {
+  oneof part {
+    InspectReadHeader header = 1;  // first message
+    bytes data = 2;
+  }
+}
+
+// InspectReason tells inspector errors with the same code apart. It travels
+// in an InspectError in the gRPC status details.
+enum InspectReason {
+  INSPECT_REASON_UNSPECIFIED = 0;
+  INSPECT_REASON_UNKNOWN_INSPECTOR = 1;  // NOT_FOUND
+  INSPECT_REASON_NO_SUCH_PATH = 2;       // NOT_FOUND
+  INSPECT_REASON_BASE_IMAGE_FILE = 3;    // FAILED_PRECONDITION
+  INSPECT_REASON_IS_SYMLINK = 4;         // FAILED_PRECONDITION
+}
+
+// InspectError is the status detail of every inspector NOT_FOUND and
+// FAILED_PRECONDITION that names a path (grpc-go: status.WithDetails).
+message InspectError {
+  InspectReason reason = 1;
+}
+
+message SearchFilesRequest {
+  string sandbox_id = 1;
+  string path = 2;  // a directory; empty: /home/user
+  string pattern = 3;  // glob on the name
+}
+
+message SearchFilesResponse {
+  repeated string paths = 1;  // canonical absolute paths, at most 10,000
+  bool truncated = 2;
+  repeated string errors = 3;  // what could not be searched; at most 100
+}
+
+message FindInFilesRequest {
+  string sandbox_id = 1;
+  string path = 2;  // a directory or a regular file; empty: /home/user
+  string pattern = 3;
+  bool regex = 4;
+}
+
+// FindMatch is one line that matched.
+message FindMatch {
+  string path = 1;  // canonical absolute path of the file
+  uint32 line = 2;  // from 1
+  string content = 3;  // the line, at most 500 characters
+}
+
+message FindInFilesResponse {
+  repeated FindMatch matches = 1;  // at most 1,000
+  bool truncated = 2;
+  repeated string errors = 3;  // what could not be searched; at most 100
+}
+
+message ReplaceInFilesRequest {
+  string sandbox_id = 1;
+  repeated string paths = 2;  // 1 to 100; the same path twice gets two results
+  string pattern = 3;
+  string new_value = 4;  // "" deletes the occurrences
+}
+
+// ReplaceResult is the outcome for one path of ReplaceInFiles.
+message ReplaceResult {
+  string path = 1;  // as in the request
+  bool ok = 2;
+  uint32 replacements = 3;
+  string error = 4;  // when not ok; see ReplaceInFiles
+}
+
+message ReplaceInFilesResponse {
+  repeated ReplaceResult results = 1;  // one per path, in request order
+}
+
+message RemoveSSHKeysRequest {
+  string sandbox_id = 1;
+  repeated string fingerprints = 2;  // "SHA256:..."; at most 1024
+}
+
+message RemoveSSHKeysResponse {
+  uint32 removed_lines = 1;
+}

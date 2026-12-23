@@ -1,0 +1,13 @@
+{
+  "ok": true,
+  "type": "file.search",
+  "success": true,
+  "files": [
+    "/home/user/src/main.py",
+    "/home/user/src/util.py"
+  ],
+  "truncated": false,
+  "errors": [
+    "/home/user/private: permission denied"
+  ]
+}

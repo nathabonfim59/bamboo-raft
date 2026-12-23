@@ -199,7 +199,11 @@ func TestPhase2Migration(t *testing.T) {
 	}
 	genExec(t, s, `DELETE FROM snapshots WHERE id = $1`, g.ID)
 
-	// So does a snapshot job.
+	// So does a snapshot job. The refused down has rolled back every later
+	// migration, and the store needs them all.
+	if _, err := provider.Up(ctx); err != nil {
+		t.Fatalf("up after the refusal: %v", err)
+	}
 	if _, err := s.EnqueueSnapshotJob(ctx, own, sbx.ID); err != nil {
 		t.Fatal(err)
 	}

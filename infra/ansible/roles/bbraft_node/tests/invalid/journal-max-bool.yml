@@ -1,0 +1,3 @@
+# A boolean is not a byte bound: YAML true must be rejected, not treated
+# as 1.
+bbraft_node_output_journal_max: true

@@ -28,11 +28,14 @@ type fileTestOperation struct {
 	body   string
 }
 
-// fileTestOperations lists the eight operations with calls that reach the
+// fileTestOperations lists the eleven operations with calls that reach the
 // target lookup.
 func fileTestOperations() []fileTestOperation {
 	base := "/api/v1/sandboxes/" + fileTestSandboxID
 	return []fileTestOperation{
+		{"searchFiles", http.MethodGet, base + "/files/search?pattern=%2A.py", ""},
+		{"findInFiles", http.MethodGet, base + "/files/find?pattern=beta", ""},
+		{"replaceInFiles", http.MethodPost, base + "/files/replace", `{"paths":["a.txt"],"pattern":"a","newValue":"b"}`},
 		{"readFile", http.MethodGet, base + "/files?path=note.txt", ""},
 		{"writeFile", http.MethodPut, base + "/files", `{"path":"note.txt","content":"x"}`},
 		{"deleteFile", http.MethodDelete, base + "/files?path=note.txt", ""},
@@ -74,6 +77,12 @@ func fileTestHandler(t *testing.T, handlers api.FilesHandlers, op string) http.H
 		return handlers.MoveFile
 	case "setFilePermissions":
 		return handlers.SetFilePermissions
+	case "searchFiles":
+		return handlers.SearchFiles
+	case "findInFiles":
+		return handlers.FindInFiles
+	case "replaceInFiles":
+		return handlers.ReplaceInFiles
 	}
 	t.Fatalf("unknown file operation %q", op)
 	return nil
@@ -346,6 +355,50 @@ func TestFilesInvalidInput(t *testing.T) {
 		{"permissions mode overflow", "setFilePermissions", base + "/files/permissions", `{"path":"a","mode":"77777"}`, 400, "invalid_json"},
 		{"permissions mode large", "setFilePermissions", base + "/files/permissions", `{"path":"a","mode":"10000"}`, 400, "invalid_json"},
 		{"permissions bad path", "setFilePermissions", base + "/files/permissions", `{"path":"/etc/passwd","mode":"644"}`, 400, "invalid_path"},
+
+		{"search missing pattern", "searchFiles", base + "/files/search", "", 400, "invalid_query"},
+		{"search empty pattern", "searchFiles", base + "/files/search?pattern=", "", 400, "invalid_query"},
+		{"search duplicate pattern", "searchFiles", base + "/files/search?pattern=a&pattern=b", "", 400, "invalid_query"},
+		{"search duplicate path", "searchFiles", base + "/files/search?pattern=a&path=a&path=b", "", 400, "invalid_query"},
+		{"search unknown query", "searchFiles", base + "/files/search?pattern=a&bogus=1", "", 400, "invalid_query"},
+		{"search regex unsupported", "searchFiles", base + "/files/search?pattern=a&regex=true", "", 400, "invalid_query"},
+		{"search bad glob", "searchFiles", base + "/files/search?pattern=%5B", "", 400, "invalid_query"},
+		{"search long pattern", "searchFiles", base + "/files/search?pattern=" + strings.Repeat("a", 1025), "", 400, "invalid_query"},
+		{"search invalid utf8 pattern", "searchFiles", base + "/files/search?pattern=%FF", "", 400, "invalid_query"},
+		{"search empty path", "searchFiles", base + "/files/search?pattern=a&path=", "", 400, "invalid_path"},
+		{"search outside", "searchFiles", base + "/files/search?pattern=a&path=%2Fetc", "", 400, "invalid_path"},
+		{"search traversal", "searchFiles", base + "/files/search?pattern=a&path=..%2F..%2Fetc", "", 400, "invalid_path"},
+		{"search nul path", "searchFiles", base + "/files/search?pattern=a&path=a%00b", "", 400, "invalid_path"},
+
+		{"find missing pattern", "findInFiles", base + "/files/find", "", 400, "invalid_query"},
+		{"find empty pattern", "findInFiles", base + "/files/find?pattern=", "", 400, "invalid_query"},
+		{"find duplicate regex", "findInFiles", base + "/files/find?pattern=a&regex=true&regex=false", "", 400, "invalid_query"},
+		{"find bad regex flag", "findInFiles", base + "/files/find?pattern=a&regex=maybe", "", 400, "invalid_query"},
+		{"find bad regular expression", "findInFiles", base + "/files/find?pattern=%28&regex=true", "", 400, "invalid_query"},
+		{"find backreference", "findInFiles", base + "/files/find?pattern=%28a%29%5C1&regex=true", "", 400, "invalid_query"},
+		{"find unknown query", "findInFiles", base + "/files/find?pattern=a&bogus=1", "", 400, "invalid_query"},
+		{"find long pattern", "findInFiles", base + "/files/find?pattern=" + strings.Repeat("a", 1025), "", 400, "invalid_query"},
+		{"find outside", "findInFiles", base + "/files/find?pattern=a&path=%2Fvar", "", 400, "invalid_path"},
+
+		{"replace empty body", "replaceInFiles", base + "/files/replace", "", 400, "invalid_json"},
+		{"replace bad json", "replaceInFiles", base + "/files/replace", "{", 400, "invalid_json"},
+		{"replace unknown member", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"a","newValue":"b","x":1}`, 400, "invalid_json"},
+		{"replace duplicate member", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"a","pattern":"b","newValue":"b"}`, 400, "invalid_json"},
+		{"replace missing paths", "replaceInFiles", base + "/files/replace", `{"pattern":"a","newValue":"b"}`, 400, "invalid_json"},
+		{"replace null paths", "replaceInFiles", base + "/files/replace", `{"paths":null,"pattern":"a","newValue":"b"}`, 400, "invalid_json"},
+		{"replace empty paths", "replaceInFiles", base + "/files/replace", `{"paths":[],"pattern":"a","newValue":"b"}`, 400, "invalid_json"},
+		{"replace paths type", "replaceInFiles", base + "/files/replace", `{"paths":"a","pattern":"a","newValue":"b"}`, 400, "invalid_json"},
+		{"replace path type", "replaceInFiles", base + "/files/replace", `{"paths":[5],"pattern":"a","newValue":"b"}`, 400, "invalid_json"},
+		{"replace too many paths", "replaceInFiles", base + "/files/replace", `{"paths":[` + strings.TrimSuffix(strings.Repeat(`"a",`, 101), ",") + `],"pattern":"a","newValue":"b"}`, 400, "invalid_json"},
+		{"replace missing pattern", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"newValue":"b"}`, 400, "invalid_json"},
+		{"replace empty pattern", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"","newValue":"b"}`, 400, "invalid_json"},
+		{"replace pattern type", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":5,"newValue":"b"}`, 400, "invalid_json"},
+		{"replace long pattern", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"` + strings.Repeat("a", 65537) + `","newValue":"b"}`, 400, "invalid_json"},
+		{"replace missing newValue", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"a"}`, 400, "invalid_json"},
+		{"replace null newValue", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"a","newValue":null}`, 400, "invalid_json"},
+		{"replace newValue type", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"a","newValue":5}`, 400, "invalid_json"},
+		{"replace long newValue", "replaceInFiles", base + "/files/replace", `{"paths":["a"],"pattern":"a","newValue":"` + strings.Repeat("b", 65537) + `"}`, 400, "invalid_json"},
+		{"replace query unsupported", "replaceInFiles", base + "/files/replace?path=a", `{"paths":["a"],"pattern":"a","newValue":"b"}`, 400, "invalid_query"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -505,6 +558,22 @@ func TestFilesNodeErrorMapping(t *testing.T) {
 		{"move exists", "moveFile", fileTestMove, codes.AlreadyExists, 400, "invalid_path", false, "destination exists; set overwrite"},
 		{"move internal", "moveFile", fileTestMove, codes.Internal, 502, "sandbox_direct_failed", false, ""},
 		{"permissions internal", "setFilePermissions", fileTestChmod, codes.Internal, 502, "sandbox_direct_failed", false, ""},
+		{"search not found", "searchFiles", fileTestSearch, codes.NotFound, 404, "not_found", false, ""},
+		{"search invalid", "searchFiles", fileTestSearch, codes.InvalidArgument, 400, "invalid_path", false,
+			"path must be a directory under /home/user or /tmp, with no symlink at it or on the way"},
+		{"search precondition", "searchFiles", fileTestSearch, codes.FailedPrecondition, 409, "sandbox_not_ready", false, ""},
+		{"search internal", "searchFiles", fileTestSearch, codes.Internal, 502, "sandbox_direct_failed", true, ""},
+		{"search unimplemented", "searchFiles", fileTestSearch, codes.Unimplemented, 502, "sandbox_direct_failed", true, ""},
+		{"search exhausted", "searchFiles", fileTestSearch, codes.ResourceExhausted, 502, "sandbox_direct_failed", true, ""},
+		{"find not found", "findInFiles", fileTestFind, codes.NotFound, 404, "not_found", false, ""},
+		{"find invalid", "findInFiles", fileTestFind, codes.InvalidArgument, 400, "invalid_path", false,
+			"path must be a file or directory under /home/user or /tmp, with no symlink at it or on the way"},
+		{"find internal", "findInFiles", fileTestFind, codes.Internal, 502, "sandbox_direct_failed", true, ""},
+		{"replace not found", "replaceInFiles", fileTestReplace, codes.NotFound, 404, "not_found", false, ""},
+		{"replace invalid", "replaceInFiles", fileTestReplace, codes.InvalidArgument, 400, "invalid_json", false,
+			"paths, pattern or newValue was refused"},
+		{"replace internal", "replaceInFiles", fileTestReplace, codes.Internal, 502, "sandbox_direct_failed", false, ""},
+		{"replace unimplemented", "replaceInFiles", fileTestReplace, codes.Unimplemented, 502, "sandbox_direct_failed", false, ""},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

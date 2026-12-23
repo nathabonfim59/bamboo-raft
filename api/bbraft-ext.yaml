@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: bamboo-raft API extensions
-  version: 0.5.0
+  version: 0.6.0
   description: |
     Authenticated bamboo-raft extensions. They live under /api/bbraft, never
     under the /api/v1 surface, so v1 clients never see them. The CLI uses the info endpoint to discover the exact command limits
@@ -87,7 +87,952 @@ components:
             type: { type: string, const: file.uploaded }
             path: { type: string }
             size: { type: integer, format: int64, minimum: 0 }
+    HostedPort:
+      type: object
+      required: [port, title, access, isProtected, localhost, url, createdAt, updatedAt]
+      additionalProperties: false
+      description: |
+        One visible hosted port of a sandbox. The listing never carries the
+        port's access token: `url` is the bare address without `_token`. The
+        tokened URL comes only from `POST /api/v1/sandboxes/{sandboxId}/host`.
+      properties:
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        title:
+          type: [string, 'null']
+          description: Display title given when the port was hosted; null when none.
+        access:
+          type: string
+          enum: [private, public]
+          description: private ports need the access token (gated); public ports do not.
+        isProtected:
+          type: boolean
+          description: True exactly when access is private.
+        localhost:
+          type: boolean
+          description: The sandbox relays the URL to a service that listens on localhost only.
+        url:
+          type: string
+          format: uri
+          description: The port's address without the `_token` query parameter.
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+    HostedPortListResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, hosts]
+          properties:
+            type: { type: string, const: hosts.list }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            hosts:
+              type: array
+              description: Visible hosted ports, ascending by port. Hidden ports are omitted.
+              items: { $ref: '#/components/schemas/HostedPort' }
+    HostedPortHiddenResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, port, hidden]
+          properties:
+            type: { type: string, const: port.hidden }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            port: { type: integer, minimum: 1, maximum: 65535 }
+            hidden: { type: boolean, const: true }
+    RawPortRequest:
+      type: object
+      required: [port]
+      additionalProperties: false
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: The port inside the sandbox.
+        protocol:
+          type: string
+          enum: [tcp, udp]
+          default: tcp
+    RawPort:
+      type: object
+      required: [port, protocol, host, hostPort, published]
+      additionalProperties: false
+      description: |
+        One open raw port of a sandbox. While `published` is true, TCP or UDP
+        traffic to `host`:`hostPort` reaches `port` inside the sandbox. The
+        address belongs to one run of the sandbox: after a stop and resume it
+        can differ, so read it again.
+      properties:
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: The port inside the sandbox.
+        protocol: { type: string, enum: [tcp, udp] }
+        host:
+          type: [string, 'null']
+          description: Address to connect to; null while not published.
+        hostPort:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 65535
+          description: Port to connect to; null while not published.
+        published:
+          type: boolean
+          description: True exactly when host and hostPort are set.
+    RawPortResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, port]
+          properties:
+            type: { type: string, const: port.published }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            port: { $ref: '#/components/schemas/RawPort' }
+    RawPortListResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, ports]
+          properties:
+            type: { type: string, const: ports.list }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            ports:
+              type: array
+              maxItems: 32
+              description: Open raw ports, ascending by port, then protocol.
+              items: { $ref: '#/components/schemas/RawPort' }
+    RawPortClosedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, port, protocol]
+          properties:
+            type: { type: string, const: port.closed }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            port: { type: integer, minimum: 1, maximum: 65535 }
+            protocol: { type: string, enum: [tcp, udp] }
+    SnapshotForkResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [id, status, sandbox]
+          description: |
+            The same acceptance envelope as the v1 fork. `id` is the new
+            sandbox, never the source. `sandbox` is the new sandbox object
+            (see `POST /api/v1/sandboxes/{sandboxId}/fork`).
+          properties:
+            type: { type: string, const: sandbox.forking }
+            id: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            status: { type: string, const: forking }
+            sandbox:
+              type: object
+              required: [id, state]
+              properties:
+                id: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+                state: { type: string }
+    MemorySnapshot:
+      type: object
+      required: [memoryId, state, sizeBytes, createdAt, keptAt, expiresAt]
+      description: |
+        A sandbox's memory snapshot. It never carries a key or a node.
+        `pending` while the stop is still keeping it, `kept` once the machine
+        holds it, `resuming` while a resume is using it (used once).
+      properties:
+        memoryId: { type: string }
+        state: { type: string, enum: [pending, kept, resuming] }
+        sizeBytes: { type: [integer, 'null'], description: Null until kept. }
+        createdAt: { type: string, format: date-time }
+        keptAt: { type: [string, 'null'], format: date-time, description: Null until kept. }
+        expiresAt: { type: string, format: date-time }
+    MemoryResume:
+      type: object
+      required: [restoredFrom]
+      description: How the sandbox's last resume started; no time is kept, only the last one.
+      properties:
+        restoredFrom: { type: string, enum: [memory, disk] }
+    MemoryRefusal:
+      type: object
+      required: [reason, during, at]
+      description: |
+        The last time a snapshot was not kept or not used. The reasons are
+        listed in docs/api.md ("Memory snapshots").
+      properties:
+        reason: { type: string }
+        during: { type: string, enum: [suspend, resume, node, erase] }
+        at: { type: [string, 'null'], format: date-time }
+    SandboxMemory:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, memory, lastResume, refused, suspendedCommands]
+          properties:
+            type: { type: string, const: sandbox.memory }
+            sandboxId: { type: string }
+            memory:
+              oneOf:
+                - { type: 'null' }
+                - { $ref: '#/components/schemas/MemorySnapshot' }
+            lastResume:
+              oneOf:
+                - { type: 'null' }
+                - { $ref: '#/components/schemas/MemoryResume' }
+            refused:
+              oneOf:
+                - { type: 'null' }
+                - { $ref: '#/components/schemas/MemoryRefusal' }
+            suspendedCommands:
+              type: array
+              description: |
+                The open commands of the sandbox while it has a memory
+                snapshot: they were running when it was suspended and show as
+                `running` in `/api/v1`. Always an array; empty without a
+                snapshot.
+              items:
+                type: object
+                additionalProperties: false
+                required: [commandId, command, startedAt]
+                properties:
+                  commandId: { type: string }
+                  command:
+                    type: string
+                    description: The recorded command text, as the v1 history shows it.
+                  startedAt: { type: string, format: date-time }
+    SuspendResponse:
+      description: |
+        Exactly the v1 `SandboxActionResponse` of the stop (`api/bbraft-v1.yaml`),
+        unchanged: `sandbox.stopping` (202) or `sandbox.stopped` (200, already
+        archived), with `sandbox`, `operation`, `statusUrl` and `forced` as the
+        v1 stop has them. This document cannot reference that one, so only its
+        required members are checked here; the tests compare the two answers
+        byte for byte.
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [id, status, sandbox, operation, statusUrl]
+          properties:
+            type: { type: string, enum: [sandbox.stopping, sandbox.stopped] }
+            id: { type: string }
+            status: { type: string, enum: [archiving, archived] }
+            sandbox: { type: object }
+            operation: { type: object }
+            forced: { type: boolean }
+            statusUrl: { type: string }
+    GitCredential:
+      type: object
+      additionalProperties: false
+      description: |
+        A git credential of the account, without its token: neither the token,
+        nor its length, nor a prefix of it is ever returned.
+      required: [id, host, username, createdAt, updatedAt]
+      properties:
+        id: { type: string, format: uuid }
+        host: { type: string, description: 'Canonical host: host[:port], lower case, the default port 443 left out.' }
+        username: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time, description: When the user name or the token last changed. }
+    GitCredentialListResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [gitCredentials]
+          properties:
+            type: { type: string, const: git_credentials.list }
+            gitCredentials:
+              type: array
+              description: Ordered by host.
+              items: { $ref: '#/components/schemas/GitCredential' }
+    GitCredentialRequest:
+      type: object
+      additionalProperties: false
+      required: [host, token]
+      properties:
+        host: { type: string, examples: [github.com, 'git.example.com:8443'] }
+        username:
+          type: string
+          description: Defaults to `x-access-token`, which GitHub accepts with a token as the password.
+        token:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: Printable ASCII without spaces. Stored sealed; it is never returned.
+    GitCredentialSavedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [gitCredential]
+          properties:
+            type: { type: string, const: git_credential.saved }
+            gitCredential: { $ref: '#/components/schemas/GitCredential' }
+    GitCredentialDeletedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [success, id]
+          properties:
+            type: { type: string, const: git_credential.deleted }
+            success: { type: boolean, const: true }
+            id: { type: string, format: uuid }
+    RegisterRepositoryRequest:
+      type: object
+      additionalProperties: false
+      required: [url]
+      properties:
+        url:
+          type: string
+          maxLength: 2048
+          examples: ['https://git.example.com/owner/name']
+    RegisteredRepository:
+      type: object
+      description: The repository as `GET /api/v1/repos` shows it (schema `Repository` of the v1 document).
+      required: [databaseId, name, fullName, url]
+      properties:
+        id: { type: integer, description: GitHub's id; only for a repository that came from a listing. }
+        databaseId: { type: string }
+        name: { type: string }
+        fullName: { type: string }
+        description: { type: [string, 'null'] }
+        url: { type: string, format: uri }
+        private: { type: boolean }
+        permissions: { type: string }
+        pushedAt: { type: [string, 'null'], format: date-time }
+        lastUserCommitAt: { type: [string, 'null'], format: date-time }
+    RepositoryRegisteredResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [repository]
+          properties:
+            type: { type: string, const: repository.registered }
+            repository: { $ref: '#/components/schemas/RegisteredRepository' }
+    GitCredentialAnswer:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [username, password]
+          properties:
+            type: { type: string, const: git_credential }
+            username: { type: string }
+            password: { type: string, description: The account's token for the host. }
+    DeletionOperation:
+      type: object
+      description: The operation as `GET /api/v1/deletion-operations/{operationId}` answers it.
+      required: [id, kind, targetId, reason, status, attemptCount, requestedAt, completedAt]
+      properties:
+        id: { type: string, pattern: '^bdop_[a-f0-9]{32}$' }
+        kind: { type: string, enum: [sandbox, snapshot] }
+        targetId: { type: string }
+        reason: { type: string, enum: [explicit, zdr, account] }
+        status: { type: string, enum: [pending, processing, blocked, completed] }
+        stage: { type: string, enum: [removing, waiting_for_uploads, retrying, completed] }
+        expectedBy: { type: [string, 'null'], format: date-time }
+        attemptCount: { type: integer, minimum: 0 }
+        requestedAt: { type: string, format: date-time }
+        completedAt: { type: [string, 'null'], format: date-time }
+    DeletionStep:
+      type: object
+      additionalProperties: false
+      required: [step, target, status, attempts, evidence, doneAt]
+      properties:
+        step: { type: string, enum: [node, memory, output, records, sink, snapshots, caches] }
+        target:
+          type: string
+          description: |
+            `node-1`, `node-2`... for the node steps, one per node the sandbox
+            ever used (the installation's node ids are not shown); empty for
+            the other steps.
+        status: { type: string, enum: [pending, done] }
+        wait:
+          type: string
+          enum: [due, time, dependency, offline, upgrade, failed]
+          description: |
+            Why a pending step waits: `due` (it runs next), `time` (a quiet
+            window after the deletion), `dependency` (another step or job
+            first), `offline` (its node is away), `upgrade` (its node is too
+            old to erase), `failed` (its last attempt proved nothing). Absent
+            once done.
+        attempts: { type: integer, minimum: 0 }
+        evidence:
+          type: [object, 'null']
+          additionalProperties: true
+          description: |
+            What the step proved: counts, times and kinds only, never a name,
+            a path or user data. A node step holds `kind` (`erase`: the node
+            answered 0 items left; `forgotten`: the operator declared the node
+            destroyed). Null until done.
+        doneAt: { type: [string, 'null'], format: date-time }
+    DeletionStepsResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [operation, steps]
+          properties:
+            type: { type: string, const: deletion.steps }
+            operation: { $ref: '#/components/schemas/DeletionOperation' }
+            steps:
+              type: array
+              description: |
+                Ordered by step (node, output, records, sink, snapshots,
+                caches), then target. Empty for an operation completed before
+                steps existed.
+              items: { $ref: '#/components/schemas/DeletionStep' }
+    DataRetentionImpactResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [archivedSandboxes, savedSnapshots]
+          properties:
+            type: { type: string, const: data_retention.impact }
+            archivedSandboxes: { type: integer, minimum: 0 }
+            savedSnapshots: { type: integer, minimum: 0 }
+    DataRetentionOperation:
+      type: object
+      description: One deletion zero data retention accepted. It carries ids and times, never a name or a label.
+      required: [id, targetId, kind, status, stage, requestedAt, completedAt]
+      properties:
+        id: { type: string, pattern: '^bdop_[a-f0-9]{32}$' }
+        targetId: { type: string }
+        kind: { type: string, enum: [sandbox, snapshot] }
+        status: { type: string, enum: [pending, processing, blocked, completed] }
+        stage: { type: [string, 'null'], enum: [removing, waiting_for_uploads, retrying, completed, null] }
+        requestedAt: { type: string, format: date-time }
+        completedAt: { type: [string, 'null'], format: date-time }
+    DataRetentionOperationsResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [operations, nextCursor]
+          properties:
+            type: { type: string, const: data_retention.operations }
+            operations:
+              type: array
+              items: { $ref: '#/components/schemas/DataRetentionOperation' }
+            nextCursor: { type: [string, 'null'] }
+    SandboxSetupResponse:
+      description: |
+        Everything the latest start of a sandbox did with its environment's
+        repositories and secret files, and the create's files and setup
+        script. Reasons that this build does not know show as `unknown`.
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, step, setupStatus, setupError, secretFiles, repositories]
+          properties:
+            type: { type: string, const: sandbox.setup }
+            sandboxId: { type: string }
+            step:
+              type: [string, 'null']
+              enum: [applying, applied, files, cloning, done, failed, unknown, null]
+              description: How far the latest start got; null before the first start.
+            setupStatus:
+              type: [string, 'null']
+              enum: [pending, running, done, failed, null]
+              description: As on the v1 sandbox, about the create's files and setupScript.
+            setupError:
+              type: [string, 'null']
+              description: As on the v1 sandbox.
+            secretFiles:
+              type: array
+              description: The environment's secret files that the start did not write.
+              items:
+                type: object
+                required: [path, reason]
+                properties:
+                  path: { type: string }
+                  reason:
+                    type: string
+                    enum: [invalid, absolute, escapes, exists, not_a_directory, is_a_directory, not_writable, not_supported, not_cloned, linked_directory, unknown]
+            repositories:
+              type: array
+              description: The repositories of the version the start used, in its order.
+              items:
+                type: object
+                required: [repositoryId, fullName, directory, clone, script]
+                properties:
+                  repositoryId: { type: string }
+                  fullName: { type: [string, 'null'], description: Null when the repository is not registered any more. }
+                  directory: { type: string, description: 'Where it is cloned, such as /home/user/web.' }
+                  clone:
+                    type: object
+                    required: [status, reason]
+                    properties:
+                      status: { type: string, enum: [pending, running, cloned, present, failed] }
+                      reason:
+                        type: [string, 'null']
+                        enum: [auth, not_found, branch_not_found, timeout, network, disk_full, exists, invalid_name, unknown, null]
+                  script:
+                    description: Null when the version gives the repository no setup script.
+                    oneOf:
+                      - type: 'null'
+                      - type: object
+                        required: [status, exitCode, commandId, reason, error]
+                        properties:
+                          status: { type: string, enum: [pending, running, done, failed] }
+                          exitCode: { type: [integer, 'null'] }
+                          commandId:
+                            type: [string, 'null']
+                            description: The command of the script; in the command history only when the sandbox has monitoring on.
+                          reason:
+                            type: [string, 'null']
+                            enum: [interrupted, timed_out, too_large, unknown, not_cloned, null]
+                          error:
+                            type: [string, 'null']
+                            description: The cleaned end of its stderr, at most 2 KiB; null with monitoring off.
+    AgentProvider:
+      type: string
+      enum: [claude, codex, pi, opencode, prime-agent, kimi, mistral, antigravity]
+      description: An agent harness, by its canonical name.
+    AgentSpeed:
+      type: string
+      enum: [standard, fast, ultrafast]
+    AgentOutboxRange:
+      type: object
+      required: [firstSeq, lastSeq]
+      additionalProperties: false
+      description: |
+        The range of item numbers the agent server's outbox holds. An empty
+        outbox is both zero; otherwise firstSeq is from 1 to lastSeq.
+      properties:
+        firstSeq: { type: integer, minimum: 0, description: The oldest item not yet acknowledged. }
+        lastSeq: { type: integer, minimum: 0, description: The newest item made so far. }
+    AgentHarnessState:
+      type: object
+      required: [provider, installed, localLogin]
+      additionalProperties: false
+      properties:
+        provider: { $ref: '#/components/schemas/AgentProvider' }
+        installed: { type: boolean }
+        version: { type: string, maxLength: 128, description: The installed version; omitted when not installed. }
+        localLogin: { type: boolean, description: Whether the sandbox holds a sign-in for this harness. }
+    AgentConversationSummary:
+      type: object
+      required: [id, createdAt, prompts]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid, description: A lowercase hyphenated UUID. }
+        createdAt: { type: string, format: date-time }
+        lastPromptAt: { type: string, format: date-time, description: Omitted for a conversation that was never prompted. }
+        prompts: { type: integer, minimum: 0 }
+        lastHarness: { $ref: '#/components/schemas/AgentProvider' }
+        lastModel: { type: string, maxLength: 256 }
+        lastPromptPreview:
+          type: string
+          description: The start of the last prompt, at most 80 characters.
+    AgentHelloRequest:
+      type: object
+      required: [bootId, version, port, token, harnesses, conversations, outbox]
+      additionalProperties: false
+      properties:
+        bootId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9_.:-]+$'
+          description: New at every start of the agent server.
+        version: { type: string, minLength: 1, maxLength: 128 }
+        port:
+          type: integer
+          minimum: 1
+          maximum: 65535
+          description: The loopback port of the agent server's command route.
+        token:
+          type: string
+          minLength: 32
+          maxLength: 128
+          pattern: '^[\x21-\x7e]+$'
+          description: The bearer token the server must send with every command. Never logged.
+        harnesses:
+          type: array
+          maxItems: 8
+          description: One entry per harness, at most one per provider.
+          items: { $ref: '#/components/schemas/AgentHarnessState' }
+        conversations:
+          type: array
+          maxItems: 1000
+          description: The conversations found on the sandbox's disk.
+          items: { $ref: '#/components/schemas/AgentConversationSummary' }
+        outbox: { $ref: '#/components/schemas/AgentOutboxRange' }
+    AgentHelloResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, ackedSeq, maxParallel]
+          properties:
+            type: { type: string, const: agent.hello }
+            sandboxId:
+              type: string
+              description: |
+                The sandbox the call came from. The agent server drops its outbox
+                when this differs from the id it stored (the disk is a copy).
+            ackedSeq:
+              type: integer
+              minimum: 0
+              description: |
+                The highest item number the server has applied. When it is above
+                the agent server's own last number, the next item is numbered
+                ackedSeq + 1.
+            maxParallel: { type: integer, minimum: 1, description: The most turns that run at once in this sandbox. }
+    AgentSandboxEvent:
+      type: object
+      required: [id, type, timestamp]
+      additionalProperties: false
+      description: |
+        One event of the agent's work, as the v1 events list shows it. Sent
+        whole; the same id again replaces the earlier one.
+      properties:
+        id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:-]+$' }
+        type: { type: string, enum: [prompt, response, steer, usage_limit, compaction_complete] }
+        timestamp:
+          type: integer
+          minimum: 0
+          description: Milliseconds since the Unix epoch. The server stores its own, strictly rising per sandbox.
+        taskId: { type: string, maxLength: 128, pattern: '^[A-Za-z0-9_.:-]+$' }
+        conversationId: { type: string, format: uuid }
+        data:
+          type: object
+          additionalProperties: true
+          description: When present, a JSON object (null is refused). The whole event encodes to at most 900 KiB.
+    AgentDelta:
+      type: object
+      required: [eventId, messageId, conversationId, promptId, offset, text]
+      additionalProperties: false
+      description: |
+        Text to append to the open message of an event. Applied only when
+        offset equals the length of the text stored so far, so a repeat
+        changes nothing.
+      properties:
+        eventId: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:-]+$' }
+        messageId: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:-]+$' }
+        conversationId: { type: string, format: uuid }
+        promptId: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:-]+$' }
+        offset:
+          type: integer
+          minimum: 0
+          description: Counted in UTF-16 code units, as the length of a JavaScript string is.
+        text:
+          type: string
+          minLength: 1
+          description: Valid UTF-8 without NUL bytes; at most 900 KiB.
+    AgentRunUpdate:
+      type: object
+      required: [promptId, status]
+      additionalProperties: false
+      description: |
+        A prompt run moves to running or to one of its ends. The agent server
+        never reports queued or sending.
+      properties:
+        promptId: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:-]+$' }
+        status: { type: string, enum: [running, finished, failed, interrupted] }
+        error: { type: string, maxLength: 8192, description: Why a failed run failed. }
+        model: { type: string, maxLength: 256 }
+        speed: { $ref: '#/components/schemas/AgentSpeed' }
+    AgentSteerResult:
+      type: object
+      required: [id, conversationId, mode, native]
+      additionalProperties: false
+      properties:
+        id: { type: string, minLength: 1, maxLength: 128, pattern: '^[A-Za-z0-9_.:-]+$', description: The steer id. }
+        conversationId: { type: string, format: uuid }
+        mode: { type: string, enum: [native, native-continued, fallback, late] }
+        native: { type: boolean, description: True exactly for the modes native and native-continued. }
+    AgentItem:
+      type: object
+      required: [seq, kind]
+      additionalProperties: false
+      description: |
+        One entry of a batch. Exactly one payload is set, the one named by
+        kind: event, delta, run, steerResult (kind `steer_result`) or
+        conversation.
+      properties:
+        seq: { type: integer, minimum: 1, description: Strictly rising within a batch and across batches. }
+        kind: { type: string, enum: [event, delta, run, steer_result, conversation] }
+        event: { $ref: '#/components/schemas/AgentSandboxEvent' }
+        delta: { $ref: '#/components/schemas/AgentDelta' }
+        run: { $ref: '#/components/schemas/AgentRunUpdate' }
+        steerResult: { $ref: '#/components/schemas/AgentSteerResult' }
+        conversation: { $ref: '#/components/schemas/AgentConversationSummary' }
+    AgentEventsRequest:
+      type: object
+      required: [bootId, items]
+      additionalProperties: false
+      properties:
+        bootId:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z0-9_.:-]+$'
+          description: The boot id of the agent server's last hello.
+        items:
+          type: array
+          maxItems: 512
+          description: In seq order. May be empty, which only asks for the acknowledged seq.
+          items: { $ref: '#/components/schemas/AgentItem' }
+    AgentEventsResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [ackedSeq]
+          properties:
+            type: { type: string, const: agent.events }
+            ackedSeq: { type: integer, minimum: 0, description: The highest item number the server has applied. }
+    AgentSettings:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [defaultProvider, defaultModel, fast]
+          properties:
+            type: { type: string, const: agent.settings }
+            defaultProvider:
+              type: [string, 'null']
+              description: 'The harness (canonical name) a prompt without `provider` uses; `null` means `claude`.'
+            defaultModel:
+              type: [string, 'null']
+              description: "The model such a prompt uses; `null` means the harness's own."
+            fast:
+              type: object
+              additionalProperties: { type: boolean }
+              description: Per model id, whether the fast mode is wanted when a prompt sends neither `fast` nor `speed`.
+    AgentSettingsRequest:
+      type: object
+      additionalProperties: false
+      description: The whole setting; what is left out (or null, or an empty provider) is unset.
+      properties:
+        defaultProvider:
+          type: [string, 'null']
+          description: 'A harness by any accepted name, stored by its canonical name. Empty or null means unset.'
+        defaultModel: { type: [string, 'null'], maxLength: 256 }
+        fast:
+          type: [object, 'null']
+          maxProperties: 256
+          additionalProperties: { type: boolean }
+          description: |
+            `true` needs a model with `fastMode` in the server's catalog
+            (`400 fast_mode_not_supported`, also for a model it does not
+            list); `false` is accepted for any model id.
+    BrowserRequest:
+      type: object
+      additionalProperties: true
+      description: Optional body of the browser-view call. Most callers send none.
+      properties:
+        chromeProfileDir:
+          type: string
+          description: |
+            Absolute path inside the sandbox of Chromium's profile; empty or
+            absent is the default profile. It must be clean (no `.` or `..`
+            segments), at most 4096 bytes, without control characters, and not
+            under /bin, /boot, /dev, /etc, /lib, /proc, /run, /sbin, /sys or
+            /usr (code `invalid_chrome_profile_dir`).
+        publicAccess:
+          type: boolean
+          default: false
+          description: Return a URL that needs no open ticket.
+    BrowserResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          additionalProperties: true
+          properties:
+            type:
+              type: string
+              enum: [browser.url, browser.provisioning]
+            success: { type: boolean }
+            browserUrl:
+              type: string
+              format: uri
+              description: |
+                Secret-bearing URL of the browser-only view. The open ticket
+                is in the fragment. Redact from logs.
+            provisioning:
+              type: boolean
+              description: True while the view starts; call again.
+            publicAccess: { type: boolean }
+            message: { type: string }
 paths:
+  /agent-settings:
+    get:
+      tags: [Extensions]
+      summary: Get the account's agent defaults
+      operationId: bbraftGetAgentSettings
+      responses:
+        '200':
+          description: The settings; unset ones are `null`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSettings' }
+              examples:
+                set:
+                  value: { ok: true, type: agent.settings, defaultProvider: codex, defaultModel: gpt-6.1-sol, fast: { gpt-6.1-sol: true } }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    put:
+      tags: [Extensions]
+      summary: Replace the account's agent defaults
+      description: |
+        The harness, model and fast choices a prompt uses when the request
+        names none. The body replaces the whole setting.
+      operationId: bbraftPutAgentSettings
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentSettingsRequest' }
+      responses:
+        '200':
+          description: The settings now in force.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSettings' }
+        '400':
+          description: >-
+            `invalid_json`, `invalid_request` (an unknown provider, or a model
+            id or the fast map over a limit) or `fast_mode_not_supported`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: The account does not exist.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/agent/hello:
+    post:
+      tags: [Extensions]
+      summary: Agent server hello (guest only)
+      description: |
+        Internal. The agent server inside a sandbox says hello at every start:
+        its boot id, version, command port and token, which harnesses are
+        installed and signed in, the conversations found on its disk, and the
+        range of its outbox. The server answers with the sandbox id, the
+        highest item number it has applied and the cap on parallel turns.
+
+        This route is reachable only as a guest call from inside the sandbox
+        (the node stamps the sandbox id on each call). Any other caller, a
+        bearer API key included, is 404 `not_found`, as is a sandbox id that
+        is neither `self` nor the calling sandbox's own. It is not part of the
+        public API; the protocol is specified in the Go package
+        `internal/agentwire`.
+
+        The body encodes to at most 960 KiB. The token is never logged or
+        returned.
+      operationId: bbraftAgentHello
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+          description: '`self` or the sandbox''s own id.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentHelloRequest' }
+      responses:
+        '200':
+          description: The hello is accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentHelloResponse' }
+        '400':
+          description: The body is not valid JSON (`invalid_json`), or it breaks a rule of the protocol (the message names the field, never the value).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: The caller is not a guest call from inside a sandbox (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Other work on the sandbox holds it (a start, a stop, an environment being applied) (`sandbox_busy`); nothing was applied, try again after `Retry-After`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/agent/events:
+    post:
+      tags: [Extensions]
+      summary: Agent server events batch (guest only)
+      description: |
+        Internal. The agent server sends a batch of items (events, text
+        deltas, run updates, steer results, conversation counters) in seq
+        order. Delivery is at least once: the server applies items in seq
+        order, ignores items at or below the highest number it has applied,
+        and answers with the new highest number. The agent server keeps an
+        item until an answer covers it.
+
+        Reachable only as a guest call from inside the sandbox; any other
+        caller, and any sandbox id that is neither `self` nor the calling
+        sandbox's own, is 404 `not_found`. A batch whose `bootId` is not the boot id
+        of the last hello is refused with 409; the agent server then says
+        hello again. A 400 means the batch itself is wrong, so sending it
+        unchanged will not succeed.
+
+        The body is at most 1 MiB; a batch encodes to at most 960 KiB and
+        holds at most 512 items; one event encodes to at most 900 KiB.
+      operationId: bbraftAgentEvents
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+          description: '`self` or the sandbox''s own id.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentEventsRequest' }
+      responses:
+        '200':
+          description: The batch is applied; the highest item number applied so far.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEventsResponse' }
+        '400':
+          description: The body is not valid JSON (`invalid_json`), or it breaks a rule of the protocol (the message names the field, never the value).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: The caller is not a guest call from inside a sandbox (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: The batch's `bootId` is not the boot id of the last hello.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Other work on the sandbox holds it (a start, a stop, an environment being applied) (`sandbox_busy`); nothing was applied, try again after `Retry-After`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
   /info:
     get:
       tags: [Extensions]
@@ -243,6 +1188,1253 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '502':
           description: The node could not open or finish the file stream.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/hosts:
+    get:
+      tags: [Extensions]
+      summary: List a sandbox's hosted ports
+      description: |
+        Lists the sandbox's visible hosted ports (those created by
+        `POST /api/v1/sandboxes/{sandboxId}/host` or create `hostedPorts`,
+        and not hidden). It never returns an access token. The listing works
+        in every sandbox state: a stopped sandbox keeps its hosted ports, and
+        the edge answers 503 for them until it runs again.
+
+        Inside the sandbox, `host list` reaches this route through the guest
+        call channel with the sandbox's own id.
+      operationId: bbraftListHostedPorts
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The visible hosted ports.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HostedPortListResponse' }
+              examples:
+                two:
+                  value:
+                    ok: true
+                    type: hosts.list
+                    sandboxId: bx_2k7m9p4q
+                    hosts:
+                      - port: 3000
+                        title: web
+                        access: private
+                        isProtected: true
+                        localhost: false
+                        url: https://brisk-amber-otter-3000.on.example.com/
+                        createdAt: '2026-12-11T10:00:00Z'
+                        updatedAt: '2026-12-11T10:00:00Z'
+                      - port: 5173
+                        title: null
+                        access: public
+                        isProtected: false
+                        localhost: true
+                        url: https://brisk-amber-otter-5173.on.example.com/
+                        createdAt: '2026-12-11T10:05:00Z'
+                        updatedAt: '2026-12-11T10:06:00Z'
+                empty:
+                  value: { ok: true, type: hosts.list, sandboxId: bx_2k7m9p4q, hosts: [] }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                sandbox:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 404
+                    code: not_found
+                    message: Sandbox not found.
+                    error: { code: not_found, message: Sandbox not found., status: 404 }
+                    requestId: req_01
+  /sandboxes/{sandboxId}/hosts/{port}:
+    delete:
+      tags: [Extensions]
+      summary: Hide a hosted port
+      description: |
+        Stops routing the port: the edge answers 404 for its URL from now on.
+        The port's access token is kept, so hosting the same port again with
+        `POST /api/v1/sandboxes/{sandboxId}/host` returns the same URL and
+        token. Hiding an already hidden port succeeds again (idempotent).
+        The change is a control-plane write only and is valid in every
+        sandbox state; a sandbox whose deletion has started is already 404,
+        so this route has no 409 case.
+
+        Inside the sandbox, `host hide <port>` reaches this route through the
+        guest call channel with the sandbox's own id.
+      operationId: bbraftHideHostedPort
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: port
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        '200':
+          description: The port is hidden (or already was).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HostedPortHiddenResponse' }
+              examples:
+                hidden:
+                  value: { ok: true, type: port.hidden, sandboxId: bx_2k7m9p4q, port: 3000, hidden: true }
+        '400':
+          description: The port is not an integer from 1 to 65535 (code `invalid_port`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: |
+            No live sandbox with this id belongs to the caller (code
+            `not_found`), or the port was never hosted on it (code
+            `hosted_port_not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                port:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 404
+                    code: hosted_port_not_found
+                    message: Port 3000 is not hosted on this sandbox.
+                    error: { code: hosted_port_not_found, message: Port 3000 is not hosted on this sandbox., status: 404 }
+                    requestId: req_01
+  /sandboxes/{sandboxId}/browser:
+    post:
+      tags: [Extensions]
+      summary: Open the browser-only view
+      description: |
+        Starts a second screen that shows only Chromium (no clipboard, its own
+        profile) and returns the URL of
+        `https://<subdomain>-browser.<edge domain>/vnc.html?autoconnect=1&resize=remote#token=<ticket>`.
+        The ticket is in the fragment, never in the query. Every protected call
+        returns a new one; it opens the view within 10 minutes of the call, and
+        an open session continues. A URL with a `_token` query is refused. A
+        `browser.provisioning` answer means the view is starting: call again.
+
+        Only a ready, idle or running sandbox answers a URL (409
+        `sandbox_not_ready` otherwise); a server without an edge domain answers
+        409 `hosting_disabled`, a node or image without a desktop 409
+        `desktop_unavailable`, and a node without the browser-only view 409
+        `browser_view_unsupported`, never the full desktop. Needs the
+        `desktop` key action.
+      operationId: bbraftBrowser
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BrowserRequest' }
+      responses:
+        '200':
+          description: The browser view URL, or provisioning while it starts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BrowserResponse' }
+              examples:
+                ready:
+                  value:
+                    ok: true
+                    type: browser.url
+                    success: true
+                    browserUrl: https://brisk-amber-otter-browser.on.example.com/vnc.html?autoconnect=1&resize=remote#token=redacted
+                    provisioning: false
+                    publicAccess: false
+                provisioning:
+                  value:
+                    ok: true
+                    type: browser.provisioning
+                    provisioning: true
+                    message: starting the browser view
+        '400':
+          description: Invalid JSON, query or chromeProfileDir (code `invalid_chrome_profile_dir`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: The sandbox or node cannot show the view (codes above).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: The node could not be reached (code `sandbox_direct_failed`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/ports:
+    get:
+      tags: [Extensions]
+      summary: List a sandbox's raw ports
+      description: |
+        Lists the sandbox's open raw ports. The listing works in every sandbox
+        state: a stopped sandbox keeps its ports, shown as not published.
+      operationId: bbraftListRawPorts
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The open raw ports.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RawPortListResponse' }
+              examples:
+                running:
+                  value:
+                    ok: true
+                    type: ports.list
+                    sandboxId: bx_2k7m9p4q
+                    ports:
+                      - { port: 53, protocol: udp, host: 203.0.113.10, hostPort: 40001, published: true }
+                      - { port: 5432, protocol: tcp, host: 203.0.113.10, hostPort: 40000, published: true }
+                stopped:
+                  value:
+                    ok: true
+                    type: ports.list
+                    sandboxId: bx_2k7m9p4q
+                    ports:
+                      - { port: 5432, protocol: tcp, host: null, hostPort: null, published: false }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    post:
+      tags: [Extensions]
+      summary: Open a raw TCP or UDP port
+      description: |
+        Makes a port inside the sandbox reachable over plain TCP or UDP, on an
+        address of the machine that runs it. There is no authentication in
+        front of it: whatever listens on the port answers everyone who can
+        reach that address. For HTTP, host the port instead.
+
+        On a running sandbox the port is published before the answer. On any
+        other sandbox it is stored and answered with `published: false`. Open
+        ports are published again every time the sandbox boots, until they are
+        closed; the address can change between boots. A publication that fails
+        at boot is retried on the next one.
+
+        Opening an open port again succeeds and publishes it if it was not
+        (idempotent). When the request fails, a port it would have added is
+        not kept. A sandbox can have at most 32 raw ports.
+      operationId: bbraftOpenRawPort
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RawPortRequest' }
+            examples:
+              tcp:
+                value: { port: 5432 }
+              udp:
+                value: { port: 53, protocol: udp }
+      responses:
+        '200':
+          description: The port is open.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RawPortResponse' }
+              examples:
+                published:
+                  value:
+                    ok: true
+                    type: port.published
+                    sandboxId: bx_2k7m9p4q
+                    port: { port: 5432, protocol: tcp, host: 203.0.113.10, hostPort: 40000, published: true }
+                stored:
+                  value:
+                    ok: true
+                    type: port.published
+                    sandboxId: bx_2k7m9p4q
+                    port: { port: 5432, protocol: tcp, host: null, hostPort: null, published: false }
+        '400':
+          description: |
+            The body is not a JSON object with the known members (code
+            `invalid_json`), the port is not an integer from 1 to 65535 (code
+            `invalid_port`), the protocol is not `tcp` or `udp` (code
+            `invalid_protocol`), or the sandbox already has 32 raw ports (code
+            `too_many_ports`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                port:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 400
+                    code: invalid_port
+                    message: port must be an integer from 1 to 65535
+                    error: { code: invalid_port, message: port must be an integer from 1 to 65535, status: 400 }
+                    requestId: req_01
+                protocol:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 400
+                    code: invalid_protocol
+                    message: protocol must be "tcp" or "udp"
+                    error: { code: invalid_protocol, message: protocol must be "tcp" or "udp", status: 400 }
+                    requestId: req_01
+                tooMany:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 400
+                    code: too_many_ports
+                    message: a sandbox can have at most 32 raw ports
+                    error: { code: too_many_ports, message: a sandbox can have at most 32 raw ports, status: 400 }
+                    requestId: req_01
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: |
+            The machine running the sandbox cannot publish raw ports (code
+            `raw_ports_unavailable`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                unavailable:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 409
+                    code: raw_ports_unavailable
+                    message: the machine running this sandbox cannot publish raw ports
+                    error: { code: raw_ports_unavailable, message: the machine running this sandbox cannot publish raw ports, status: 409 }
+                    requestId: req_01
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: |
+            The machine could not complete the call (code
+            `sandbox_direct_failed`); retrying is safe.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                node:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 502
+                    code: sandbox_direct_failed
+                    message: the sandbox machine could not complete the call
+                    error:
+                      code: sandbox_direct_failed
+                      message: the sandbox machine could not complete the call
+                      status: 502
+                      details: { retryable: true }
+                    requestId: req_01
+        '503':
+          description: The machine has no free port to publish on (code `out_of_capacity`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                full:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 503
+                    code: out_of_capacity
+                    message: the machine has no free port to publish on
+                    error: { code: out_of_capacity, message: the machine has no free port to publish on, status: 503 }
+                    requestId: req_01
+  /sandboxes/{sandboxId}/ports/{protocol}/{port}:
+    delete:
+      tags: [Extensions]
+      summary: Close a raw port
+      description: |
+        Closes the port: it is not published again, and on a running sandbox
+        the current publication ends before the answer. Closing a port that is
+        not open succeeds (idempotent). On a 502 the port is already removed
+        from the sandbox; repeating the request ends the publication.
+      operationId: bbraftCloseRawPort
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: protocol
+          in: path
+          required: true
+          schema: { type: string, enum: [tcp, udp] }
+        - name: port
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        '200':
+          description: The port is closed (or already was).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RawPortClosedResponse' }
+              examples:
+                closed:
+                  value: { ok: true, type: port.closed, sandboxId: bx_2k7m9p4q, port: 5432, protocol: tcp }
+        '400':
+          description: |
+            The port is not an integer from 1 to 65535 (code `invalid_port`),
+            or the protocol is not `tcp` or `udp` (code `invalid_protocol`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: |
+            The machine could not complete the call (code
+            `sandbox_direct_failed`); retrying is safe.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /snapshots/{snapshotId}/fork:
+    post:
+      tags: [Extensions]
+      summary: Fork a sandbox from one of its snapshots
+      description: |
+        Creates a new sandbox from the snapshot `snapshotId` (an `id` the
+        snapshot listings return), whatever the state of the sandbox it
+        belongs to: running, stopped, still starting or stopping, or stopped
+        with an error. A snapshot never changes, and the fork does not touch
+        the source.
+        It is how you go back to the state of a sandbox from before a crash or
+        a mistake: the fork restores exactly that snapshot, not the newest one,
+        and not a fresh one cut from the running source. The source keeps its
+        state and is never modified.
+
+        Everything else is the v1 fork (`POST /api/v1/sandboxes/{sandboxId}/fork`):
+        the same optional body, `Idempotency-Key` header, quota and rate limit
+        headers, machine type and disk rules, and answers. The disk rule is
+        judged against this snapshot alone: a type whose disk is smaller than the
+        snapshot's disk answers 409 `type_too_small`, whatever disk the source
+        has now. An omitted type is the source's.
+
+        The idempotency hash covers the snapshot id: one key with another
+        snapshot is 409 `idempotency_key_reused`, and a v1 fork and this fork
+        never answer each other, even with the same key and body. A retry of an
+        accepted fork answers its first result even after the snapshot was
+        purged.
+      operationId: bbraftForkSnapshot
+      parameters:
+        - name: snapshotId
+          in: path
+          required: true
+          schema: { type: string }
+          description: The id of a completed snapshot of one of the caller's sandboxes.
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: { type: string, maxLength: 255 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              description: The v1 fork request, unchanged.
+              properties:
+                type: { type: string, enum: [small, default, large, xlarge] }
+                ttlSeconds:
+                  oneOf:
+                    - { type: integer, minimum: 1, maximum: 2592000 }
+                    - { type: 'null' }
+                labels:
+                  type: object
+                  additionalProperties: { type: string }
+                env:
+                  type: object
+                  additionalProperties: { type: string }
+                environment: { type: string }
+                noEnv: { type: boolean }
+                monitoring: { type: boolean }
+                failFast: { type: boolean }
+      responses:
+        '202':
+          description: Fork accepted; `id` is the new sandbox.
+          headers:
+            RateLimit-Policy:
+              description: The request and start limits that apply, as for the v1 fork.
+              schema: { type: string }
+            RateLimit:
+              description: What is left of each policy, as for the v1 fork.
+              schema: { type: string }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotForkResponse' }
+        '400':
+          description: |
+            The same refusals as the v1 fork (`invalid_json`, `invalid_env`,
+            `invalid_query`, `unknown_environment`, `ttl_limit_exceeded`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: The account's quota profile does not allow the machine type (`machine_class_plan_required`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: |
+            No snapshot with this id belongs to the caller, or its sandbox is
+            deleted (code `not_found`). A malformed id is the same 404.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: |
+            `snapshot_data_expired`: the snapshot's data was purged (the
+            message says the snapshot's data is gone) or its sandbox's data
+            expired (the message says the sandbox data expired). `fork_failed`: the snapshot is not
+            completed. `snapshots_disabled`: the sandbox was created with
+            snapshots off, or the installation has no object store.
+            `type_too_small`, `idempotency_key_reused` and
+            `idempotency_in_progress` as for the v1 fork.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                expired:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 409
+                    code: snapshot_data_expired
+                    message: the snapshot's data is gone and can no longer be forked
+                    error: { code: snapshot_data_expired, message: "the snapshot's data is gone and can no longer be forked", status: 409 }
+                    requestId: req_01
+        '429':
+          description: A quota of the account is exhausted (`rate_limited`, `limit_reached`); nothing was started.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: No room right now (`out_of_capacity`, or `no_ready_machine` with `failFast`); nothing was created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /git-credentials:
+    get:
+      tags: [Extensions]
+      summary: List the account's git credentials
+      description: |
+        The git tokens a sandbox's git can ask for, one per host. The listing
+        never returns a token, its length or a prefix of it.
+      operationId: bbraftListGitCredentials
+      responses:
+        '200':
+          description: The credentials, ordered by host.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitCredentialListResponse' }
+              examples:
+                one:
+                  value:
+                    ok: true
+                    type: git_credentials.list
+                    gitCredentials:
+                      - id: 018f4b1c-7e2d-7a3b-9c4d-123456789abc
+                        host: github.com
+                        username: x-access-token
+                        createdAt: '2026-12-14T10:00:00Z'
+                        updatedAt: '2026-12-14T10:00:00Z'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    post:
+      tags: [Extensions]
+      summary: Put a git credential
+      description: |
+        Stores the token for a host. An account has one credential per host: a
+        second request for the same host replaces its user name and token and
+        keeps its id. The token is sealed in the database.
+
+        The host is `host` or `host:port` and is matched exactly (lower case,
+        the default port 443 left out). `username` defaults to `x-access-token`,
+        which GitHub accepts with a token as the password; other hosts differ
+        (GitLab takes `oauth2`, Bitbucket takes `x-token-auth`, Azure DevOps
+        takes any non-empty name).
+
+        A sandbox whose environment passes git access can ask for the token
+        (see `bbraftGitCredential`): code that runs there can read it and use
+        it outside git, so give it the smallest rights that do the job.
+      operationId: bbraftPutGitCredential
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GitCredentialRequest' }
+      responses:
+        '200':
+          description: The credential, new or replaced.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitCredentialSavedResponse' }
+        '400':
+          description: |
+            `invalid_json`, or `invalid_git_credential`: the host, user name or
+            token is not acceptable (the message names the field, never its
+            value).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /git-credentials/{credentialId}:
+    delete:
+      tags: [Extensions]
+      summary: Delete a git credential
+      operationId: bbraftDeleteGitCredential
+      parameters:
+        - name: credentialId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The credential is gone.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitCredentialDeletedResponse' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No credential of the caller has this id (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /repositories:
+    post:
+      tags: [Extensions]
+      summary: Register a repository by its URL
+      description: |
+        For hosts without a listing (everything but github.com): stores the
+        repository so that `POST /api/v1/repos` and the environment routes can
+        select it. Only `https` URLs of the form `https://host/owner/name`
+        (more path segments for hosts with subgroups); user info, a query and a
+        fragment are refused, because a token in a URL would end up in logs and
+        in `git remote`. `name` and `name.git` are one repository. The server
+        does not connect to the URL. Registering a repository again answers the
+        stored one.
+      operationId: bbraftRegisterRepository
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RegisterRepositoryRequest' }
+      responses:
+        '200':
+          description: The repository.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RepositoryRegisteredResponse' }
+        '400':
+          description: '`invalid_json`, or `invalid_url`.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/git-credential:
+    post:
+      tags: [Extensions]
+      summary: The git token for a sandbox's own git (guest calls only)
+      description: |
+        Git's credential helper inside a sandbox asks here (`bbraft-guest
+        git-credential`, through the guest call channel). It is NOT a route for
+        API keys: a request with an API key, also the owner's, is 404, and the
+        route is only served when the server can tell what a sandbox is pinned
+        to.
+
+        The request is `{"protocol":"https","host":"github.com","path":"owner/repo.git"}`
+        (`path` only when git sent one). The answer is 200 with the user name
+        and the token, and only when all of these hold: the protocol is
+        `https`; the sandbox started from an environment version and `noEnv`
+        is off; that version passes git access (`passGithub` on and
+        `safeForThirdParties` off), and so does the latest version of the same
+        environment, which is not deleted; and the host, in canonical form, is exactly
+        the host of one of the account's credentials. Every other case,
+        a request that does not parse included, is the same 404 `not_found`
+        with the same message: code in the VM learns nothing about hosts or
+        flags from it.
+
+        A sandbox may call it 5 times a second, in bursts of 100; more is 429
+        `rate_limited` with `error.details.retryAfterSeconds` 1. (A guest call's
+        answer carries no headers.)
+
+        Code that runs in a sandbox that gets git access can ask for the token
+        and use it outside git. Use a token with the smallest rights.
+      operationId: bbraftGitCredential
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+          description: '`self` or the sandbox''s own id.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [protocol, host]
+              properties:
+                protocol: { type: string, const: https }
+                host: { type: string }
+                path: { type: string }
+      responses:
+        '200':
+          description: The credential.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitCredentialAnswer' }
+        '404':
+          description: No credential for this call, for whatever reason (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429':
+          description: The sandbox asked too often (`rate_limited`, with `error.details.retryAfterSeconds`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /deletion-operations/{operationId}:
+    get:
+      tags: [Extensions]
+      summary: A deletion operation with its steps
+      description: |
+        The operation `GET /api/v1/deletion-operations/{operationId}` answers,
+        with each step of the deletion and what it proved. The operation
+        completes when every step is done; a step that can't prove its part
+        waits and is tried again, and the operation reads `blocked` while a
+        step has been waiting past its expected time.
+      operationId: bbraftGetDeletionSteps
+      parameters:
+        - name: operationId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The operation and its steps.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeletionStepsResponse' }
+              examples:
+                completed:
+                  value:
+                    ok: true
+                    type: deletion.steps
+                    operation:
+                      id: bdop_0123456789abcdef0123456789abcdef
+                      kind: sandbox
+                      targetId: bx_23456789
+                      reason: explicit
+                      status: completed
+                      stage: completed
+                      expectedBy: '2026-12-14T10:00:50Z'
+                      attemptCount: 3
+                      requestedAt: '2026-12-14T10:00:00Z'
+                      completedAt: '2026-12-14T10:00:53Z'
+                    steps:
+                      - step: node
+                        target: node-1
+                        status: done
+                        attempts: 1
+                        evidence: { kind: erase, remaining: 0, at: '2026-12-14T10:00:01Z' }
+                        doneAt: '2026-12-14T10:00:01Z'
+                      - step: output
+                        target: ''
+                        status: done
+                        attempts: 2
+                        evidence:
+                          rowsDeleted: 12
+                          objectsDeleted: 3
+                          rows: 0
+                          objects: 0
+                          objectStore: true
+                          quietFrom: '2026-12-14T10:00:50Z'
+                          listStartedAt: '2026-12-14T10:00:52Z'
+                          at: '2026-12-14T10:00:52Z'
+                        doneAt: '2026-12-14T10:00:52Z'
+                      - step: records
+                        target: ''
+                        status: done
+                        attempts: 1
+                        evidence:
+                          deleted: { commandRecords: 4, events: 5, webhookDeliveries: 0 }
+                          remaining: 0
+                          at: '2026-12-14T10:00:53Z'
+                        doneAt: '2026-12-14T10:00:53Z'
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No such operation of the account (`not_found`).
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /data-retention/impact:
+    get:
+      tags: [Extensions]
+      summary: What zero data retention would delete now
+      description: |
+        The number of archived sandboxes and of saved snapshot names that
+        `PATCH /api/v1/account/data-retention` with `enabled: true` deletes. A
+        client shows it before it asks for the confirmation phrase. Owner
+        only; the answer is not cached.
+      operationId: bbraftDataRetentionImpact
+      responses:
+        '200':
+          description: The counts.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataRetentionImpactResponse' }
+              examples:
+                some:
+                  value: { ok: true, type: data_retention.impact, archivedSandboxes: 12, savedSnapshots: 3 }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: A call from inside a sandbox (`forbidden`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /data-retention/operations:
+    get:
+      tags: [Extensions]
+      summary: The deletions zero data retention accepted
+      description: |
+        The account's deletion operations with reason `zdr`, newest first: the
+        archived sandboxes that enabling deleted, and each sandbox deleted when
+        it stopped. (A saved snapshot's delete is not an operation.) Follow one with
+        `GET /api/bbraft/deletion-operations/{operationId}`. Owner only; the
+        answer is not cached.
+      operationId: bbraftDataRetentionOperations
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: cursor
+          in: query
+          schema: { type: string }
+          description: The `nextCursor` of the previous page.
+      responses:
+        '200':
+          description: One page.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DataRetentionOperationsResponse' }
+              examples:
+                page:
+                  value:
+                    ok: true
+                    type: data_retention.operations
+                    operations:
+                      - id: bdop_0123456789abcdef0123456789abcdef
+                        targetId: bx_23456789
+                        kind: sandbox
+                        status: completed
+                        stage: completed
+                        requestedAt: '2026-12-14T10:00:00Z'
+                        completedAt: '2026-12-14T10:00:53Z'
+                    nextCursor: null
+        '400':
+          description: A limit or cursor that is not valid (`invalid_query`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: A call from inside a sandbox (`forbidden`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /sandboxes/{sandboxId}/setup:
+    get:
+      tags: [Extensions]
+      summary: Read the setup of a sandbox's latest start
+      description: |
+        The secret files the latest start did not write and why, each
+        repository's clone and setup script, and the create's files and
+        setupScript as `setupStatus` and `setupError` show them on the v1
+        sandbox. A failed clone has a reason, never git's output: run the
+        clone by hand inside the sandbox to read it. Owner only; the answer is
+        not cached.
+      operationId: bbraftSandboxSetup
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The setup.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SandboxSetupResponse' }
+              examples:
+                one:
+                  value:
+                    ok: true
+                    type: sandbox.setup
+                    sandboxId: bx_2k7m9p4q
+                    step: done
+                    setupStatus: failed
+                    setupError: "exit code 2\nmake: *** No rule to make target 'setup'."
+                    secretFiles:
+                      - { path: api/.env, reason: not_cloned }
+                    repositories:
+                      - repositoryId: 0193b6f2-7f7a-7c3e-9d4c-2f1e0a9b8c7d
+                        fullName: acme/web
+                        directory: /home/user/web
+                        clone: { status: cloned, reason: null }
+                        script: { status: done, exitCode: 0, commandId: cmd_4k8m2p9q7r3s, reason: null, error: null }
+                      - repositoryId: 0193b6f2-7f7a-7c3e-9d4c-2f1e0a9b8c7e
+                        fullName: acme/api
+                        directory: /home/user/api
+                        clone: { status: failed, reason: auth }
+                        script: null
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/suspend:
+    post:
+      tags: [Extensions]
+      summary: Stop a sandbox and keep its memory
+      description: |
+        The v1 stop (`POST /api/v1/sandboxes/{sandboxId}/stop`) that also asks
+        the machine to keep the guest's RAM, so a later resume on the same
+        machine continues where the guest was. The answer, the stop object,
+        the status URL, the repeat behavior and the 404 are exactly the stop's:
+        202 `sandbox.stopping`, or 200 `sandbox.stopped` for a sandbox that is
+        archived already.
+
+        Refused before anything is stopped or written: the server keeps no
+        memory snapshots (409 `memory_snapshots_disabled`), or this sandbox
+        may keep none (409 `memory_not_allowed`: the account keeps no data, or
+        the sandbox was created with snapshots off). Anything the server
+        cannot know beforehand (the machine can't keep memory, or refuses)
+        does not fail the stop: the sandbox stops with its disk only and
+        `GET .../memory` says why.
+      operationId: bbraftSuspendSandbox
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                force: { type: boolean }
+      responses:
+        '200':
+          description: The sandbox is archived already; its last stop.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuspendResponse' }
+        '202':
+          description: The suspend is accepted, or a pending stop is returned again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SuspendResponse' }
+        '400':
+          description: The body is not valid JSON (`invalid_json`), or the sandbox cannot be stopped in its state.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: |
+            `memory_snapshots_disabled`: the server keeps no memory snapshots.
+            `memory_not_allowed`: the account keeps no data (zero data
+            retention) or the sandbox was created with snapshots off. Nothing
+            was stopped or written.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+              examples:
+                disabled:
+                  value:
+                    ok: false
+                    type: sandbox.error
+                    status: 409
+                    code: memory_snapshots_disabled
+                    message: this server keeps no memory snapshots; stop the sandbox without --memory
+                    error: { code: memory_snapshots_disabled, message: this server keeps no memory snapshots; stop the sandbox without --memory, status: 409 }
+                    requestId: req_01
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Other work on the sandbox is still running (`sandbox_busy`); nothing changed, try again after `Retry-After`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/memory:
+    get:
+      tags: [Extensions]
+      summary: Read a sandbox's memory snapshot
+      description: |
+        What the sandbox has of a memory snapshot: the snapshot itself (`memory`,
+        null when there is none), how the last resume started (`lastResume`)
+        and why the last snapshot was not kept or not used (`refused`).
+        `suspendedCommands` is always an array: the open commands while the sandbox has a snapshot.
+        Works in every state of a live sandbox.
+      operationId: bbraftGetSandboxMemory
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The sandbox's memory view.
+          headers:
+            Cache-Control:
+              schema: { type: string, const: no-store }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SandboxMemory' }
+              examples:
+                kept:
+                  value:
+                    ok: true
+                    type: sandbox.memory
+                    sandboxId: bx_2k7m9p4q
+                    memory:
+                      memoryId: mem_4k8m2p9q
+                      state: kept
+                      sizeBytes: 268435456
+                      createdAt: '2026-12-16T10:00:00Z'
+                      keptAt: '2026-12-16T10:00:04Z'
+                      expiresAt: '2026-12-19T10:00:00Z'
+                    lastResume: null
+                    refused: null
+                    suspendedCommands: []
+                refused:
+                  value:
+                    ok: true
+                    type: sandbox.memory
+                    sandboxId: bx_2k7m9p4q
+                    memory: null
+                    lastResume: { restoredFrom: disk }
+                    refused: { reason: resources, during: resume, at: '2026-12-16T11:00:00Z' }
+                    suspendedCommands: []
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    delete:
+      tags: [Extensions]
+      summary: Erase a sandbox's memory snapshot
+      description: |
+        Erases the sandbox's memory snapshot, in any state (a `resuming` one
+        too: the machine erases its file at that start anyway). The key is
+        deleted before the answer; the machine is asked to drop the file. The
+        refusal `erased`, during `erase`, is recorded. The next resume boots
+        from the disk. Idempotent: no snapshot is 200 as well. The answer is
+        what `GET` returns after the erase.
+      operationId: bbraftDeleteSandboxMemory
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The snapshot is gone; the view after the erase.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SandboxMemory' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Other work on the sandbox is still running (`sandbox_busy`); nothing changed, try again after `Retry-After`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }

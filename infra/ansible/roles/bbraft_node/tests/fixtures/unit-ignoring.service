@@ -1,0 +1,12 @@
+# Deliberately bad unit for the render test's systemd-analyze detector
+# self-test: systemd reads EnvironmentFile= verbatim, so a quoted path is
+# "not absolute" and is ignored with a warning while the unit still loads.
+# Proving the detector sees this line proves that the rendered unit's check
+# ("no 'ignoring' line") can actually fail.
+[Unit]
+Description=bbraft role render-test detector fixture (never installed)
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/true
+EnvironmentFile="/tmp/bbraft-ignored.env"

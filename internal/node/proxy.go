@@ -22,6 +22,9 @@ const MaxPutFileChunk = 1 << 20
 // unchanged: started, stdout/stderr in write order, then exit. The guest owns
 // process-group cancellation and timeouts.
 func (m *Manager) Exec(req *nodev1.ExecRequest, stream grpc.ServerStreamingServer[nodev1.ExecEvent]) error {
+	if req.GetCapture().GetEnabled() {
+		return m.execCaptured(req, stream)
+	}
 	client, env, err := m.guestTarget(req.GetSandboxId())
 	if err != nil {
 		return err
@@ -109,11 +112,16 @@ func (m *Manager) guestTarget(id string) (guestv1.GuestClient, map[string]string
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	return v.guestTargetLocked()
+}
+
+// guestTargetLocked is guestTarget for a record whose v.mu is held.
+func (v *vm) guestTargetLocked() (guestv1.GuestClient, map[string]string, error) {
 	if v.deleting {
-		return nil, nil, status.Errorf(codes.NotFound, "sandbox %s not found", id)
+		return nil, nil, status.Errorf(codes.NotFound, "sandbox %s not found", v.id)
 	}
 	if v.state != nodev1.VMState_VM_STATE_READY || v.client == nil {
-		return nil, nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not ready", id)
+		return nil, nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not ready", v.id)
 	}
 	return v.client, maps.Clone(v.meta.Env), nil
 }

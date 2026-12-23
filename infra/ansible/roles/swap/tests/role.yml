@@ -1,0 +1,7 @@
+# The whole role. run.sh only checks its syntax; vm.sh runs it on a VM.
+- name: Swap role
+  hosts: all
+  become: true
+  gather_facts: false
+  roles:
+    - swap

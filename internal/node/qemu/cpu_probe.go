@@ -52,6 +52,9 @@ type CPUProbeEvidence struct {
 	CPUs        int
 	QEMUVersion string
 	PID         int
+	// Machine is the versioned machine type the q35 alias resolved to on this
+	// QEMU ("pc-q35-10.0"), from query-machines on the probe's QMP connection.
+	Machine string
 	// Phase2 is the probe QEMU's Phase 2 schema check (CheckPhase2Schema),
 	// nil when the schema could not be read: the node then checks on the
 	// first VM's QMP connection instead.
@@ -105,7 +108,7 @@ func probeArgv(binary string, option CPUOption, socket string) []string {
 	return []string{
 		binary,
 		"-name", "guest=bbraft-cpu-probe,process=bbraft-cpu-probe",
-		"-machine", "q35,accel=kvm",
+		"-machine", guestMachineArg(DefaultMachine), // the probe boots no guest: the alias is fine
 		"-cpu", option.String(),
 		"-S",
 		"-nodefaults",
@@ -217,6 +220,16 @@ func ProbeCPU(ctx context.Context, option CPUOption, opts CPUProbeOptions) (CPUP
 		}
 	}
 
+	// The versioned type the q35 alias means on this binary, asked of the
+	// same QEMU: every guest boot pins it.
+	var machine string
+	if err == nil {
+		var merr error
+		if machine, merr = QueryQ35Machine(probeCtx, client); merr != nil {
+			err = fmt.Errorf("qemu: cpu probe: %w", merr)
+		}
+	}
+
 	// The Phase 2 capability gate reads the same binary's schema here, so
 	// no extra QEMU is launched for it. A failed read is not a probe
 	// failure: it only defers the check.
@@ -248,6 +261,7 @@ func ProbeCPU(ctx context.Context, option CPUOption, opts CPUProbeOptions) (CPUP
 		CPUs:        1,
 		QEMUVersion: client.Greeting().Version.String(),
 		PID:         cmd.Process.Pid,
+		Machine:     machine,
 		Phase2:      phase2,
 	}, nil
 }

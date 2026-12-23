@@ -20,7 +20,6 @@ import (
 	"math/big"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,12 +29,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"google.golang.org/grpc"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/api"
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
 	"github.com/nathabonfim59/bamboo-raft/internal/auth"
+	"github.com/nathabonfim59/bamboo-raft/internal/authz"
 	"github.com/nathabonfim59/bamboo-raft/internal/compat"
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/db/dbtest"
@@ -65,7 +64,7 @@ func (b *lockedBuffer) String() string {
 	return b.buf.String()
 }
 
-// runEnv is one isolated database schema, a node identity, configured API
+// runEnv is one database of its own, a node identity, configured API
 // keys and pre-bound listeners.
 type runEnv struct {
 	t         *testing.T
@@ -85,69 +84,23 @@ type runEnv struct {
 	nodeRoot  string
 }
 
-// newRunTestSchema creates one isolated schema with a known installation
-// master. It uses dbtest's gated pool configuration (skip unless
-// BBRAFT_TEST_DATABASE_URL is set) but not dbtest.Open, because the run
-// integration tests need independent stores and their own inspection handle.
-func newRunTestSchema(t *testing.T) (string, [32]byte) {
+// newRunTestDatabase returns the connection string of a migrated database of
+// the test's own and a new installation master. It is not dbtest.Open, because
+// the run integration tests need independent stores and their own inspection
+// handle. It skips unless BBRAFT_TEST_DATABASE_URL is set.
+func newRunTestDatabase(t *testing.T) (string, [32]byte) {
 	t.Helper()
-	cfg := dbtest.PoolConfig(t)
-	var suffix [6]byte
-	if _, err := rand.Read(suffix[:]); err != nil {
-		t.Fatal(err)
-	}
-	schema := "bbraft_servertest_" + hex.EncodeToString(suffix[:])
-	ctx := t.Context()
-	admin, err := pgx.ConnectConfig(ctx, cfg.ConnConfig)
-	if err != nil {
-		t.Fatal("schema connect failed")
-	}
-	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+pgx.Identifier{schema}.Sanitize()); err != nil {
-		admin.Close(context.WithoutCancel(ctx))
-		t.Fatal("schema create failed")
-	}
-	admin.Close(context.WithoutCancel(ctx))
-	t.Cleanup(func() {
-		dropCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		drop, err := pgx.ConnectConfig(dropCtx, cfg.ConnConfig)
-		if err != nil {
-			t.Error("schema drop connect failed")
-			return
-		}
-		_, dropErr := drop.Exec(dropCtx, "DROP SCHEMA "+pgx.Identifier{schema}.Sanitize()+" CASCADE")
-		drop.Close(context.WithoutCancel(dropCtx))
-		if dropErr != nil {
-			t.Error("schema drop failed")
-		}
-	})
+	dsn := dbtest.NewDatabase(t)
 	var master [32]byte
 	if _, err := rand.Read(master[:]); err != nil {
 		t.Fatal(err)
 	}
-	return dsnWithSchema(t, os.Getenv("BBRAFT_TEST_DATABASE_URL"), schema), master
-}
-
-// dsnWithSchema adds the isolated schema as a pgx runtime parameter. It
-// never prints the DSN: the base URL can carry a password.
-func dsnWithSchema(t *testing.T, base, schema string) string {
-	t.Helper()
-	if strings.Contains(base, "://") {
-		u, err := url.Parse(base)
-		if err != nil {
-			t.Fatal("test database URL is not a URL")
-		}
-		values := u.Query()
-		values.Set("search_path", schema)
-		u.RawQuery = values.Encode()
-		return u.String()
-	}
-	return base + " search_path=" + schema
+	return dsn, master
 }
 
 func newRunEnv(t *testing.T) *runEnv {
 	t.Helper()
-	dsn, master := newRunTestSchema(t)
+	dsn, master := newRunTestDatabase(t)
 	secrets, err := db.NewSecrets(master[:])
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +150,7 @@ func newRunEnv(t *testing.T) *runEnv {
 			GatewayToken:  "gateway-integration-token",
 		},
 		Auth:      config.Auth{KeysFile: keysFile, KeyPrefix: "bmb_"},
-		Commands:  config.Commands{StreamMaxSeconds: 901},
+		Commands:  config.Commands{StreamMaxSeconds: 901, SyncMemoryMiB: config.DefaultSyncMemoryMiB},
 		Lifecycle: config.Lifecycle{RetrySeconds: 1, ReaperSeconds: 1, JobPollSeconds: 1},
 		Database:  config.Database{URL: dsn},
 		Secrets:   config.Secrets{MasterKey: master},
@@ -226,6 +179,11 @@ func (e *runEnv) options() Options {
 		Listeners:         e.listeners,
 		InventoryInterval: 20 * time.Millisecond,
 		ShutdownTimeout:   2 * time.Second,
+		// Deletions with an object store complete in test time; a test of
+		// late uploads sets the production window back.
+		DeletionQuiet: 100 * time.Millisecond,
+		// Key use reaches the database in test time.
+		APIKeys: APIKeyTiming{FlushEvery: 20 * time.Millisecond},
 	}
 }
 
@@ -572,14 +530,11 @@ func TestRunAllRolesSmoke(t *testing.T) {
 		t.Fatalf("malformed body status = %d", malformed.status)
 	}
 
-	// Durable auth mapping and last-used persistence.
+	// Durable auth mapping and last-used persistence (the batched flush).
 	wantDigest := sha256.Sum256([]byte(env.key))
-	keyRow, err := env.store.APIKeyBySHA256(t.Context(), wantDigest)
-	if err != nil {
-		t.Fatalf("persisted key missing: %v", err)
-	}
-	if keyRow.Name != "main" || keyRow.LastUsedAt == nil {
-		t.Fatal("persisted key name/last-used mismatch")
+	keyRow := APIKeyUsedEventually(t, env.store, wantDigest)
+	if keyRow.Name != "main" {
+		t.Fatal("persisted key name mismatch")
 	}
 	account, err := env.store.EnsureAccount(t.Context(), env.owner)
 	if err != nil {
@@ -967,8 +922,11 @@ func TestRunWaitsForHandlerBeforeStoreClose(t *testing.T) {
 	})
 	options := env.options()
 	options.ShutdownTimeout = 20 * time.Millisecond
-	options.APIHooks.RegisterUploads = func(mux *http.ServeMux, _ func(http.Handler) http.Handler, _ UploadDeps) error {
-		mux.HandleFunc("GET /block", func(http.ResponseWriter, *http.Request) {
+	// The hook replaces both upload routes, so the route table still
+	// matches; the receiver (no bearer) is the handler that blocks.
+	options.APIHooks.RegisterUploads = func(mux authz.Mux, bearer func(http.Handler) http.Handler, _ UploadDeps) error {
+		mux.Handle("POST "+api.UploadsPath, bearer(http.NotFoundHandler()))
+		mux.HandleFunc("PUT "+api.UploadReceiverPath, func(http.ResponseWriter, *http.Request) {
 			close(blocked)
 			<-release
 			close(handlerDone)
@@ -976,9 +934,11 @@ func TestRunWaitsForHandlerBeforeStoreClose(t *testing.T) {
 		return nil
 	}
 	roleStores := make(chan *db.Store, 1)
-	options.StoreOpener = func(ctx context.Context, _ config.Role) (*db.Store, error) {
+	options.StoreOpener = func(ctx context.Context, role config.Role) (*db.Store, error) {
 		store, err := env.openRoleStore(ctx)
-		if err == nil {
+		// Only the role's main store: the api role also opens one for the
+		// event streams, which Run closes itself.
+		if err == nil && role == config.RoleAPI {
 			roleStores <- store
 		}
 		return store, err
@@ -1019,7 +979,12 @@ func TestRunWaitsForHandlerBeforeStoreClose(t *testing.T) {
 	clientDone = make(chan struct{})
 	go func() {
 		defer close(clientDone)
-		response, err := env.client.Get(env.apiBase + "/block")
+		request, err := http.NewRequestWithContext(t.Context(), http.MethodPut, env.apiBase+"/api/bbraft/uploads/block", nil)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		response, err := env.client.Do(request)
 		if err == nil {
 			_, _ = io.Copy(io.Discard, response.Body)
 			response.Body.Close()

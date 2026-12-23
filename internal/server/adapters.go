@@ -8,121 +8,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
-	"net/http"
 	"time"
 
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/api"
-	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
-	"github.com/nathabonfim59/bamboo-raft/internal/auth"
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/lifecycle"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 	"github.com/nathabonfim59/bamboo-raft/internal/scheduler"
 	"github.com/nathabonfim59/bamboo-raft/internal/server/nodegateway"
+	"github.com/nathabonfim59/bamboo-raft/internal/warmpool"
 )
-
-// DefaultAPIKeyTouchTimeout bounds the last-used write made before a request
-// reaches a handler. A slow database fails the request safely instead of
-// hanging it or silently answering 401.
-const DefaultAPIKeyTouchTimeout = 2 * time.Second
-
-// APIAuthStore is the startup/credential persistence the api role needs.
-// *db.Store implements it.
-type APIAuthStore interface {
-	EnsureAccount(ctx context.Context, name string) (db.Account, error)
-	EnsureAPIKey(ctx context.Context, accountID uuid.UUID, name, prefix string, keySHA256 [32]byte) (db.APIKey, error)
-	TouchAPIKeyUsed(ctx context.Context, id uuid.UUID) error
-}
-
-// authMapping is the durable identity mapping bootstrapped from the
-// configured keys. Every configured owner name and key id maps to the
-// account and api_keys row created (or found) at startup; request middleware
-// never reparses credentials or keeps raw key material.
-type authMapping struct {
-	store        APIAuthStore
-	log          *slog.Logger
-	accounts     map[string]uuid.UUID
-	keys         map[string]uuid.UUID
-	touchTimeout time.Duration
-}
-
-// bootstrapAuth persists the configured key records with their owner
-// accounts and key rows, then returns the mapping middleware. The raw key
-// never reaches this function: auth.Keys hashed it at load time.
-func bootstrapAuth(ctx context.Context, store APIAuthStore, keys *auth.Keys, prefix string, log *slog.Logger) (*authMapping, error) {
-	if store == nil {
-		return nil, errors.New("server: auth bootstrap needs a store")
-	}
-	if keys == nil {
-		return nil, errors.New("server: auth bootstrap needs loaded keys")
-	}
-	m := &authMapping{
-		store:        store,
-		log:          log,
-		accounts:     make(map[string]uuid.UUID),
-		keys:         make(map[string]uuid.UUID),
-		touchTimeout: DefaultAPIKeyTouchTimeout,
-	}
-	for _, record := range keys.Records() {
-		account, err := store.EnsureAccount(ctx, record.Owner)
-		if err != nil {
-			return nil, fmt.Errorf("server: ensure account: %w", err)
-		}
-		key, err := store.EnsureAPIKey(ctx, account.ID, record.ID, prefix, record.Digest)
-		if err != nil {
-			return nil, fmt.Errorf("server: ensure api key %q: %w", record.ID, err)
-		}
-		m.accounts[record.Owner] = account.ID
-		m.keys[record.ID] = key.ID
-	}
-	return m, nil
-}
-
-// Middleware maps auth.Keys' configured identity to the durable account and
-// key rows before any handler runs. It records last use under a bounded
-// request context; a database failure is a safe 500 before effects, never a
-// silent 401.
-func (m *authMapping) Middleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		configured, ok := auth.IdentityFrom(r.Context())
-		if !ok || configured.Owner == "" || configured.KeyID == "" {
-			apierr.WriteError(w, r, apierr.New(http.StatusUnauthorized, apierr.CodeUnauthorized, "unauthorized"))
-			return
-		}
-		account, ok := m.accounts[configured.Owner]
-		if !ok {
-			m.failure(w, r, "account mapping missing")
-			return
-		}
-		key, ok := m.keys[configured.KeyID]
-		if !ok {
-			m.failure(w, r, "key mapping missing")
-			return
-		}
-		ctx, cancel := context.WithTimeout(r.Context(), m.touchTimeout)
-		err := m.store.TouchAPIKeyUsed(ctx, key)
-		cancel()
-		if err != nil {
-			if r.Context().Err() != nil {
-				return // client gone; no response bytes
-			}
-			m.log.ErrorContext(r.Context(), "api: api key last-used update failed", "error", safeErrorName(err))
-			m.failure(w, r, "key last-used update failed")
-			return
-		}
-		identity := auth.Identity{Owner: account.String(), KeyID: key.String()}
-		next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), identity)))
-	})
-}
-
-// failure writes the safe internal error after logging a non-secret reason.
-func (m *authMapping) failure(w http.ResponseWriter, r *http.Request, reason string) {
-	m.log.ErrorContext(r.Context(), "api: authentication bootstrap failed", "reason", reason)
-	apierr.WriteError(w, r, apierr.New(http.StatusInternalServerError, apierr.CodeInternal, "internal server error"))
-}
 
 // admissionPlacer is scheduler's admission surface.
 type admissionPlacer interface {
@@ -220,6 +117,11 @@ func schedulerRequest(request api.AdmissionRequest) scheduler.AdmitRequest {
 		From:             request.From,
 		TypeExplicit:     request.TypeExplicit,
 		SnapshotsEnabled: request.SnapshotsEnabled,
+		Monitoring:       request.Monitoring,
+		CreatedByKeyID:   request.CreatedByKeyID,
+		HostedPorts:      request.HostedPorts,
+		Environment:      request.Environment,
+		Setup:            request.Setup,
 	}
 }
 
@@ -257,18 +159,24 @@ type commandTargets struct {
 // TargetLookup resolves one owner-scoped sandbox. Only db.ErrNotFound becomes
 // the handler's missing-target sentinel; other store errors stay internal.
 func (l commandTargets) TargetLookup(ctx context.Context, owner, sandboxID string) (api.CommandTarget, error) {
+	target, _, err := lookupTarget(ctx, l.store, owner, sandboxID)
+	return target, err
+}
+
+// lookupTarget is the read behind every target lookup, with the row it read.
+func lookupTarget(ctx context.Context, store commandTargetStore, owner, sandboxID string) (api.CommandTarget, db.Sandbox, error) {
 	ownerID, err := uuid.Parse(owner)
 	if err != nil || ownerID == uuid.Nil() {
-		return api.CommandTarget{}, errors.New("api: command owner is not an account id")
+		return api.CommandTarget{}, db.Sandbox{}, errors.New("api: command owner is not an account id")
 	}
-	row, err := l.store.Sandbox(ctx, ownerID, sandboxID)
+	row, err := store.Sandbox(ctx, ownerID, sandboxID)
 	if errors.Is(err, db.ErrNotFound) {
-		return api.CommandTarget{}, api.ErrCommandTargetNotFound
+		return api.CommandTarget{}, db.Sandbox{}, api.ErrCommandTargetNotFound
 	}
 	if err != nil {
-		return api.CommandTarget{}, err
+		return api.CommandTarget{}, db.Sandbox{}, err
 	}
-	return api.CommandTarget{NodeID: derefString(row.NodeID), State: api.SandboxState(row.State)}, nil
+	return api.CommandTarget{NodeID: derefString(row.NodeID), State: api.SandboxState(row.State)}, row, nil
 }
 
 // nodeInventoryStore is the inventory persistence the nodehub adapter uses.
@@ -312,6 +220,21 @@ func (w inventoryWriter) WriteNode(ctx context.Context, state nodegateway.NodeSt
 			// reservations it holds, so they are not subtracted twice.
 			DiskFreeGiB: state.Info.GetDiskFreeMib() / 1024,
 			SeenAt:      w.now().UTC(),
+			// Proto3 scalars: a node that predates them reports 0 and
+			// false, which read the same as no self-fence and eager.
+			SelfFenceSeconds: new(state.Info.GetSelfFenceSeconds()),
+			LazyRestore:      new(state.Info.GetLazyRestore()),
+			Features:         nodeFeatures(state.Info),
+			// The last DropChunks epoch the node completed (0 for a new data
+			// directory or a node without erase): the GC's epochs continue
+			// above it and its cache is brought up to date from it.
+			CacheEpoch: new(state.Info.GetCacheEpoch()),
+			// The key memory snapshots are sealed to; empty when the node
+			// has none (the columns then read NULL).
+			MemoryKeyPublic: state.Info.GetMemoryKeyPublic(),
+			MemoryKeyID:     state.Info.GetMemoryKeyId(),
+			// Only the erase decision of a node with the feature off.
+			MemorySnapshotBytes: state.Info.GetMemorySnapshotBytes(),
 		}); err != nil {
 			return inventoryWriteError("update", err)
 		}
@@ -325,6 +248,33 @@ func (w inventoryWriter) WriteNode(ctx context.Context, state nodegateway.NodeSt
 		return inventoryWriteError("touch", err)
 	}
 	return nil
+}
+
+// nodeFeatures lists the capabilities info reports, sorted.
+func nodeFeatures(info *nodev1.InfoResponse) []string {
+	features := []string{}
+	// In name order, so the list needs no sorting.
+	for _, f := range []struct {
+		name string
+		has  bool
+	}{
+		{db.FeatureAssign, info.GetAssign()},
+		{db.FeatureCommandOutput, info.GetCommandOutput()},
+		{db.FeatureDesktop, info.GetDesktop()},
+		{db.FeatureEnvironment, info.GetEnvironment()},
+		{db.FeatureErase, info.GetErase()},
+		{db.FeatureGuestCalls, info.GetGuestCalls()},
+		{db.FeatureHealth, info.GetHealth()},
+		{db.FeatureMemorySnapshots, info.GetMemorySnapshots()},
+		{db.FeaturePortStreams, info.GetPortStreams()},
+		{db.FeatureProcesses, info.GetProcesses()},
+		{db.FeatureRawPorts, info.GetRawPorts()},
+	} {
+		if f.has {
+			features = append(features, f.name)
+		}
+	}
+	return features
 }
 
 // inventoryWriteError classifies a store failure without wrapping it: the
@@ -357,6 +307,17 @@ func gatewayLifecycleDial(factory *nodegateway.ClientFactory) lifecycle.Dial {
 	}
 }
 
+// gatewayPoolDial adapts the factory to the warm pool's node client seam.
+func gatewayPoolDial(factory *nodegateway.ClientFactory) warmpool.Dial {
+	return func(nodeID string) (nodev1.NodeClient, io.Closer, error) {
+		client, err := factory.Dial(nodeID)
+		if err != nil {
+			return nil, nil, err
+		}
+		return client, client, nil
+	}
+}
+
 // gatewaySchedulerDial adapts the factory to scheduler's placement probe.
 func gatewaySchedulerDial(factory *nodegateway.ClientFactory) scheduler.Dial {
 	return func(nodeID string) (scheduler.NodeClient, io.Closer, error) {
@@ -368,6 +329,24 @@ func gatewaySchedulerDial(factory *nodegateway.ClientFactory) scheduler.Dial {
 	}
 }
 
+// gatewayEvictor implements scheduler.Evictor through the internal gateway:
+// it deletes the copy of an evicted sandbox on its node.
+type gatewayEvictor struct {
+	factory *nodegateway.ClientFactory
+}
+
+// DeleteVM dials nodeID through the gateway and deletes sandboxID's VM
+// (idempotent, as the node contract says).
+func (e gatewayEvictor) DeleteVM(ctx context.Context, nodeID, sandboxID string) error {
+	client, err := e.factory.Dial(nodeID)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	_, err = client.DeleteVM(ctx, &nodev1.DeleteVMRequest{SandboxId: sandboxID})
+	return err
+}
+
 // derefString returns the pointed-to string, or "" for nil.
 func derefString(s *string) string {
 	if s == nil {
@@ -377,8 +356,12 @@ func derefString(s *string) string {
 }
 
 // safeErrorName classifies an error for logs without echoing driver text,
-// which can carry SQL, a connection string or request material.
+// which can carry SQL, a connection string or request material. A failed
+// database start describes itself in safe facts only.
 func safeErrorName(err error) string {
+	if start, ok := errors.AsType[*db.StartError](err); ok {
+		return start.Reason()
+	}
 	switch {
 	case errors.Is(err, context.Canceled):
 		return "canceled"

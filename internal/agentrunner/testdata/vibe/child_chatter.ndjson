@@ -1,0 +1,3 @@
+# hand-written: a finished turn whose descendant keeps writing to the inherited standard output.
+#child-chatter
+{"id":"assistant-ch","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Done"}],"outcome":{"type":"committed"}}

@@ -28,6 +28,11 @@ import (
 // release protocol without namespaces, mounts or credential changes.
 const jailerFakeModeEnv = "BBRAFT_JAILER_FAKE_HELPER"
 
+// jailerRaceEnv ends a re-executed test binary at once. A program built with
+// -race sleeps for a second when it exits. Its races are still reported and
+// still change its exit code.
+const jailerRaceEnv = "GORACE=atexit_sleep_ms=0"
+
 // Fake helper behaviours after the release byte.
 const (
 	jailerModeExec       = "exec"        // exec the staged binary (success)
@@ -431,7 +436,7 @@ func (e *jailerEnv) open(t *testing.T) *Manager {
 	m.hooks = managerHooks{
 		stage: e.stages.hook,
 		command: func(cmd *exec.Cmd) {
-			cmd.Env = []string{jailerFakeModeEnv + "=" + e.mode}
+			cmd.Env = []string{jailerFakeModeEnv + "=" + e.mode, jailerRaceEnv}
 			// No namespaces (unprivileged) and no CLONE_INTO_CGROUP into the
 			// fake group; keep the clone pidfd unless a test forces the
 			// pidfd_open path.

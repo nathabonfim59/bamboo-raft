@@ -5,6 +5,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/node/jailer"
+	nodenet "github.com/nathabonfim59/bamboo-raft/internal/node/net"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/qemu"
 )
 
@@ -32,6 +34,11 @@ func jailKVMDirectRendered() map[string]string {
 		"-node.jail-qemu-binary": "/usr/bin/qemu-system-x86_64", "-node.jail-tool-binary": "/usr/bin/qemu-img",
 		"-node.jail-firmware":     "/usr/share/seabios/bios-256k.bin,/usr/share/qemu/linuxboot_dma.bin",
 		"-node.jail-io-write-bps": "104857600", "-node.jail-io-device": "8:0",
+		"-node.raw-port-range": "30020-30030", "-node.port-streams-per-vm": "64", "-node.port-streams": "512",
+		"-node.port-mark": "0x7171", "-node.health-interval": "1s",
+		"-node.self-fence-seconds": "0", "-node.read-order-window": "45s", "-node.lazy-fetch-parallel": "3",
+		"-node.lazy-fetch-timeout": "90s", "-node.lazy-reconnect-seconds": "7",
+		"-node.output-journal-max": "2147483648", "-node.output-journal-max-per-sandbox": "0",
 	}
 }
 
@@ -56,7 +63,8 @@ func TestJailKVMDirectPlan(t *testing.T) {
 	if n.Bridge != "bbraft0" || n.Prefix != netip.MustParsePrefix("10.42.0.0/16") || n.Gateway != netip.MustParseAddr("10.42.0.1") ||
 		!slices.Equal(n.Resolvers, []netip.Addr{netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("9.9.9.9")}) ||
 		n.IngressAddr != netip.MustParseAddr("203.0.113.1") || n.IngressIface != "up0" || n.SSHPorts.Min != 30000 || n.SSHPorts.Max != 30010 ||
-		n.StateDir != "/var/lib/bbraft-kt-a1/net" || len(n.Management) != 0 {
+		n.StateDir != "/var/lib/bbraft-kt-a1/net" || len(n.Management) != 0 ||
+		n.RawPorts.Min != 30020 || n.RawPorts.Max != 30030 || n.PortMark != 0x7171 {
 		t.Fatalf("network %+v", n)
 	}
 	if got.UIDs != (jailer.UIDRange{Min: 900000, Max: 900999}) || got.Cgroup != "/sys/fs/cgroup/system.slice/bbraft-kt-a1.service/vms" ||
@@ -99,6 +107,20 @@ func TestJailKVMDirectPlan(t *testing.T) {
 		"bad io rate":             with("-node.jail-io-write-bps", "fast"),
 		"bad boot timeout":        with("-node.boot-timeout", "soon"),
 		"bad nested":              with("-node.cpu-nested", "sometimes"),
+		"zero port mark":          with("-node.port-mark", "0"),
+		"no port mark":            with("-node.port-mark", "\x00drop"),
+		"raw overlaps ssh":        with("-node.raw-port-range", "30005-30020"),
+		"bad raw range":           with("-node.raw-port-range", "30030-30020"),
+		"streams below per-vm":    with("-node.port-streams", "32"),
+		"no per-vm streams":       with("-node.port-streams-per-vm", "\x00drop"),
+		"bad health interval":     with("-node.health-interval", "often"),
+		"self-fence on":           with("-node.self-fence-seconds", "60"),
+		"no lazy parallel":        with("-node.lazy-fetch-parallel", "0"),
+		"bad lazy timeout":        with("-node.lazy-fetch-timeout", "soon"),
+		"negative order window":   with("-node.read-order-window", "-1s"),
+		"no lazy reconnect":       with("-node.lazy-reconnect-seconds", "\x00drop"),
+		"no journal max":          with("-node.output-journal-max", "\x00drop"),
+		"no journal share":        with("-node.output-journal-max-per-sandbox", "\x00drop"),
 		"socket outside data dir": {Flags: cfg.Flags, Socket: "/tmp/direct.sock"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -107,8 +129,63 @@ func TestJailKVMDirectPlan(t *testing.T) {
 			}
 		})
 	}
+	if got.PortStreamsPerVM != 64 || got.PortStreams != 512 || got.HealthInterval != time.Second {
+		t.Errorf("phase 3 limits %d/%d, health interval %v", got.PortStreamsPerVM, got.PortStreams, got.HealthInterval)
+	}
+	if got.LazyFetchParallel != 3 || got.LazyFetchTimeout != 90*time.Second || got.ReadOrderWindow != 45*time.Second || got.LazyReconnectSeconds != 7 {
+		t.Errorf("lazy settings %+v", got)
+	}
+	if got.OutputJournalMax != 2<<30 || got.OutputJournalMaxPerSandbox != 0 {
+		t.Errorf("journal bounds %d and %d, want the rendered 2 GiB and 0", got.OutputJournalMax, got.OutputJournalMaxPerSandbox)
+	}
+	noRaw := with("-node.raw-port-range", "\x00drop")
+	if s, err := jailKVMDirectPlan(noRaw, facts); err != nil || s.Network.RawPorts != (nodenet.PortRange{}) {
+		t.Errorf("no raw pool: %+v, %v", s.Network.RawPorts, err)
+	}
 	if _, err := jailKVMDirectPlan(cfg, jailKVMHostFacts{VCPUs: 8, MemoryMiB: 1024, DiskGiB: 100}); err == nil {
 		t.Error("a memory reserve that leaves nothing was accepted")
+	}
+}
+
+// TestJailKVMDirectPlanOutputJournal: the Direct helper gives its node the
+// rendered journal bounds, keeps a per-sandbox 0 (a quarter, as bbraft-node
+// reads it), and refuses every value bbraft-node refuses.
+func TestJailKVMDirectPlanOutputJournal(t *testing.T) {
+	facts := jailKVMHostFacts{VCPUs: 8, MemoryMiB: 16384, DiskGiB: 100}
+	plan := func(total, each string) (jailKVMDirectSettings, error) {
+		flags := jailKVMDirectRendered()
+		flags["-node.output-journal-max"], flags["-node.output-journal-max-per-sandbox"] = total, each
+		return jailKVMDirectPlan(jailKVMDirectConfig{Flags: flags, Socket: "/var/lib/bbraft-kt-a1/direct.sock"}, facts)
+	}
+	for _, ok := range []struct {
+		total, each string
+		max, share  uint64
+	}{
+		{"4294967296", "0", 4 << 30, 0}, // the role's defaults
+		{"524288", "0", 512 << 10, 0},   // the smallest total with a quarter share
+		{"2097152", "2097152", 2 << 20, 2 << 20},
+		{"1152921504606846976", "131072", 1 << 60, 128 << 10}, // the largest total, the smallest share
+	} {
+		got, err := plan(ok.total, ok.each)
+		if err != nil || got.OutputJournalMax != ok.max || got.OutputJournalMaxPerSandbox != ok.share {
+			t.Errorf("%s/%s: %d and %d, %v; want %d and %d", ok.total, ok.each,
+				got.OutputJournalMax, got.OutputJournalMaxPerSandbox, err, ok.max, ok.share)
+		}
+	}
+	for name, bad := range map[string][2]string{
+		"zero total":            {"0", "0"},
+		"quarter too small":     {"524287", "0"},
+		"share too small":       {"4294967296", "131071"},
+		"share above the total": {"1048576", "1048577"},
+		"total too large":       {"1152921504606846977", "0"},
+		"total overflows":       {"18446744073709551616", "0"},
+		"negative total":        {"-1", "0"},
+		"empty share":           {"4294967296", ""},
+		"text share":            {"4294967296", "quarter"},
+	} {
+		if got, err := plan(bad[0], bad[1]); err == nil {
+			t.Errorf("%s (%q, %q) accepted as %d and %d", name, bad[0], bad[1], got.OutputJournalMax, got.OutputJournalMaxPerSandbox)
+		}
 	}
 }
 
@@ -167,5 +244,64 @@ func TestJailKVMReadDirectConfig(t *testing.T) {
 	}
 	if _, err := jailKVMReadDirectConfig(write(t, good, 0o600), uid+1); err == nil {
 		t.Error("a config owned by another uid was accepted")
+	}
+}
+
+// TestJailKVMDirectFlagsCoverTemplate: every flag the role's unit template
+// renders is known to the Direct helper, so a new node flag fails here and
+// not minutes into a KVM run.
+func TestJailKVMDirectFlagsCoverTemplate(t *testing.T) {
+	raw, err := os.ReadFile("../../infra/ansible/roles/bbraft_node/templates/bbraft-node.service.j2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rendered only for settings the harness never uses; the plan refuses them
+	// (a flag without a mapping is an error). The AI proxy forward is rendered
+	// only when bbraft_node_aiproxy_forward is set, which the harness never does.
+	refused := []string{"-server.tls", "-server.tls-ca-file", "-server.tls-server-name", "-node.cpu-features",
+		"-node.aiproxy-forward", "-node.aiproxy-port", "-node.aiproxy-server-name", "-node.aiproxy-ca-file",
+		"-node.aiproxy-max-conns", "-node.aiproxy-max-conns-per-source", "-node.aiproxy-idle-timeout",
+		"-node.aiproxy-dial-timeout"}
+	table := jailKVMDirectFlags()
+	seen := 0
+	for _, m := range regexp.MustCompile(`(?m)^    (?:\{\{ \(')?(-(?:node|server)\.[a-z0-9-]+)`).FindAllStringSubmatch(string(raw), -1) {
+		names := []string{m[1]}
+		if m[1] == "-node.jail-io-" { // the template's loop over the rates
+			names = []string{"-node.jail-io-read-bps", "-node.jail-io-write-bps", "-node.jail-io-read-iops", "-node.jail-io-write-iops"}
+		}
+		for _, name := range names {
+			seen++
+			if _, ok := table[name]; !ok && !slices.Contains(refused, name) {
+				t.Errorf("the role renders %s, which has no Direct mapping", name)
+			}
+		}
+	}
+	if seen < len(table) {
+		t.Errorf("found %d flags in the template, the table has %d", seen, len(table))
+	}
+}
+
+// TestJailKVMDirectPlanMemory: the memory snapshot budget flag is optional
+// and maps to Config.MemorySnapshotsMax; zero, a sign or a non-number is
+// refused.
+func TestJailKVMDirectPlanMemory(t *testing.T) {
+	facts := jailKVMHostFacts{VCPUs: 8, MemoryMiB: 16384, DiskGiB: 100}
+	plan := func(v string) (jailKVMDirectSettings, error) {
+		f := jailKVMDirectRendered()
+		if v != "\x00drop" {
+			f["-node.memory-snapshots-max"] = v
+		}
+		return jailKVMDirectPlan(jailKVMDirectConfig{Flags: f, Socket: "/var/lib/bbraft-kt-a1/direct.sock"}, facts)
+	}
+	if got, err := plan("\x00drop"); err != nil || got.MemorySnapshotsMax != 0 {
+		t.Errorf("without the flag: %d, %v; want 0, nil", got.MemorySnapshotsMax, err)
+	}
+	if got, err := plan("68719476736"); err != nil || got.MemorySnapshotsMax != 68719476736 {
+		t.Errorf("with the flag: %d, %v; want 68719476736", got.MemorySnapshotsMax, err)
+	}
+	for _, bad := range []string{"0", "-1", "64GiB", "", "9223372036854775808"} {
+		if _, err := plan(bad); err == nil {
+			t.Errorf("-node.memory-snapshots-max %q accepted", bad)
+		}
 	}
 }

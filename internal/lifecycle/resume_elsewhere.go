@@ -4,8 +4,9 @@ package lifecycle
 // a new node with no local disk; this job restores the chain's last completed
 // generation there with CreateVM from_manifest. CreateVM is idempotent per
 // sandbox id on a node, so a redelivery after a lost lease gets the same VM
-// back and never boots a second one. After READY the disk is local on the new
-// node (FinalizeSandboxResume records it with the hydrated event) and the old
+// back and never boots a second one. After READY the disk lives on the new
+// node (FinalizeSandboxResume records it, with the hydrated event when the VM
+// is hydrated at READY; the hydration watcher finishes a lazy restore) and the old
 // node's copy is deleted, or left to VM reconciliation as an open eviction
 // when that node is away.
 //
@@ -26,29 +27,34 @@ import (
 )
 
 // resumeElsewhere runs one attempt of a cross-node resume. The caller holds
-// the guard and has reread the row: provisioning at the payload's generation,
+// the guard and has reread the row: starting at the payload's generation,
 // on the payload's node.
 func (w *Worker) resumeElsewhere(ctx context.Context, job db.Job, lease *Lease, guard *db.SandboxGuard, opCtx context.Context, sbx db.Sandbox, p db.ResumePayload) error {
-	env, err := w.store.DecryptSandboxEnvForNode(ctx, sbx.OwnerID, sbx.ID)
-	if err != nil {
-		if errors.Is(err, db.ErrNotFound) {
-			return nil // deleted between the reads
-		}
-		return retry("env unavailable", w.backoff(job.Attempts))
-	}
 	client, closer, err := w.dial(p.NodeID)
 	if err != nil {
 		return retry("node gateway unavailable", w.backoff(job.Attempts))
 	}
 	defer closer.Close()
+	boot, err := w.bootOptions(opCtx, client, sbx)
+	if done, err := w.bootOptionsFailed(ctx, job, lease, guard, err); done {
+		return err
+	}
+	if err != nil {
+		return w.terminateResumeElsewhere(ctx, job, lease, guard, opCtx, sbx, p, err)
+	}
 
+	prefetch := w.restorePrefetch(opCtx, sbx.OwnerID, sbx.ID, p.FromManifest, job.SourceGenerationID)
+	machineID, hostname := vmIdentity(sbx)
 	bootCtx, bootCancel := context.WithTimeout(opCtx, w.bootTimeout)
-	vm, err := client.CreateVM(bootCtx, &nodev1.CreateVMRequest{
+	vm, err := w.createVMPrefetch(bootCtx, client, &nodev1.CreateVMRequest{
 		SandboxId:    sbx.ID,
 		Resources:    resourcesOf(sbx.Desired),
-		Env:          env,
+		Env:          boot.env,
+		HoldIngress:  boot.feature,
 		FromManifest: p.FromManifest,
-	})
+		MachineId:    machineID,
+		Hostname:     hostname,
+	}, prefetch)
 	bootCancel()
 	if guard.Err() != nil {
 		// The RPC outcome is unproven; redelivery's idempotent CreateVM
@@ -66,7 +72,7 @@ func (w *Worker) resumeElsewhere(ctx context.Context, job db.Job, lease *Lease, 
 		// not ready) copy on this node would come back forever. The node
 		// holds nothing the object store does not, so delete it and let the
 		// next attempt restore again.
-		if err := w.deleteVMUnderGuard(opCtx, guard, sbx); err != nil {
+		if err := w.deleteRestoreCopy(opCtx, guard, sbx); err != nil {
 			return retry(classify(err), w.backoff(job.Attempts))
 		}
 		if job.Attempts < job.MaxAttempts {
@@ -76,7 +82,16 @@ func (w *Worker) resumeElsewhere(ctx context.Context, job db.Job, lease *Lease, 
 			status.Error(codes.Internal, "CreateVM returned a non-ready VM"))
 	}
 
-	finalized, err := w.finalizeResumeReady(ctx, job, guard, opCtx, p)
+	sbx, scrubbed, going, err := w.startResumed(ctx, opCtx, p, environmentBoot{
+		job: job, lease: lease, guard: guard, client: client, sbx: sbx, vm: vm, feature: boot.feature,
+	})
+	if !going {
+		return err
+	}
+	if err != nil {
+		return w.terminateResumeElsewhere(ctx, job, lease, guard, opCtx, sbx, p, err)
+	}
+	finalized, err := w.finalizeResumeReady(ctx, job, guard, opCtx, p, vm, scrubbed)
 	if err != nil || !finalized {
 		return err
 	}
@@ -130,7 +145,7 @@ func (w *Worker) moveResume(ctx context.Context, job db.Job, lease *Lease, guard
 			w.log.Warn("node object store mark failed", "node", p.NodeID, "reason", classify(err))
 		}
 	}
-	if err := w.deleteVMUnderGuard(opCtx, guard, sbx); err != nil {
+	if err := w.deleteRestoreCopy(opCtx, guard, sbx); err != nil {
 		return retry(classify(err), w.backoff(job.Attempts))
 	}
 	if guard.Err() != nil || opCtx.Err() != nil {
@@ -150,11 +165,17 @@ func (w *Worker) moveResume(ctx context.Context, job db.Job, lease *Lease, guard
 	if p.EvictNode != "" {
 		exclude = append(exclude, p.EvictNode)
 	}
+	needs, err := w.store.SandboxNeedsEnvironment(ctx, sbx.OwnerID, sbx.ID)
+	if err != nil {
+		return retry("environment of the sandbox unavailable", w.backoff(job.Attempts))
+	}
 	cands, err := w.placer.Place(opCtx, scheduler.PlaceRequest{
 		Reserve:         sbx.Reserved,
 		Image:           p.Image,
 		Exclude:         exclude,
 		NeedObjectStore: true,
+		NeedEnvironment: needs,
+		Manifest:        p.FromManifest,
 	})
 	switch {
 	case errors.Is(err, scheduler.ErrNoCapacity), errors.Is(err, scheduler.ErrNoNode):
@@ -197,12 +218,13 @@ func (w *Worker) moveResume(ctx context.Context, job db.Job, lease *Lease, guard
 // archived with no local disk and every reservation released, so the next
 // resume restores the chain again. The reason is the manifest restore's
 // fixed classification of cause (bootFailureReason): snapshot_not_found,
-// restore_rejected, no_ready_machine, out_of_capacity or boot_failed.
+// restore_rejected, no_ready_machine, out_of_capacity or boot_failed, or the
+// reason of an [environmentError].
 func (w *Worker) terminateResumeElsewhere(ctx context.Context, job db.Job, lease *Lease, guard *db.SandboxGuard, opCtx context.Context, sbx db.Sandbox, p db.ResumePayload, cause error) error {
 	restore := sbx
 	restore.FromManifestKey = p.FromManifest // classify as a manifest restore
 	reason := bootFailureReason(restore, cause)
-	if err := w.deleteVMUnderGuard(opCtx, guard, sbx); err != nil {
+	if err := w.deleteRestoreCopy(opCtx, guard, sbx); err != nil {
 		return retry(classify(err), w.backoff(job.Attempts))
 	}
 	if guard.Err() != nil || opCtx.Err() != nil {

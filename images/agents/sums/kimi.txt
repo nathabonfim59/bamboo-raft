@@ -1,0 +1,2 @@
+305eaf72f5b5a604b4ee47f7b8e447d82c8197cccf5c2313545bbf9843322bd9  kimi-code-linux-x64-2.10.1.tar.gz
+9968acc41115f0c14eec136695a19ede46766dcb9cfd29f89e461bdfe5181b9a  kimi-code-linux-arm64-2.10.1.tar.gz

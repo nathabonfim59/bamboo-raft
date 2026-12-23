@@ -68,6 +68,8 @@ type fakeStore struct {
 	sweeping bool
 	purged   [][]string
 	recovers int
+
+	proof proofRecords // the round records (gc_proof_test.go)
 }
 
 func (f *fakeStore) GCLiveGenerations(context.Context, time.Time) ([]db.GCLiveGeneration, error) {
@@ -290,7 +292,8 @@ func TestRoundSweepsOnlyWhatIsUnreferencedAndOld(t *testing.T) {
 			t.Errorf("%s was deleted", name)
 		}
 	}
-	want := gc.Summary{ManifestsMarked: 1, ChunksMarked: 1, ChunksKept: 2, ChunksDeleted: 1, BytesFreed: int64(len("orphan")), Batches: 1}
+	want := gc.Summary{ManifestsMarked: 1, ChunksMarked: 1, ChunksKept: 2, ChunksDeleted: 1, BytesFreed: int64(len("orphan")), Batches: 1,
+		RoundID: 1, Epochs: 1, LastEpoch: 1}
 	if sum != want {
 		t.Errorf("summary = %+v, want %+v", sum, want)
 	}
@@ -390,7 +393,7 @@ func TestFenceOrder(t *testing.T) {
 	want := []string{
 		"live",                                                        // the mark
 		"begin", "pending", "live", "purge", "delete manifest", "end", // the manifest batch
-		"begin", "pending", "live", "delete chunk", "end", // the chunk batch
+		"begin", "pending", "live", "epoch", "delete chunk", "end", // the chunk batch: hashes before deletes
 	}
 	if got := e.log.all(); !slices.Equal(got, want) {
 		t.Fatalf("events:\n got %v\nwant %v", got, want)

@@ -1,0 +1,11 @@
+# hand-written from the documented stream-json format; M0 replaces it with a recording.
+# A steer is read between two messages and NOT echoed: a message starting after it proves
+# nothing, so it is unacted.
+#wait-user
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_n1","model":"claude-test-1","role":"assistant"}},"session_id":"sess-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Step one"}},"session_id":"sess-1","parent_tool_use_id":null}
+#wait-user
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_n2","model":"claude-test-1","role":"assistant"}},"session_id":"sess-1","parent_tool_use_id":null}
+{"type":"assistant","message":{"id":"msg_n2","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"Step two"}]},"parent_tool_use_id":null,"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Step two","session_id":"sess-1","modelUsage":{"claude-test-1":{"inputTokens":3,"outputTokens":1}}}

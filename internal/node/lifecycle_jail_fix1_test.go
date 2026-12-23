@@ -56,7 +56,7 @@ func jailStrictArgv() []string {
 func TestJailedArgvIdentityIsTheCompleteGrammar(t *testing.T) {
 	meta := storage.VMMeta{SandboxID: jailStrictID}
 	const binary = "/usr/bin/qemu-system-x86_64"
-	if err := jailedArgvIdentity(jailStrictArgv(), meta, binary); err != nil {
+	if err := jailedArgvIdentity(jailStrictArgv(), meta, binary, false); err != nil {
 		t.Fatalf("valid literal jailed argv refused: %v", err)
 	}
 	replace := func(old, new string) func([]string) []string {
@@ -91,7 +91,7 @@ func TestJailedArgvIdentityIsTheCompleteGrammar(t *testing.T) {
 		"positional argument":       appendArgs("/etc/shadow"),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := jailedArgvIdentity(mutate(jailStrictArgv()), meta, binary); err == nil {
+			if err := jailedArgvIdentity(mutate(jailStrictArgv()), meta, binary, false); err == nil {
 				t.Fatal("unsafe or incomplete jailed argv accepted")
 			}
 		})
@@ -136,7 +136,7 @@ func TestJailedLegacyRecoveryRefusesUnknownExecutable(t *testing.T) {
 	var helperAlive func() bool
 	jailNewFails(t, newFakeJail(t), id, func(t *testing.T, dataDir, imageDir string) {
 		jailPrepare(t, dataDir, imageDir, id, func(s *storage.Store) {
-			if err := s.WriteLaunchIntent(id); err != nil {
+			if err := s.WriteLaunchIntent(id, ""); err != nil {
 				t.Fatal(err)
 			}
 			host := qemu.HostCPU{Vendor: "GenuineIntel"}
@@ -161,7 +161,7 @@ func TestJailedLegacyRecoveryKnownDead(t *testing.T) {
 	j := newJailedHarness(t, jailedOptions{
 		prepare: func(t *testing.T, dataDir, imageDir string) {
 			jailPrepare(t, dataDir, imageDir, id, func(s *storage.Store) {
-				if err := s.WriteLaunchIntent(id); err != nil {
+				if err := s.WriteLaunchIntent(id, ""); err != nil {
 					t.Fatal(err)
 				}
 			})
@@ -179,7 +179,7 @@ func TestJailedLegacyRecoveryKnownDead(t *testing.T) {
 func TestJailedAdoptedFailurePersistsJailReleaseError(t *testing.T) {
 	f := newJailFixture(t)
 	attempt := uuid.NewV7().String()
-	if err := f.m.store.WriteJailedLaunchIntent(t.Context(), jailTestID, attempt, strings.Repeat("ab", 32)); err != nil {
+	if err := f.m.store.WriteJailedLaunchIntent(t.Context(), jailTestID, attempt, strings.Repeat("ab", 32), ""); err != nil {
 		t.Fatal(err)
 	}
 	meta, err := f.m.store.ReadVM(jailTestID)

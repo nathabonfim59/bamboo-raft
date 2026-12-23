@@ -117,8 +117,38 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 	b.WriteString("\n\tchain input {\n")
 	b.WriteString("\t\ttype filter hook input priority filter; policy accept;\n")
 	b.WriteString("\t\t# Nothing a guest sends may reach a service on the node itself.\n")
+	if cfg.PortMark != 0 {
+		// The mark is rendered as 0x%08x: the fixed-width hex form is
+		// unambiguous next to addresses and keeps the golden deterministic.
+		b.WriteString("\t\t# ...except the replies and errors of connections the node\n")
+		b.WriteString("\t\t# itself opened: DialGuest marks its socket (SO_MARK) and the\n")
+		b.WriteString("\t\t# output chain copies the mark into conntrack. Related packets\n")
+		b.WriteString("\t\t# (a guest firewall's ICMP unreachable answers one) carry the\n")
+		b.WriteString("\t\t# connection's mark, so a refused port fails fast instead of\n")
+		b.WriteString("\t\t# timing out. A guest still cannot open anything toward the\n")
+		b.WriteString("\t\t# node.\n")
+		fmt.Fprintf(b, "\t\tiifname \"%s\" ip saddr @vm_addrs ct state established,related ct mark 0x%08x accept\n",
+			cfg.Bridge, cfg.PortMark)
+	}
+	if cfg.ForwardPort != 0 {
+		b.WriteString("\t\t# The AI proxy relay: a guest address may open one TCP port on the\n")
+		b.WriteString("\t\t# gateway address, and nothing else of the host.\n")
+		fmt.Fprintf(b, "\t\tiifname \"%s\" ip saddr @vm_addrs ip daddr %s tcp dport %d accept\n",
+			cfg.Bridge, cfg.Gateway, cfg.ForwardPort)
+	}
 	fmt.Fprintf(b, "\t\tiifname \"%s\" drop\n", cfg.Bridge)
 	b.WriteString("\t}\n\n")
+
+	if cfg.PortMark != 0 {
+		b.WriteString("\tchain output {\n")
+		b.WriteString("\t\ttype filter hook output priority filter; policy accept;\n")
+		b.WriteString("\t\t# Node-originated connections to a guest (DialGuest) carry\n")
+		b.WriteString("\t\t# SO_MARK; conntrack remembers it so the input chain can tell\n")
+		b.WriteString("\t\t# their replies apart from anything a guest starts.\n")
+		fmt.Fprintf(b, "\t\toifname \"%s\" ip daddr @vm_addrs meta mark 0x%08x ct mark set 0x%08x\n",
+			cfg.Bridge, cfg.PortMark, cfg.PortMark)
+		b.WriteString("\t}\n\n")
+	}
 
 	b.WriteString("\tchain forward {\n")
 	b.WriteString("\t\ttype filter hook forward priority filter; policy accept;\n")
@@ -132,12 +162,19 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 	b.WriteString("\t\t# it and bypass the ingress interface binding below.\n")
 	fmt.Fprintf(b, "\t\toifname \"%s\" iifname != \"%s\" ct state established,related ct status and dnat != dnat accept\n", cfg.Bridge, cfg.Bridge)
 	for _, a := range allocs {
-		if a.SSHPort == 0 {
+		if !a.sshOpen() {
 			continue
 		}
 		fmt.Fprintf(b, "\t\toifname \"%s\" %s ip daddr %s tcp dport 22 ct status dnat "+
 			"ct original ip daddr %s ct original proto-dst %d accept\n",
 			cfg.Bridge, ingressMatch(cfg), a.GuestIP, cfg.IngressAddr, a.SSHPort)
+	}
+	for _, a := range allocs {
+		for _, p := range a.Published {
+			fmt.Fprintf(b, "\t\toifname \"%s\" %s ip daddr %s %s dport %d ct status dnat "+
+				"ct original ip daddr %s ct original proto-dst %d accept\n",
+				cfg.Bridge, ingressMatch(cfg), a.GuestIP, p.Protocol, p.GuestPort, cfg.IngressAddr, p.HostPort)
+		}
 	}
 	fmt.Fprintf(b, "\t\toifname \"%s\" drop\n", cfg.Bridge)
 
@@ -156,12 +193,19 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 		replyMatch += fmt.Sprintf(" oifname %q", cfg.IngressIface)
 	}
 	for _, a := range allocs {
-		if a.SSHPort == 0 {
+		if !a.sshOpen() {
 			continue
 		}
 		fmt.Fprintf(b, "\t\t%s ip saddr %s tcp sport 22 ct state established ct status dnat "+
 			"ct original ip daddr %s ct original proto-dst %d accept\n",
 			replyMatch, a.GuestIP, cfg.IngressAddr, a.SSHPort)
+	}
+	for _, a := range allocs {
+		for _, p := range a.Published {
+			fmt.Fprintf(b, "\t\t%s ip saddr %s %s sport %d ct state established ct status dnat "+
+				"ct original ip daddr %s ct original proto-dst %d accept\n",
+				replyMatch, a.GuestIP, p.Protocol, p.GuestPort, cfg.IngressAddr, p.HostPort)
+		}
 	}
 	b.WriteString("\t\t# No guest-to-guest path, whether spoofed or routed.\n")
 	fmt.Fprintf(b, "\t\tiifname \"%s\" ip daddr @vm_addrs drop\n", cfg.Bridge)
@@ -183,11 +227,17 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 		b.WriteString("\t\t# When an ingress interface is configured, only frames arriving on\n")
 		b.WriteString("\t\t# it are DNATed, even if their destination address matches.\n")
 		for _, a := range allocs {
-			if a.SSHPort == 0 {
+			if !a.sshOpen() {
 				continue
 			}
 			fmt.Fprintf(b, "\t\t%s ip daddr %s tcp dport %d dnat ip to %s:22\n",
 				ingressMatch(cfg), cfg.IngressAddr, a.SSHPort, a.GuestIP)
+		}
+		for _, a := range allocs {
+			for _, p := range a.Published {
+				fmt.Fprintf(b, "\t\t%s ip daddr %s %s dport %d dnat ip to %s:%d\n",
+					ingressMatch(cfg), cfg.IngressAddr, p.Protocol, p.HostPort, a.GuestIP, p.GuestPort)
+			}
 		}
 		b.WriteString("\t}\n")
 	}
@@ -198,6 +248,10 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 	b.WriteString("\t}\n")
 	b.WriteString("}\n")
 }
+
+// sshOpen reports whether the ruleset carries the three SSH ingress rules of
+// a: it has an SSH port and its ingress is not held.
+func (a Allocation) sshOpen() bool { return a.SSHPort != 0 && !a.IngressHeld }
 
 // ingressMatch is the source-interface selector for SSH ingress DNAT and its
 // exact forward accept. A configured IngressIface restricts ingress to that

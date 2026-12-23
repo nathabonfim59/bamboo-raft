@@ -1,0 +1,6 @@
+# hand-written from the documented stream-json format; M0 replaces it with a recording.
+# A session id that looks like a flag is not taken as the session.
+#wait-user
+{"type":"system","subtype":"init","session_id":"--evil-flag","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"assistant","message":{"id":"msg_bs","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"Hi"}]},"parent_tool_use_id":null,"session_id":"--evil-flag"}
+{"type":"result","subtype":"success","is_error":false,"result":"Hi","session_id":"--evil-flag","num_turns":1,"modelUsage":{"claude-test-1":{"inputTokens":10,"outputTokens":5}}}

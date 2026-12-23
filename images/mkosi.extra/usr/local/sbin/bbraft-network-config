@@ -14,16 +14,28 @@
 # the kernel did and keeps them instead of running a DHCP client for a server
 # the node never chose.
 #
+# After a memory resume the guest has a new address while /proc/cmdline still
+# names the old one. The agent then writes the new address, in the same ip=
+# form, to /run/bbraft/network-ip and runs this script again; that file wins
+# over /proc/cmdline whenever it exists, so a later networkd restart keeps the
+# new address. /run is a tmpfs: a reboot drops the file and the boot's own
+# command line applies again.
+#
 # The parser is strict and shell-only: kernel data is never evaluated, never
 # passed through sh -c and never globbed, and malformed input fails closed by
 # configuring no address, DHCP or RA at all rather than guessing a network.
 #
 # Test-only overrides (never set in production): BBRAFT_CMDLINE_FILE,
-# BBRAFT_NETWORK_DIR.
+# BBRAFT_NETWORK_DIR, BBRAFT_NETWORK_IP_FILE.
 set -eu
 umask 022
 
 cmdline_file=${BBRAFT_CMDLINE_FILE:-/proc/cmdline}
+ip_file=${BBRAFT_NETWORK_IP_FILE:-/run/bbraft/network-ip}
+# The agent's address file, when present, replaces the kernel command line.
+if [ -e "$ip_file" ]; then
+	cmdline_file=$ip_file
+fi
 network_dir=${BBRAFT_NETWORK_DIR:-/run/systemd/network}
 unit_name=10-bbraft-static.network
 

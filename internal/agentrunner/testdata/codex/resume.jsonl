@@ -1,0 +1,10 @@
+# hand-written: a new process resumes the thread of codex__run-stdout (thread/resume, id 2) and answers one turn.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"01a2828f-922c-7c63-b772-523c37304d1c","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_h2","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"01a2828f-922c-7c63-b772-523c37304d1c","turn":{"id":"turn_h2","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_h2","clientId":null,"content":[{"type":"text","text":"second","text_elements":[]}]},"threadId":"01a2828f-922c-7c63-b772-523c37304d1c","turnId":"turn_h2"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_h2","text":""},"threadId":"01a2828f-922c-7c63-b772-523c37304d1c","turnId":"turn_h2"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"01a2828f-922c-7c63-b772-523c37304d1c","turnId":"turn_h2","itemId":"msg_h2","delta":"Resumed"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_h2","text":"Resumed"},"threadId":"01a2828f-922c-7c63-b772-523c37304d1c","turnId":"turn_h2"}}
+{"method":"turn/completed","params":{"threadId":"01a2828f-922c-7c63-b772-523c37304d1c","turn":{"id":"turn_h2","items":[],"status":"completed","error":null}}}

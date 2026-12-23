@@ -59,6 +59,17 @@
     group: "{{ bbraft_node_image_group }}"
     mode: "{{ bbraft_node_image_mode }}"
 
+# Memory snapshots (Phase 5): the node keeps them under <data>/memory. Private
+# to the supervisor like the data root itself; only with a budget above 0.
+- name: Create the private memory snapshot directory
+  ansible.builtin.file:
+    path: "{{ bbraft_node_memory_dir }}"
+    state: directory
+    owner: "{{ bbraft_node_data_owner }}"
+    group: "{{ bbraft_node_data_group }}"
+    mode: "{{ bbraft_node_memory_mode }}"
+  when: bbraft_node_memory_snapshots_max_int | int > 0
+
 - name: Install the binary, token, images and systemd/udev files
   ansible.builtin.import_tasks: files.yml
 

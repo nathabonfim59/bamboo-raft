@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
+	"github.com/nathabonfim59/bamboo-raft/internal/authz"
 	"github.com/nathabonfim59/bamboo-raft/internal/version"
 )
 
@@ -73,7 +74,7 @@ type ExtensionHandlers struct {
 
 // RegisterExtensions adds the extension routes to mux. A nil handler leaves
 // its route unregistered, matching [Register].
-func RegisterExtensions(mux *http.ServeMux, handlers ExtensionHandlers) {
+func RegisterExtensions(mux authz.Mux, handlers ExtensionHandlers) {
 	if handlers.Info != nil {
 		mux.HandleFunc("GET "+PathInfo, handlers.Info)
 	}

@@ -14,7 +14,10 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
@@ -124,7 +127,7 @@ func (h *Hub) accept(ctx context.Context, c net.Conn) error {
 	}
 	c.SetDeadline(time.Time{})
 
-	tc := track(c)
+	tc := track(c, nil)
 	var dialed atomic.Bool
 	cc, err := grpc.NewClient("passthrough:///"+hello.NodeID,
 		grpc.WithTransportCredentials(insecure.NewCredentials()), // the conn itself carries TLS when configured
@@ -137,6 +140,16 @@ func (h *Hub) accept(ctx context.Context, c net.Conn) error {
 		grpc.WithKeepaliveParams(clientKeepalive),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(MaxResponseBytes)),
 		grpc.WithIdleTimeout(0), // an idle client would close the only connection
+		grpc.WithUnaryInterceptor(func(ctx context.Context, method string, req, reply any, cc *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+			return lostLink(ctx, cc, invoke(ctx, method, req, reply, cc, opts...))
+		}),
+		grpc.WithStreamInterceptor(func(ctx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, open grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+			st, err := open(ctx, desc, cc, method, opts...)
+			if err != nil {
+				return nil, lostLink(ctx, cc, err)
+			}
+			return &linkStream{ClientStream: st, ctx: ctx, cc: cc}, nil
+		}),
 	)
 	if err != nil {
 		return err
@@ -243,3 +256,24 @@ func (h *Hub) Wait(ctx context.Context, nodeID string) (*Link, error) {
 		}
 	}
 }
+
+// lostLink turns the CANCELED that closing the client gives a call in flight
+// into the UNAVAILABLE of a lost link. A call its caller cancelled stays so.
+func lostLink(ctx context.Context, cc *grpc.ClientConn, err error) error {
+	// The state changes before the first call ends.
+	if status.Code(err) != codes.Canceled || ctx.Err() != nil || cc.GetState() != connectivity.Shutdown {
+		return err
+	}
+	return status.Error(codes.Unavailable, "nodelink: link to the node lost")
+}
+
+// linkStream is a stream of a link's client; see lostLink. Header and
+// CloseSend need no care: they leave a stream's status to RecvMsg.
+type linkStream struct {
+	grpc.ClientStream
+	ctx context.Context
+	cc  *grpc.ClientConn
+}
+
+func (s *linkStream) SendMsg(m any) error { return lostLink(s.ctx, s.cc, s.ClientStream.SendMsg(m)) }
+func (s *linkStream) RecvMsg(m any) error { return lostLink(s.ctx, s.cc, s.ClientStream.RecvMsg(m)) }

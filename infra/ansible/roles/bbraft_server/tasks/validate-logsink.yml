@@ -1,0 +1,44 @@
+# The optional log sink (-logs.loki-*). Imported by validate.yml; mirrors
+# internal/server/config/logsink.go. No message repeats the URL.
+- name: Log sink settings are well formed
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_logs_loki_url is string
+      - >-
+        bbraft_server_logs_loki_url | length == 0 or
+        bbraft_server_logs_loki_url is match('^https?://[A-Za-z0-9.:\[\]_-]+(/[^\s?#@]*)?$')
+      - bbraft_server_logs_loki_tenant is string
+      - bbraft_server_logs_loki_tenant is match('^[!-~]*$')
+      - (bbraft_server_logs_loki_output | string | lower) in ['true', 'false']
+      - bbraft_server_logs_loki_retention is string
+      - >-
+        bbraft_server_logs_loki_retention | length == 0 or
+        bbraft_server_logs_loki_retention is match('^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$')
+      - (bbraft_server_logs_loki_queue_mib | bbraft_int_in(0, 1073741824, 'bbraft_server_logs_loki_queue_mib')) >= 0
+    fail_msg: >-
+      bbraft_server_logs_loki_url must be "" or an http(s) URL without user
+      information, query or fragment (secrets never go into flags, and the
+      store has no authentication); bbraft_server_logs_loki_tenant printable
+      ASCII without spaces; bbraft_server_logs_loki_output true or false;
+      bbraft_server_logs_loki_retention "" or a Go duration such as 720h;
+      bbraft_server_logs_loki_queue_mib 0 (the default) or a size in MiB
+    quiet: true
+
+- name: The log sink's output and tenant need the URL, and the output a retention
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_logs_loki_tenant | length == 0 or bbraft_server_logs_loki_url | length > 0
+      - not (bbraft_server_logs_loki_output | bool) or bbraft_server_logs_loki_url | length > 0
+      - >-
+        not (bbraft_server_logs_loki_output | bool) or
+        bbraft_server_logs_loki_retention is search('[1-9]')
+    fail_msg: >-
+      bbraft_server_logs_loki_tenant and bbraft_server_logs_loki_output need
+      bbraft_server_logs_loki_url, and bbraft_server_logs_loki_output needs
+      bbraft_server_logs_loki_retention, the retention set in the store (for
+      example 720h): a deletion waits until shipped output has aged out there
+    quiet: true
+
+- name: Normalize the log sink queue to a validated integer
+  ansible.builtin.set_fact:
+    bbraft_server_logs_loki_queue_mib_int: "{{ bbraft_server_logs_loki_queue_mib | bbraft_int_in(0, 1073741824) }}"

@@ -2,7 +2,7 @@ package api
 
 // PostgreSQL integration tests for the SSH key endpoint. They need
 // BBRAFT_TEST_DATABASE_URL and skip without it (dbtest.Open). Each test gets
-// its own schema; the second store in the lifetime test points at the same
+// its own database; the second store in the lifetime test points at the same
 // schema to model a server restart.
 
 import (

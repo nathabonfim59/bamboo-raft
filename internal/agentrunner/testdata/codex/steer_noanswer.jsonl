@@ -1,0 +1,12 @@
+# hand-written: Codex reads a turn/steer and never answers it, then ends the turn without its echo.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_s","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_s","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_s","turn":{"id":"turn_s","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_s","clientId":null,"content":[{"type":"text","text":"first","text_elements":[]}]},"threadId":"thr_s","turnId":"turn_s"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_s","text":""},"threadId":"thr_s","turnId":"turn_s"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_s","turnId":"turn_s","itemId":"msg_s","delta":"Ready"}}
+#wait turn/steer
+#sleep-ms 1500
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_s","text":"Ready"},"threadId":"thr_s","turnId":"turn_s"}}
+{"method":"turn/completed","params":{"threadId":"thr_s","turn":{"id":"turn_s","items":[],"status":"completed","error":null}}}

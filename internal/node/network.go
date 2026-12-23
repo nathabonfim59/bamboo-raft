@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/netip"
 	"slices"
 	"strings"
@@ -17,8 +18,8 @@ import (
 )
 
 // VMNetwork is the node's consumer interface for per-VM networking: TAP
-// allocation on the node bridge, the nftables isolation and NAT rules, and
-// SSH ingress. It is implemented by *nodenet.Manager; tests inject a fake.
+// allocation on the node bridge, the nftables isolation and NAT rules, SSH
+// ingress and raw ports. It is implemented by *nodenet.Manager; tests inject a fake.
 //
 // The manager borrows the network: it never closes it and never releases
 // live networking on Shutdown or a failed [New]. The command that constructs
@@ -35,7 +36,19 @@ type VMNetwork interface {
 	// identity. The caller owns the descriptors and closes them once QEMU has
 	// its own references; releasing the sandbox is Release, never descriptor
 	// closure.
-	Setup(ctx context.Context, sandboxID string) (*nodenet.Lease, error)
+	//
+	// holdIngress is the value of this start: true leaves the sandbox's SSH
+	// ingress closed until OpenIngress, from the first ruleset that names the
+	// sandbox. An adopted allocation takes the value, durably, before Setup
+	// returns.
+	Setup(ctx context.Context, sandboxID string, holdIngress bool) (*nodenet.Lease, error)
+	// IngressHeld reports whether the sandbox's SSH ingress is held. Without
+	// an allocation it is false.
+	IngressHeld(sandboxID string) bool
+	// OpenIngress ends the hold: the ruleset first, then the durable record,
+	// and a failed record closes the ruleset again. A sandbox that is not held
+	// is success and changes nothing.
+	OpenIngress(ctx context.Context, sandboxID string) error
 	// Release removes the sandbox's rules, owned TAP and durable allocation.
 	// It is idempotent and retryable. The caller must have proven the
 	// sandbox's QEMU absent first: it must never run while a process may
@@ -45,6 +58,23 @@ type VMNetwork interface {
 	// sandbox's durable allocation, or ok=false when SSH ingress is not
 	// configured or the sandbox has no allocation.
 	SSHEndpoint(sandboxID string) (netip.AddrPort, bool)
+	// DialGuest opens a TCP connection from the node to port on the
+	// sandbox's guest address; the connection can half-close. ctx bounds the
+	// connect. A sandbox without an allocation is nodenet.ErrNoAllocation.
+	DialGuest(ctx context.Context, sandboxID string, port uint32) (net.Conn, error)
+	// RawIngress returns the address raw ports are published on, or ok=false
+	// when the network has no raw port pool.
+	RawIngress() (netip.Addr, bool)
+	// Publish forwards a free port of the raw pool to guestPort of the
+	// sandbox for protocol nodenet.ProtocolTCP or ProtocolUDP, and returns the
+	// same publication when it exists. It fails with
+	// nodenet.ErrPortExhausted when the pool is empty and
+	// nodenet.ErrNoAllocation when the sandbox has no allocation, and changes
+	// nothing once ctx is done.
+	Publish(ctx context.Context, sandboxID string, guestPort uint16, protocol string) (nodenet.Publication, error)
+	// Unpublish removes that publication; a missing one is success. Release
+	// removes them all.
+	Unpublish(ctx context.Context, sandboxID string, guestPort uint16, protocol string) error
 	// Allocations lists every durable allocation ordered by guest address.
 	// It is the restart and reconciliation inspection path and never mutates
 	// state.
@@ -53,6 +83,10 @@ type VMNetwork interface {
 	// TAPs left orphaned by a crash before their state commit, and re-renders
 	// the owned rules for the remaining set.
 	Reconcile(ctx context.Context, live []string) (nodenet.ReconcileReport, error)
+	// Leftovers counts what the host still holds for the sandbox, read again
+	// from the host: its TAP, its state file, a temporary file of it. An
+	// erase's second look asks it.
+	Leftovers(ctx context.Context, sandboxID string) (int, error)
 }
 
 // The production network manager satisfies the consumer interface. The
@@ -66,11 +100,14 @@ var _ VMNetwork = (*nodenet.Manager)(nil)
 // keeps its user-mode NIC. The lease's descriptors stay owned by the caller:
 // QEMU inherits its own references, and the caller closes these once Start
 // has returned.
-func (m *Manager) networkLaunchLease(ctx context.Context, sandboxID string) (*qemu.Network, *nodenet.Lease, error) {
+func (m *Manager) networkLaunchLease(ctx context.Context, v *vm, holdIngress bool) (*qemu.Network, *nodenet.Lease, error) {
+	// An ApplyEnvironment of the boot before may still be opening this VM's
+	// ingress: let it end before the network is set up for the new boot.
+	m.envBarrier(ctx, v)
 	if m.net == nil {
 		return nil, nil, nil
 	}
-	lease, err := m.net.Setup(ctx, sandboxID)
+	lease, err := m.net.Setup(ctx, v.id, holdIngress)
 	if err != nil {
 		// A failed Setup may still have retained a durable allocation
 		// (nodenet's uncertain commit); the boot's failure settlement releases
@@ -99,10 +136,15 @@ func (m *Manager) networkLaunchLease(ctx context.Context, sandboxID string) (*qe
 // the sandbox's QEMU absence has been proven, with no manager locks held, and
 // on a detached context: nodenet bounds the cleanup itself, so a canceled
 // boot or request cannot strand the release.
-func (m *Manager) releaseNetwork(sandboxID string) error {
+func (m *Manager) releaseNetwork(v *vm) error {
+	// The VM's ready session has ended before any release: an ApplyEnvironment
+	// still opening its ingress ends first, so it cannot touch an allocation
+	// that is gone or a newer boot's.
+	m.envBarrier(m.ctx, v)
 	if m.net == nil {
 		return nil
 	}
+	sandboxID := v.id
 	if err := m.net.Release(context.Background(), sandboxID); err != nil {
 		return fmt.Errorf("release network: %w", err)
 	}

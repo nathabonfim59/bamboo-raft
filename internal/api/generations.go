@@ -125,9 +125,11 @@ type GenerationStore interface {
 	// ListGenerations returns one owner-scoped page of completed, unpurged
 	// generations and its next cursor.
 	ListGenerations(ctx context.Context, query db.GenerationListQuery) ([]db.Generation, *db.GenerationCursor, error)
-	// LatestGeneration returns the sandbox's newest completed, unpurged
-	// generation; ok is false when there is none.
-	LatestGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) (db.Generation, bool, error)
+	// LatestVisibleGeneration returns the sandbox's newest completed,
+	// unpurged generation its owner did not delete; ok is false when there
+	// is none. It may be older than the one a restore would need
+	// ([db.Store.LatestGeneration]).
+	LatestVisibleGeneration(ctx context.Context, owner uuid.UUID, sandboxID string) (db.Generation, bool, error)
 }
 
 // GenerationStoreContract keeps the database facade inside the accepted
@@ -234,7 +236,7 @@ func (h *generationHandlers) latest(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	row, ok, err := h.store.LatestGeneration(r.Context(), owner, sandboxID)
+	row, ok, err := h.store.LatestVisibleGeneration(r.Context(), owner, sandboxID)
 	if err != nil {
 		if apiErr := h.storeFailure(r.Context(), "get latest snapshot", err); apiErr != nil {
 			apierr.WriteError(w, r, apiErr)

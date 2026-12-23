@@ -1,0 +1,7 @@
+{
+  "id": "install-codex-1",
+  "kind": "install",
+  "install": {
+    "provider": "codex"
+  }
+}

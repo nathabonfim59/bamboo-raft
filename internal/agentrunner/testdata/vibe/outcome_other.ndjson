@@ -1,0 +1,2 @@
+# hand-written: a message whose outcome is not committed (the word is a guess, TODO(M0b)).
+{"id":"assistant-o","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","createdAt":1,"updatedAt":1,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"Half"}],"source":"harness","outcome":{"type":"aborted"}}

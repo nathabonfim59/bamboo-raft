@@ -29,6 +29,9 @@ const (
 	fileOpMakeDir
 	fileOpMove
 	fileOpChmod
+	fileOpSearch
+	fileOpFind
+	fileOpReplace
 )
 
 // retryable reports whether repeating the operation has the same result. The
@@ -38,7 +41,7 @@ const (
 // flag is wire metadata only; the server never retries a call itself.
 func (op fileNodeOp) retryable() bool {
 	switch op {
-	case fileOpRead, fileOpWrite, fileOpList, fileOpStat:
+	case fileOpRead, fileOpWrite, fileOpList, fileOpStat, fileOpSearch, fileOpFind:
 		return true
 	default:
 		return false
@@ -204,6 +207,14 @@ func (s *filesService) mapNodeError(ctx context.Context, op fileNodeOp, sandboxI
 	case codes.NotFound:
 		return fileNotFound()
 	case codes.InvalidArgument:
+		switch op {
+		case fileOpSearch:
+			return fileInvalidPathMessage("path must be a directory under /home/user or /tmp, with no symlink at it or on the way")
+		case fileOpFind:
+			return fileInvalidPathMessage("path must be a file or directory under /home/user or /tmp, with no symlink at it or on the way")
+		case fileOpReplace:
+			return fileInvalidJSON("paths, pattern or newValue was refused")
+		}
 		return fileInvalidPath()
 	case codes.FailedPrecondition:
 		return fileSandboxNotReady("")
@@ -283,6 +294,12 @@ func (op fileNodeOp) logName() string {
 		return "move"
 	case fileOpChmod:
 		return "chmod"
+	case fileOpSearch:
+		return "search"
+	case fileOpFind:
+		return "find"
+	case fileOpReplace:
+		return "replace"
 	}
 	return "unknown"
 }

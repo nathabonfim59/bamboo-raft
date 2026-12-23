@@ -1,0 +1,18 @@
+{
+  "ok": true,
+  "type": "file.replaced",
+  "success": true,
+  "results": [
+    {
+      "file": "src/main.py",
+      "success": true,
+      "replacements": 2
+    },
+    {
+      "file": "src/missing.py",
+      "success": false,
+      "replacements": 0,
+      "error": "not_found"
+    }
+  ]
+}

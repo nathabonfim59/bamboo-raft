@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"sync"
 	"time"
 
@@ -48,6 +49,17 @@ type Disk interface {
 	ReadChunk(ctx context.Context, i uint64, buf []byte) ([]byte, error)
 }
 
+// SourceDisk is a Disk with a layer that still holds, unmodified, the disk a
+// known manifest (Params.Source) describes: a lazy restore that is not fully
+// copied yet. A full scan takes those chunks' entries from that manifest
+// instead of reading them.
+type SourceDisk interface {
+	Disk
+	// Unchanged yields, ascending and each once, the indexes of chunks whose
+	// every byte comes from that layer.
+	Unchanged(ctx context.Context) iter.Seq2[uint64, error]
+}
+
 // Params describes the generation to write.
 type Params struct {
 	// Prev is the previous generation's manifest, or nil to scan the
@@ -56,6 +68,11 @@ type Params struct {
 	Prev *snapformat.Manifest
 	// Full forces a full scan even when Prev is set (the bitmap was lost).
 	Full bool
+	// Source, when set, is the manifest under the disk's SourceDisk layer.
+	// A full scan copies its entry for every Unchanged chunk it lists with
+	// the same length; the chunk's object is already in the store. An
+	// incremental generation ignores it.
+	Source *snapformat.Manifest
 	// ChainID, Generation name the manifest object to write.
 	ChainID    string
 	Generation uint32
@@ -85,6 +102,11 @@ type Stats struct {
 	// ContentBytes is the uncompressed size of the listed non-zero
 	// chunks (the sandbox's own data, base image excluded).
 	ContentBytes uint64
+	// ChunksRead is the number of chunks read from the disk.
+	ChunksRead uint64
+	// ChunksFromSource is the number of entries a full scan took from
+	// Params.Source without reading.
+	ChunksFromSource uint64
 }
 
 // ErrExists: the manifest key is already in the store (the node maps it to
@@ -115,13 +137,24 @@ func Snapshot(ctx context.Context, store objstore.Store, disk Disk, p Params) (*
 		return nil, Stats{}, err
 	}
 
+	var reused []snapformat.Entry
+	if src, ok := disk.(SourceDisk); ok && !incremental && p.Source != nil {
+		idxs, reused, err = splitSource(ctx, src, p.Source, idxs, size, numChunks)
+		if err != nil {
+			return nil, Stats{}, err
+		}
+	}
+
 	up := &uploader{store: store, claimed: make(map[snapformat.Hash]struct{}, len(idxs))}
 	entries, err := snapChunks(ctx, disk, up, idxs, size, p.Workers)
 	if err != nil {
 		return nil, Stats{}, err
 	}
-	if incremental {
+	switch {
+	case incremental:
 		entries = mergeEntries(p.Prev.Chunks, idxs, entries, numChunks)
+	case len(reused) > 0:
+		entries = mergeEntries(reused, idxs, entries, numChunks)
 	}
 
 	m := &snapformat.Manifest{
@@ -147,11 +180,35 @@ func Snapshot(ctx context.Context, store objstore.Store, disk Disk, p Params) (*
 		return nil, Stats{}, fmt.Errorf("disksnap: put manifest %s: %w", key, err)
 	}
 	return m, Stats{
-		Chunks:         uint64(len(entries)),
-		ChunksUploaded: up.chunks,
-		BytesUploaded:  up.bytes + uint64(len(b)),
-		ContentBytes:   m.ContentBytes(),
+		Chunks:           uint64(len(entries)),
+		ChunksUploaded:   up.chunks,
+		BytesUploaded:    up.bytes + uint64(len(b)),
+		ContentBytes:     m.ContentBytes(),
+		ChunksRead:       uint64(len(idxs)),
+		ChunksFromSource: uint64(len(reused)),
 	}, nil
+}
+
+// splitSource divides a full scan's allocated chunks (idxs, ascending) into
+// the ones to read and the entries source already describes.
+func splitSource(ctx context.Context, disk SourceDisk, source *snapformat.Manifest, idxs []uint64, size, numChunks uint64) (read []uint64, reused []snapformat.Entry, err error) {
+	unchanged, err := collectIndexes(ctx, disk.Unchanged(ctx), "unchanged", numChunks)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, i := range idxs {
+		if _, found := slices.BinarySearch(unchanged, i); found {
+			// A source disk of another size can end inside chunk i, which
+			// then holds more (or less) than the source's entry says.
+			e, listed := source.Lookup(i)
+			if listed && source.ChunkLen(i) == min(snapformat.ChunkSize, size-i*snapformat.ChunkSize) {
+				reused = append(reused, e)
+				continue
+			}
+		}
+		read = append(read, i)
+	}
+	return read, reused, nil
 }
 
 // validate checks everything that needs no I/O and returns the disk size.
@@ -173,6 +230,16 @@ func validate(store objstore.Store, disk Disk, p Params) (uint64, error) {
 	size := disk.Size()
 	if size == 0 || size > snapformat.MaxDiskBytes {
 		return 0, fmt.Errorf("disksnap: disk size %d out of range", size)
+	}
+	if s := p.Source; s != nil {
+		if err := s.Validate(); err != nil {
+			return 0, fmt.Errorf("disksnap: source manifest: %w", err)
+		}
+		// Its entries are copied as they are, so it must sit on the same
+		// base image.
+		if s.Image != p.Image || s.ImageSHA256 != "" && p.ImageSHA256 != "" && s.ImageSHA256 != p.ImageSHA256 {
+			return 0, fmt.Errorf("disksnap: source manifest is on image %q (sha256 %q), not %q (%q)", s.Image, s.ImageSHA256, p.Image, p.ImageSHA256)
+		}
 	}
 	if p.Prev == nil || p.Full {
 		// A full scan does not use Prev; a caller retrying after an
@@ -205,6 +272,11 @@ func scanIndexes(ctx context.Context, disk Disk, incremental bool, numChunks uin
 		seq = disk.Dirty(ctx)
 		what = "dirty"
 	}
+	return collectIndexes(ctx, seq, what, numChunks)
+}
+
+// collectIndexes drains one of the disk's chunk sequences, checking it.
+func collectIndexes(ctx context.Context, seq iter.Seq2[uint64, error], what string, numChunks uint64) ([]uint64, error) {
 	var idxs []uint64
 	for i, err := range seq {
 		if err != nil {

@@ -89,12 +89,15 @@ type runCommandOptions struct {
 	timeout     int64
 	env         []string
 
-	// Unsupported reference flags. They are accepted by the parser so the
-	// command can reject them before any request, with a clear message.
-	keep        bool
-	personal    bool
-	environment string
-	noEnv       bool
+	keep bool
+
+	// envFlags are the environment, monitoring, setup script and file flags of
+	// the sandbox the command creates.
+	envFlags sandboxEnvFlags
+
+	// personal is an unsupported reference flag. It is accepted by the parser so
+	// the command can reject it before any request, with a clear message.
+	personal bool
 }
 
 // runSummaryEvent is the single terminal JSON Lines object of `run --json`.
@@ -150,9 +153,8 @@ func newRunCommandWithRuntime(a *App, runtime runRuntime) *cobra.Command {
 	cmd.Flags().StringArrayVarP(&opts.env, "env", "e", nil, "environment variable KEY=VALUE (repeatable)")
 	cmd.Flags().BoolVar(&opts.keep, "keep", false, "keep the sandbox after the command ends (it stops 15 minutes later)")
 	cmd.Flags().BoolVar(&opts.personal, "personal", false, "unsupported in bbraft")
-	cmd.Flags().StringVar(&opts.environment, "environment", "", "unsupported in bbraft")
-	cmd.Flags().BoolVar(&opts.noEnv, "no-env", false, "unsupported in bbraft")
-	for _, name := range []string{"personal", "environment", "no-env"} {
+	opts.envFlags.register(cmd, true, true, true)
+	for _, name := range []string{"personal"} {
 		if err := cmd.Flags().MarkHidden(name); err != nil {
 			// The flags were just registered; a failure means the command
 			// tree is malformed, which is a programmer error.
@@ -172,7 +174,12 @@ func (a *App) runCommand(ctx context.Context, cmd *cobra.Command, opts runComman
 	if err != nil {
 		return &UsageError{Err: err}
 	}
-	base := newCommandOptions{machineType: opts.machineType, from: opts.from, env: opts.env}
+	opts.envFlags.capture(cmd)
+	envValues, err := opts.envFlags.resolve(ctx, a)
+	if err != nil {
+		return err
+	}
+	base := newCommandOptions{machineType: opts.machineType, from: opts.from, env: opts.env, envValues: envValues}
 	if _, err := base.request(); err != nil {
 		return &UsageError{Err: err}
 	}
@@ -267,6 +274,7 @@ func (a *App) runCommand(ctx context.Context, cmd *cobra.Command, opts runComman
 	setupCtx, cancelSetup := context.WithTimeoutCause(workCtx, runSetupTimeout, errRunSetupTimeout)
 	defer cancelSetup()
 
+	a.warnShareCode(request)
 	created, err := client.CreateSandbox(setupCtx, request)
 	if err != nil {
 		createErr := createFailure(err, &ttl)
@@ -346,7 +354,7 @@ func (a *App) runCommand(ctx context.Context, cmd *cobra.Command, opts runComman
 // validateUnsupported rejects reference flags this phase does not implement.
 // Presence is enough: the parser accepted the flag, but no request may follow.
 func (o runCommandOptions) validateUnsupported(cmd *cobra.Command) error {
-	for _, name := range []string{"personal", "environment", "no-env"} {
+	for _, name := range []string{"personal"} {
 		if cmd.Flags().Changed(name) {
 			return fmt.Errorf("--%s is not supported by bbraft run", name)
 		}
@@ -633,20 +641,27 @@ func (a *App) runReportFailure(code int, err error) error {
 }
 
 // runDeleteSandbox asks for deletion with the pinned confirmation header and
-// polls the owner-scoped operation until it completes. Only a completed
-// operation for this exact sandbox counts as deleted.
+// polls the owner-scoped operation until the sandbox is released (its VM and
+// disk are erased from every node). Only an operation for this exact sandbox
+// counts as deleted.
 func (a *App) runDeleteSandbox(ctx context.Context, client APIClient, id string) (bool, error) {
-	response, err := client.DeleteSandbox(ctx, id)
+	// ctx is the cleanup context: a busy sandbox is asked again inside its
+	// limit, and a still busy answer at the end is reported as such.
+	response, err := retryWhenBusy(ctx, a.opts.BusyRetryUnit, func(c context.Context) (api.DeletionOperationResponse, error) {
+		return client.DeleteSandbox(c, id)
+	})
 	if err != nil {
 		return false, runCleanupError(ctx, err)
 	}
-	final, err := a.waitDeletion(ctx, client, response.Operation, id)
+	// The temporary sandbox is gone when its VM and disk are erased from every
+	// node; the rest of the deletion (output, records, snapshots) goes on in the
+	// background and can take about a day.
+	final, err := a.waitDeletion(ctx, client, response.Operation, id, deletionWaitReleased, a.opts.WaitTimeout, true)
 	if err != nil {
 		return false, runCleanupError(ctx, err)
 	}
-	operation := final.Operation
-	if operation.Status != api.DeletionCompleted ||
-		operation.Kind != api.DeletionKindSandbox ||
+	operation := final.Steps.Operation
+	if operation.Kind != api.DeletionKindSandbox ||
 		operation.TargetID != id {
 		return false, &CLIError{
 			Code:    "invalid_response",
@@ -659,6 +674,9 @@ func (a *App) runDeleteSandbox(ctx context.Context, client APIClient, id string)
 // runCleanupError classifies a cleanup failure without echoing request or
 // transport text.
 func runCleanupError(ctx context.Context, err error) error {
+	if _, busy := sandboxBusyError(err); busy {
+		return err
+	}
 	if errors.Is(context.Cause(ctx), errRunCleanupTimeout) || errors.Is(err, context.DeadlineExceeded) {
 		return &CLIError{Code: "timeout", Message: "sandbox cleanup timed out"}
 	}

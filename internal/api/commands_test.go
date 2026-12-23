@@ -39,7 +39,7 @@ import (
 )
 
 const (
-	commandTestOwner        = "acct_command_test"
+	commandTestOwner        = "6d1c1e1a-0a5b-4b7e-9d3a-1f2e3d4c5b6a"
 	commandTestSandboxID    = "bx_23456789"
 	commandTestNodeID       = "node-command-test"
 	commandTestNodeToken    = "node-command-token"
@@ -100,6 +100,8 @@ type commandTestStream struct {
 	finalErr   error
 	blockAfter bool
 	index      int
+	// beforeExit, when set, runs once just before the exit event is returned.
+	beforeExit func()
 }
 
 func (s *commandTestStream) Context() context.Context { return s.ctx }
@@ -108,6 +110,11 @@ func (s *commandTestStream) Recv() (*nodev1.ExecEvent, error) {
 	if s.index < len(s.events) {
 		event := s.events[s.index]
 		s.index++
+		if s.beforeExit != nil && event.GetExit() != nil {
+			hook := s.beforeExit
+			s.beforeExit = nil
+			hook()
+		}
 		return event, nil
 	}
 	if s.blockAfter {
@@ -174,6 +181,7 @@ func commandTestHandler(t *testing.T, lookup api.CommandTargetLookup, factory ap
 	options := api.CommandsOptions{
 		Lookup:  lookup,
 		Clients: factory,
+		Records: newCommandTestRecords(),
 		Logger:  commandTestLogger(),
 	}
 	for _, opt := range opts {
@@ -309,9 +317,16 @@ func TestNewCommandsHandlerDependencies(t *testing.T) {
 	if _, err := api.NewCommandsHandler(api.CommandsOptions{Lookup: commandTestWithReadyLookup(commandTestNodeID)}); err == nil {
 		t.Error("nil client factory accepted")
 	}
+	if _, err := api.NewCommandsHandler(api.CommandsOptions{
+		Lookup:  commandTestWithReadyLookup(commandTestNodeID),
+		Clients: commandTestFactory(&commandTestClient{}),
+	}); err == nil {
+		t.Error("nil records accepted")
+	}
 	handler, err := api.NewCommandsHandler(api.CommandsOptions{
 		Lookup:  commandTestWithReadyLookup(commandTestNodeID),
 		Clients: commandTestFactory(&commandTestClient{}),
+		Records: newCommandTestRecords(),
 	})
 	if err != nil || handler == nil {
 		t.Fatalf("valid options: %v, %v", handler, err)
@@ -324,6 +339,7 @@ func TestNewCommandsHandlerDependencies(t *testing.T) {
 		if _, err := api.NewCommandsHandler(api.CommandsOptions{
 			Lookup:           commandTestWithReadyLookup(commandTestNodeID),
 			Clients:          commandTestFactory(&commandTestClient{}),
+			Records:          newCommandTestRecords(),
 			StreamMaxSeconds: streamMax,
 		}); err == nil {
 			t.Errorf("StreamMaxSeconds %d accepted", streamMax)
@@ -810,7 +826,7 @@ func TestCommandSyncTruncation(t *testing.T) {
 	t.Run("huge output is bounded and drained", func(t *testing.T) {
 		chunk := strings.Repeat("x", 64<<10)
 		events := []*nodev1.ExecEvent{commandTestStarted()}
-		for range 20 {
+		for range 144 { // 9 MiB, over the 8 MiB limit
 			events = append(events, commandTestStdout(chunk))
 		}
 		events = append(events, commandTestExit(new(int32(0)), "", false, false))

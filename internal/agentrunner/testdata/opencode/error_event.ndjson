@@ -1,0 +1,4 @@
+# hand-written: an error event (the shape is a guess, TODO(M0b)), then exit 1.
+{"type":"step-start","sessionID":"ses_h4","part":{"id":"prt_s","sessionID":"ses_h4","messageID":"msg_h4","type":"step-start"}}
+{"type":"error","sessionID":"ses_h4","error":{"name":"APIError","data":{"message":"the provider refused sk-test-canary-0123456789"}}}
+#exit 1

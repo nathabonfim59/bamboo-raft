@@ -1,0 +1,12 @@
+# hand-written from the documented stream-json format; M0 replaces it with a recording.
+# A steer is echoed and only a sub-agent's message starts after it: that does not count.
+#wait-user
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_b1","model":"claude-test-1","role":"assistant"}},"session_id":"sess-1","parent_tool_use_id":null}
+{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Delegating"}},"session_id":"sess-1","parent_tool_use_id":null}
+#wait-user
+#replay-last
+{"type":"stream_event","event":{"type":"message_start","message":{"id":"msg_sub1","model":"claude-test-1","role":"assistant"}},"session_id":"sess-1","parent_tool_use_id":"toolu_task"}
+{"type":"assistant","message":{"id":"msg_sub1","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"inner"}]},"parent_tool_use_id":"toolu_task","session_id":"sess-1"}
+{"type":"assistant","message":{"id":"msg_b1","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"Delegating"}]},"parent_tool_use_id":null,"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Delegating","session_id":"sess-1","modelUsage":{"claude-test-1":{"inputTokens":3,"outputTokens":1}}}

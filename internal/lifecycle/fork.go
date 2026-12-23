@@ -190,12 +190,21 @@ func (w *Worker) forkSandbox(ctx context.Context, job db.Job, lease *Lease) erro
 	}
 }
 
-// forkGeneration resolves the generation the fork restores. A ready source is
-// cut fresh under its guard; a source that stopped after the fork was admitted
-// contributes its latest completed generation, which a running stop already
-// took. A stopped source uses the generation admission pinned, so the fork
-// restores exactly what the client was answered for.
+// forkGeneration resolves the generation the fork restores. A generation pinned
+// at admission (job.SourceGenerationID) wins over everything else, whatever the
+// source is doing now: the fork restores exactly what the client was answered
+// for, and the pin keeps the generation from the chunk collector. That holds
+// for a fork from a named snapshot of any source and for a stopped source's
+// latest generation; it is also why a v1 fork of a stopped source that was
+// resumed before the job ran restores that generation and not a fresh cut.
+// Without a pin, a ready source is cut fresh under its guard, and a source
+// that stopped after the fork was admitted contributes its latest completed
+// generation, which a running stop already took. A deleted source ends the
+// fork (the caller checks).
 func (w *Worker) forkGeneration(ctx context.Context, job db.Job, lease *Lease, source db.Sandbox) (db.Generation, error) {
+	if job.SourceGenerationID != nil {
+		return w.store.GenerationByID(ctx, job.OwnerID, source.ID, *job.SourceGenerationID)
+	}
 	if !source.SnapshotsEnabled {
 		return db.Generation{}, db.ErrSnapshotsDisabled
 	}
@@ -206,9 +215,6 @@ func (w *Worker) forkGeneration(ctx context.Context, job db.Job, lease *Lease, s
 	case readyState(source.State):
 		return w.CutGeneration(ctx, lease, job.OwnerID, source.ID)
 	case source.State == db.StateArchived:
-		if job.SourceGenerationID != nil {
-			return w.store.GenerationByID(ctx, job.OwnerID, source.ID, *job.SourceGenerationID)
-		}
 		gen, ok, err := w.store.LatestGeneration(ctx, job.OwnerID, source.ID)
 		if err != nil {
 			return db.Generation{}, err

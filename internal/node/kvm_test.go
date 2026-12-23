@@ -116,6 +116,25 @@ func newKVMManager(t *testing.T, imageDir string) *Manager {
 // just before New (for example an object store).
 func newKVMManagerWith(t *testing.T, imageDir string, configure func(*Config)) *Manager {
 	t.Helper()
+	m := newKVMManagerUnowned(t, imageDir, configure)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		if err := m.Shutdown(ctx); err != nil {
+			t.Errorf("Shutdown: %v", err)
+		}
+	})
+	return m
+}
+
+// newKVMManagerUnowned is newKVMManagerWith without the Shutdown at the end
+// of the test: the caller owns the node's end. memstartNode needs that: a
+// node built while the test runs (a restart) would otherwise register its
+// Shutdown after the test's own deletions, and cleanups run last in, first
+// out, so they would meet a node that is shutting down and leave QEMU
+// running.
+func newKVMManagerUnowned(t *testing.T, imageDir string, configure func(*Config)) *Manager {
+	t.Helper()
 	capacity := &nodev1.Resources{Vcpus: 16, MemoryMib: 32 << 10, DiskGib: 200}
 	cpuModel, allowHostCPU := kvmCPUOverride()
 	cfg := Config{
@@ -132,20 +151,21 @@ func newKVMManagerWith(t *testing.T, imageDir string, configure func(*Config)) *
 		AllowUserNetworking: true,
 		Log:                 slog.New(slog.DiscardHandler),
 	}
+	defaultDataDir := cfg.DataDir
 	if configure != nil {
 		configure(&cfg)
+	}
+	if cfg.DataDir == defaultDataDir {
+		// A data dir of its own: no other manager of this test uses it, so
+		// this is the earliest cleanup that can see its QEMUs. A test that
+		// sets DataDir (a restart on the same dir) registers kvmReapAtEnd
+		// itself, before its first manager.
+		kvmReapAtEnd(t, cfg.DataDir)
 	}
 	m, err := New(t.Context(), cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-		defer cancel()
-		if err := m.Shutdown(ctx); err != nil {
-			t.Errorf("Shutdown: %v", err)
-		}
-	})
 	return m
 }
 
@@ -289,13 +309,27 @@ func TestKVMConformanceDirect(t *testing.T) {
 		cfg.Store = store
 		cfg.ChunkCacheBytes = 1 << 30
 	})
-	client := startNodeClient(t, &harness{mg: m})
+	// A snapshot that hangs explains itself (freeze_report_test.go).
+	client := kvmFreezeReportClient(t, m, startNodeClient(t, &harness{mg: m}))
 	nodetest.Run(t, client, nodetest.Options{
 		BootTimeout: 2 * time.Minute,
 		FenceWatch:  2 * time.Minute,
 		// Processes uses the assembled A5 guest slice; SSH belongs to A8.
 		Phase1: nodetest.Phase1{Stop: true, Processes: true, Files: true},
-		Phase2: nodetest.Phase2{Snapshots: true, Reset: true, Store: store},
+		Phase2: nodetest.Phase2{Snapshots: true, Reset: true, Lazy: true, Store: store},
+		// Guest calls through the in-VM `bbraft-guest call`.
+		Phase3:      nodetest.Phase3{GuestCalls: true},
+		GuestCall:   callsGuestCall,
+		ReadOnlyDir: nodetest.SudoReadOnlyDir,
+		// Processes is demanded: it runs on a real guest only (user "user",
+		// fewer than 500 processes), see phase4-kvm-round.sh.
+		Phase4: nodetest.Phase4{Processes: true, Erase: true},
+		Phase5: nodetest.Phase5{Assign: true},
+		// File search, find and replace are demanded here: the group runs
+		// wherever Info reports file_search, and this site fails if it doesn't.
+		Phase7:      nodetest.Phase7{FileSearch: true},
+		PlantOrphan: erasePlantOrphan(m.store.DataDir()),
+		Traces:      eraseTracesOf(m.store.DataDir()),
 	})
 }
 
@@ -353,21 +387,33 @@ func waitKVMLink(t *testing.T, hub *nodelink.Hub) *nodelink.Link {
 	return link
 }
 
-// TestKVMConformanceLink is TestKVMConformanceDirect through nodelink.
+// TestKVMConformanceLink is TestKVMConformanceDirect through nodelink, with a
+// node that restarts in process (Shutdown, then New on the same data
+// directory, which adopts the running VMs): the suite's Output group restarts
+// the node under a running command. CrashHost needs a node of its own and is
+// left to TestKVMOutputNodeProcess, so that case skips here.
 func TestKVMConformanceLink(t *testing.T) {
 	imageDir := requireKVM(t)
 	store := memstore.New()
-	m := newKVMManagerWith(t, imageDir, func(cfg *Config) {
+	node := newOutkInProc(t, imageDir, func(cfg *Config) {
 		cfg.Store = store
 		cfg.ChunkCacheBytes = 1 << 30
 	})
-	link := waitKVMLink(t, startKVMHub(t, m))
-	nodetest.Run(t, link.Client, nodetest.Options{
+	nodetest.Run(t, node.client, nodetest.Options{
 		BootTimeout: 2 * time.Minute,
 		FenceWatch:  2 * time.Minute,
 		// Processes uses the assembled A5 guest slice; SSH belongs to A8.
 		Phase1: nodetest.Phase1{Stop: true, Processes: true, Files: true},
-		Phase2: nodetest.Phase2{Snapshots: true, Reset: true, Store: store},
+		Phase2: nodetest.Phase2{Snapshots: true, Reset: true, Lazy: true, Store: store},
+		// Guest calls through the in-VM `bbraft-guest call`.
+		Phase3:      nodetest.Phase3{GuestCalls: true},
+		GuestCall:   callsGuestCall,
+		ReadOnlyDir: nodetest.SudoReadOnlyDir,
+		Phase4:      nodetest.Phase4{Output: true, Processes: true, Erase: true},
+		Phase5:      nodetest.Phase5{Assign: true},
+		RestartNode: node.restart,
+		PlantOrphan: erasePlantOrphan(node.dataDir),
+		Traces:      eraseTracesOf(node.dataDir),
 	})
 }
 

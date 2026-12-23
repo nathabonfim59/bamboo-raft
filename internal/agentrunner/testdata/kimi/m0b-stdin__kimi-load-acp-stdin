@@ -1,0 +1,4 @@
+#M0-ENCODING raw
+{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": 1, "clientCapabilities": {"fs": {"readTextFile": false, "writeTextFile": false}, "terminal": false}}}
+{"jsonrpc": "2.0", "id": 2, "method": "session/load", "params": {"sessionId": "session_cdf1c678-44e3-4a94-a920-fc19c0ad1e89", "cwd": "/home/user/m0repo", "mcpServers": []}}
+{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": {"sessionId": "session_cdf1c678-44e3-4a94-a920-fc19c0ad1e89", "prompt": [{"type": "text", "text": "M1STDIN acp-load"}]}}

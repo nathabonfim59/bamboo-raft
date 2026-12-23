@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 )
 
 // artifactNames are the only files an image directory may declare. They are
@@ -57,8 +58,9 @@ func ValidImageID(s string) bool {
 // imageManifest is schema version 1 of docs/guest-image.md. Only the fields
 // the node acts on are decoded; the rest is informational.
 type imageManifest struct {
-	SchemaVersion int    `json:"schemaVersion"`
-	ID            string `json:"id"`
+	SchemaVersion int      `json:"schemaVersion"`
+	ID            string   `json:"id"`
+	Features      []string `json:"features"`
 	Root          struct {
 		Filesystem       string `json:"filesystem"`
 		Format           string `json:"format"`
@@ -87,6 +89,11 @@ type Image struct {
 	// RootSHA256 is the verified hash of root.qcow2 from the manifest. It is
 	// what Info reports for the image.
 	RootSHA256 string
+	// Desktop reports whether the manifest's features list includes
+	// "desktop" (an on-demand Xvfb/openbox/x11vnc/noVNC desktop the guest
+	// agent starts for the platform's desktop route). Unknown features are
+	// ignored; a manifest without the field has no desktop.
+	Desktop bool
 }
 
 // ImagePath returns the absolute directory of one image id, without checking
@@ -99,7 +106,8 @@ func (s *Store) ImagePath(id string) string {
 // the full verification, sorted by id. A directory that fails is skipped
 // with a log line and never used: a broken image must fail the boot that
 // names it, not the node. Directories without a manifest are not images and
-// are ignored.
+// are ignored. Each image that passes logs one Info line with what its check
+// took: the bytes hashed, the time hashing, the time in qemu-img, the total.
 func (s *Store) VerifyImages(ctx context.Context) ([]Image, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -129,21 +137,40 @@ func (s *Store) VerifyImages(ctx context.Context) ([]Image, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		img, err := s.verifyImage(ctx, root, e.Name())
+		start := time.Now()
+		var cost imageVerifyCost
+		img, err := s.checkImage(ctx, root, e.Name(), &cost)
 		if err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				s.log.Warn("image failed verification; skipping", "image", e.Name(), "error", err)
 			}
 			continue
 		}
+		// What a verify costs, so a slow start on a cold disk can be told
+		// apart: hashing every artifact, or qemu-img on root.qcow2.
+		s.log.Info("image verified", "image", img.ID, "bytes", cost.bytes,
+			"hash_duration", cost.hash, "qemu_img_duration", cost.qemuImg, "duration", time.Since(start))
 		images = append(images, img)
 	}
 	slices.SortFunc(images, func(a, b Image) int { return cmp.Compare(a.ID, b.ID) })
 	return images, nil
 }
 
+// imageVerifyCost is what verifying one image took.
+type imageVerifyCost struct {
+	bytes   int64         // the artifacts hashed: the sum of their sizes
+	hash    time.Duration // hashing them
+	qemuImg time.Duration // the imager's Info and Check of root.qcow2
+}
+
 // verifyImage performs the full check of one image directory.
 func (s *Store) verifyImage(ctx context.Context, root *os.Root, id string) (Image, error) {
+	var cost imageVerifyCost
+	return s.checkImage(ctx, root, id, &cost)
+}
+
+// checkImage is verifyImage, adding what the check took to cost.
+func (s *Store) checkImage(ctx context.Context, root *os.Root, id string, cost *imageVerifyCost) (Image, error) {
 	info, err := root.Lstat(id)
 	if err != nil {
 		return Image{}, err
@@ -185,9 +212,13 @@ func (s *Store) verifyImage(ctx context.Context, root *os.Root, id string) (Imag
 		if a.Size < 0 {
 			return Image{}, fmt.Errorf("storage: image %s: artifact %s has negative size", id, name)
 		}
-		if err := verifyArtifact(ctx, root, id, name, a); err != nil {
+		hashStart := time.Now()
+		err := verifyArtifact(ctx, root, id, name, a)
+		cost.hash += time.Since(hashStart)
+		if err != nil {
 			return Image{}, err
 		}
+		cost.bytes += a.Size
 	}
 	if m.Root.Format != "qcow2" {
 		return Image{}, fmt.Errorf("storage: image %s: manifest root format %q, want qcow2", id, m.Root.Format)
@@ -211,6 +242,8 @@ func (s *Store) verifyImage(ctx context.Context, root *os.Root, id string) (Imag
 	// A base is standalone: the expected backing is empty and it is read
 	// shared-ro from the images root.
 	qimg := ImageRef{File: baseFile, Root: ImageRootImages, Path: path.Join(id, "root.qcow2"), Format: "qcow2"}
+	qemuStart := time.Now()
+	defer func() { cost.qemuImg = time.Since(qemuStart) }()
 	qinfo, err := s.imager.Info(ctx, qimg)
 	if err != nil {
 		return Image{}, fmt.Errorf("storage: image %s: %w", id, err)
@@ -233,6 +266,7 @@ func (s *Store) verifyImage(ctx context.Context, root *os.Root, id string) (Imag
 		RootVirtualSize:    qinfo.VirtualSize,
 		RootVirtualSizeGiB: ceilGiB(qinfo.VirtualSize),
 		RootSHA256:         strings.ToLower(m.Artifacts["root.qcow2"].SHA256),
+		Desktop:            slices.Contains(m.Features, "desktop"),
 	}, nil
 }
 

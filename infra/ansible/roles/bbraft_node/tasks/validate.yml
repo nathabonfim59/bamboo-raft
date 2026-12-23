@@ -153,12 +153,15 @@
       - bbraft_node_config_group is match('^[a-z_][a-z0-9_-]*$')
       - bbraft_node_token_owner is match('^[a-z_][a-z0-9_-]*$')
       - bbraft_node_token_group is match('^[a-z_][a-z0-9_-]*$')
+      - bbraft_node_server_tls_ca_owner is match('^[a-z_][a-z0-9_-]*$')
+      - bbraft_node_server_tls_ca_group is match('^[a-z_][a-z0-9_-]*$')
       - bbraft_node_kvm_group is match('^[a-z_][a-z0-9_-]*$')
       - bbraft_node_service is match('^[A-Za-z0-9_.@-]+$')
       - bbraft_node_config_dir | bbraft_node_path_valid
       - bbraft_node_data_dir | bbraft_node_path_valid
       - bbraft_node_image_dir | bbraft_node_path_valid
       - bbraft_node_token_file | bbraft_node_path_valid
+      - bbraft_node_server_tls_ca_path | bbraft_node_path_valid
       - bbraft_node_binary_path | bbraft_node_path_valid
       - bbraft_node_unit_path | bbraft_node_path_valid
       - bbraft_node_udev_rule_path | bbraft_node_path_valid
@@ -167,18 +170,21 @@
       - bbraft_node_data_dir != '/'
       - bbraft_node_image_dir != '/'
       - bbraft_node_token_file != '/'
+      - bbraft_node_server_tls_ca_path != '/'
       - bbraft_node_binary_path != '/'
       - bbraft_node_unit_path != '/'
       - bbraft_node_udev_rule_path != '/'
       - bbraft_node_modules_load_path != '/'
       - ([bbraft_node_config_dir, bbraft_node_data_dir, bbraft_node_image_dir] | unique | length) == 3
-      - ([bbraft_node_token_file, bbraft_node_binary_path, bbraft_node_unit_path, bbraft_node_udev_rule_path, bbraft_node_modules_load_path] | unique | length) == 5
+      - ([bbraft_node_token_file, bbraft_node_server_tls_ca_path, bbraft_node_binary_path, bbraft_node_unit_path, bbraft_node_udev_rule_path, bbraft_node_modules_load_path] | unique | length) == 6
       - bbraft_node_token_file not in [bbraft_node_config_dir, bbraft_node_data_dir, bbraft_node_image_dir]
+      - bbraft_node_server_tls_ca_path not in [bbraft_node_config_dir, bbraft_node_data_dir, bbraft_node_image_dir]
       - bbraft_node_binary_path not in [bbraft_node_config_dir, bbraft_node_data_dir, bbraft_node_image_dir]
       - bbraft_node_unit_path not in [bbraft_node_config_dir, bbraft_node_data_dir, bbraft_node_image_dir]
       - bbraft_node_udev_rule_path not in [bbraft_node_config_dir, bbraft_node_data_dir, bbraft_node_image_dir]
       - bbraft_node_modules_load_path not in [bbraft_node_config_dir, bbraft_node_data_dir, bbraft_node_image_dir]
       - bbraft_node_token_file.startswith(bbraft_node_config_dir ~ '/')
+      - bbraft_node_server_tls_ca_path.startswith(bbraft_node_config_dir ~ '/')
       - not bbraft_node_binary_path.startswith(bbraft_node_data_dir ~ '/')
       - not bbraft_node_binary_path.startswith(bbraft_node_image_dir ~ '/')
       - not bbraft_node_binary_path.startswith(bbraft_node_config_dir ~ '/')
@@ -200,6 +206,7 @@
       - bbraft_node_unit_mode is match('^0[0-7]{3}$')
       - bbraft_node_udev_mode is match('^0[0-7]{3}$')
       - bbraft_node_modules_load_mode is match('^0[0-7]{3}$')
+      - bbraft_node_server_tls_ca_mode is match('^0[0-7]{3}$')
       - bbraft_node_image_owner is match('^[a-z_][a-z0-9_-]*$')
       - bbraft_node_image_group is match('^[a-z_][a-z0-9_-]*$')
     fail_msg: >-
@@ -238,13 +245,15 @@
     that:
       - bbraft_node_config_owner == bbraft_node_data_owner
       - bbraft_node_token_owner == bbraft_node_data_owner
+      - bbraft_node_server_tls_ca_owner == bbraft_node_config_owner
       - bbraft_node_config_group == bbraft_node_data_group
       - bbraft_node_token_group == bbraft_node_data_group
+      - bbraft_node_server_tls_ca_group == bbraft_node_config_group
       - not (bbraft_node_manage_service | bool) or (bbraft_node_data_owner == 'root' and bbraft_node_data_group == 'root')
     fail_msg: >-
-      the data root, config directory and token must be root-owned by the one
-      jail supervisor owner (bbraft_node_data_owner/group, config and token
-      owner/group all equal, and root:root on a real host)
+      the data root, config directory, token and TLS CA must be root-owned by
+      the one jail supervisor owner (bbraft_node_data_owner/group, config,
+      token and CA owner/group all equal, and root:root on a real host)
     quiet: true
 
 - name: The token, data, image and binary permission policy is enforced
@@ -263,16 +272,18 @@
       - bbraft_node_unit_mode == '0644'
       - bbraft_node_udev_mode == '0644'
       - bbraft_node_modules_load_mode == '0644'
+      - bbraft_node_server_tls_ca_mode == '0644'
     fail_msg: >-
       the token must be owned by the service at 0600/0400, config 0750,
       data 0700, image directories 0555, image files 0444, the binary 0755 and
-      unit/udev/module files 0644; weaker or class-shadowed modes are refused
+      unit/udev/module/TLS-CA files 0644; weaker or class-shadowed modes are
+      refused
     quiet: true
 
 - name: The unit flags are valid
   ansible.builtin.assert:
     that:
-      - bbraft_node_server_addr | bbraft_node_server_addr_valid
+      - bbraft_node_server_addr | bbraft_node_server_addr_valid(bbraft_node_server_tls | bool)
       - (bbraft_node_id | length) == 0 or (bbraft_node_id is match('^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'))
       - (bbraft_node_default_image | length) == 0 or (bbraft_node_default_image is match('^[a-z0-9][a-z0-9._-]{0,63}$'))
       - bbraft_node_cpu_model is match('^[A-Za-z0-9._+-]{1,64}$')
@@ -285,11 +296,100 @@
       - bbraft_node_cpu_features | select('match', '^[+-](vmx|svm)$') | list | length == 0
       - (bbraft_node_boot_timeout | bbraft_node_go_duration) is string
     fail_msg: >-
-      server.addr must be localhost, loopback or a private IP with a port;
-      node.id/default-image/cpu-model must be plain identifiers; cpu-model
-      may not be host or max; node.cpu-nested must be auto, on or off;
-      cpu-features must be at most 32 distinct +name/-name toggles, never vmx/svm;
-      boot-timeout must be a positive Go duration
+      server.addr must be a host:port whose host is localhost, a loopback or a
+      private IP on a plaintext link, or any non-wildcard host with
+      bbraft_node_server_tls; node.id/default-image/cpu-model must be plain
+      identifiers; cpu-model may not be host or max; node.cpu-nested must be
+      auto, on or off; cpu-features must be at most 32 distinct +name/-name
+      toggles, never vmx/svm; boot-timeout must be a positive Go duration
+    quiet: true
+
+# Phase 2b TLS (D13). The three settings are a contract with the server side.
+# A CA bundle and a server name only make sense with TLS on; the CA is a
+# controller path, read and checked here, then installed at the fixed config
+# path the unit names.
+- name: The server link TLS inputs are complete and unambiguous
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_server_tls is sameas true or bbraft_node_server_tls is sameas false
+      - bbraft_node_server_tls_ca_file is string
+      - bbraft_node_server_tls_server_name is string
+      - (bbraft_node_server_tls | bool) or (bbraft_node_server_tls_ca_file | length == 0)
+      - (bbraft_node_server_tls | bool) or (bbraft_node_server_tls_server_name | length == 0)
+      - (bbraft_node_server_tls_ca_file | length == 0) or (bbraft_node_server_tls_ca_file | bbraft_node_path_valid)
+      - (bbraft_node_server_tls_server_name | length == 0) or (bbraft_node_server_tls_server_name is match('^[A-Za-z0-9:][A-Za-z0-9.:_-]{0,252}$'))
+    fail_msg: >-
+      bbraft_node_server_tls must be a boolean; with TLS off,
+      bbraft_node_server_tls_ca_file and bbraft_node_server_tls_server_name
+      must stay empty (the node refuses them without -server.tls); the CA file
+      is an absolute controller path and the server name a bare host name or
+      IP literal of at most 253 characters without whitespace
+    quiet: true
+
+- name: Read the TLS CA bundle source
+  ansible.builtin.stat:
+    path: "{{ bbraft_node_server_tls_ca_file }}"
+    get_checksum: false
+  delegate_to: localhost
+  become: false
+  register: bbraft_node_server_tls_ca_source
+  when:
+    - bbraft_node_server_tls | bool
+    - bbraft_node_server_tls_ca_file | length > 0
+
+# The node reads at most 1 MiB (-server.tls-ca-file, maxCAFileBytes) and
+# refuses an empty pool, so a wrong path stops here, before the unit exists.
+- name: The TLS CA bundle source is a bounded regular file
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_server_tls_ca_source.stat.exists
+      - bbraft_node_server_tls_ca_source.stat.isreg
+      - bbraft_node_server_tls_ca_source.stat.size > 0
+      - bbraft_node_server_tls_ca_source.stat.size <= 1048576
+    fail_msg: >-
+      {{ bbraft_node_server_tls_ca_file }} is missing, not a regular file,
+      empty or over the node's 1 MiB CA bundle limit
+    quiet: true
+  when:
+    - bbraft_node_server_tls | bool
+    - bbraft_node_server_tls_ca_file | length > 0
+
+- name: Read the TLS CA bundle source content
+  ansible.builtin.slurp:
+    src: "{{ bbraft_node_server_tls_ca_file }}"
+  delegate_to: localhost
+  become: false
+  register: bbraft_node_server_tls_ca_source_raw
+  when:
+    - bbraft_node_server_tls | bool
+    - bbraft_node_server_tls_ca_file | length > 0
+
+- name: The TLS CA bundle holds a PEM certificate
+  ansible.builtin.assert:
+    that: (bbraft_node_server_tls_ca_source_raw.content | b64decode) is search('-----BEGIN CERTIFICATE-----')
+    fail_msg: >-
+      {{ bbraft_node_server_tls_ca_file }} holds no PEM CERTIFICATE block;
+      bbraft-node would refuse to start with an empty verification pool
+    quiet: true
+  when:
+    - bbraft_node_server_tls | bool
+    - bbraft_node_server_tls_ca_file | length > 0
+
+# Phase 3 raw port publications (PublishPort) are DNATed on the SSH ingress:
+# a configured raw pool requires the address and interface it publishes on.
+# This implication is checked before the blanket completeness rules below so
+# a missing ingress names the pool that needs it.
+- name: A raw port pool requires its SSH ingress
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_raw_port_range is string
+      - (bbraft_node_raw_port_range | length == 0) or
+        ((bbraft_node_ssh_ingress_addr | length) > 0 and (bbraft_node_ssh_ingress_iface | length) > 0)
+    fail_msg: >-
+      bbraft_node_raw_port_range must be an inclusive min-max string (empty
+      disables raw ports); a configured pool publishes on the SSH ingress, so
+      bbraft_node_ssh_ingress_addr and bbraft_node_ssh_ingress_iface must be
+      set
     quiet: true
 
 # The role always deploys production TAP networking. The node binary also has
@@ -354,6 +454,64 @@
       guest prefix; the SSH ingress address is a unicast IPv4 address outside
       the guest prefix; and the port range is an inclusive 1024..65535
       min-max
+    quiet: true
+
+# These mirror cmd/bbraft-node's AI proxy flag checks (checkAIProxy): the role
+# never renders a forward the binary refuses at startup. The forward is off
+# (and renders no flag) while bbraft_node_aiproxy_forward is empty.
+- name: The AI proxy forward is valid
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_aiproxy_forward is string
+      - bbraft_node_aiproxy_server_name is string
+      - bbraft_node_aiproxy_ca_file is string
+      - (bbraft_node_aiproxy_forward | length == 0) or (bbraft_node_aiproxy_forward is match('^[A-Za-z0-9.-]+:[0-9]{1,5}$'))
+      - (bbraft_node_aiproxy_forward | length == 0) or
+        (bbraft_node_aiproxy_forward is not match('^[0-9]{1,3}([.][0-9]{1,3}){3}:') or (bbraft_node_aiproxy_server_name | length > 0))
+      - (bbraft_node_aiproxy_forward | length == 0) or
+        ((bbraft_node_aiproxy_port | string) is match('^[0-9]+$') and (bbraft_node_aiproxy_port | int) >= 1024 and (bbraft_node_aiproxy_port | int) <= 65535)
+      - (bbraft_node_aiproxy_forward | length == 0) or
+        ((bbraft_node_aiproxy_max_conns | string) is match('^[0-9]+$') and (bbraft_node_aiproxy_max_conns | int) >= 1 and (bbraft_node_aiproxy_max_conns | int) <= 65535)
+      - (bbraft_node_aiproxy_forward | length == 0) or
+        ((bbraft_node_aiproxy_max_conns_per_source | string) is match('^[0-9]+$') and (bbraft_node_aiproxy_max_conns_per_source | int) >= 1 and (bbraft_node_aiproxy_max_conns_per_source | int) <= (bbraft_node_aiproxy_max_conns | int))
+      - (bbraft_node_aiproxy_forward | length == 0) or (bbraft_node_aiproxy_idle_timeout | string) is match('^[0-9]+(s|m|h)$')
+      - (bbraft_node_aiproxy_forward | length == 0) or (bbraft_node_aiproxy_dial_timeout | string) is match('^[0-9]+(s|m)$')
+      - (bbraft_node_aiproxy_forward | length == 0) or (bbraft_node_aiproxy_ca_file | length == 0) or (bbraft_node_aiproxy_ca_file is match('^/[A-Za-z0-9._/-]+$'))
+    fail_msg: >-
+      the AI proxy flags are invalid: bbraft_node_aiproxy_forward is empty
+      (off) or host:port, bbraft_node_aiproxy_server_name is required when the
+      host is an IPv4 address, bbraft_node_aiproxy_port is 1024..65535, the
+      connection caps are integers in 1..65535 with the per-source cap at most
+      the node cap, the timeouts are durations such as 5m or 10s, and
+      bbraft_node_aiproxy_ca_file is empty or an absolute path
+    quiet: true
+
+# These mirror cmd/bbraft-node's Phase 3 flag checks (checkPhase3) plus the
+# raw port pool's relation to the SSH pool: the role never renders a Phase 3
+# configuration the binary refuses at startup. The SSH port range itself is
+# already validated above, so a disjoint comparison is safe here.
+- name: The Phase 3 flags are valid
+  ansible.builtin.assert:
+    that:
+      - (bbraft_node_raw_port_range | length == 0) or (bbraft_node_raw_port_range | bbraft_node_ssh_port_range_valid)
+      - (bbraft_node_raw_port_range | length == 0) or (bbraft_node_raw_port_range | bbraft_node_port_ranges_disjoint(bbraft_node_ssh_port_range))
+      - bbraft_node_port_streams_per_vm | bbraft_node_rate_valid
+      - (bbraft_node_port_streams_per_vm | bbraft_node_rate_int) >= 1
+      - (bbraft_node_port_streams_per_vm | bbraft_node_rate_int) <= 65535
+      - bbraft_node_port_streams | bbraft_node_rate_valid
+      - (bbraft_node_port_streams | bbraft_node_rate_int) >= (bbraft_node_port_streams_per_vm | bbraft_node_rate_int)
+      - (bbraft_node_port_streams | bbraft_node_rate_int) <= 2147483647
+      - bbraft_node_port_mark | bbraft_node_port_mark_valid
+      - bbraft_node_health_interval | bbraft_node_health_interval_valid
+    fail_msg: >-
+      the Phase 3 flags are invalid: bbraft_node_raw_port_range must be an
+      inclusive 1024..65535 min-max pool disjoint from
+      bbraft_node_ssh_port_range (empty disables raw ports),
+      bbraft_node_port_streams_per_vm an integer in 1..65535,
+      bbraft_node_port_streams an integer at least the per-VM bound and at
+      most 2147483647, bbraft_node_port_mark a non-zero 32-bit mark as
+      decimal or 0x hex text, and bbraft_node_health_interval a Go duration
+      between 1s and 5m
     quiet: true
 
 # These mirror cmd/bbraft-node's jail flag checks (options.jail), so the
@@ -478,7 +636,18 @@
       write_bps: "{{ bbraft_node_jail_io_write_bps | bbraft_node_rate_int }}"
       read_iops: "{{ bbraft_node_jail_io_read_iops | bbraft_node_rate_int }}"
       write_iops: "{{ bbraft_node_jail_io_write_iops | bbraft_node_rate_int }}"
+    bbraft_node_port_streams_per_vm_int: "{{ bbraft_node_port_streams_per_vm | bbraft_node_rate_int }}"
+    bbraft_node_port_streams_int: "{{ bbraft_node_port_streams | bbraft_node_rate_int }}"
     bbraft_node_chunk_cache_bytes_int: "{{ bbraft_node_chunk_cache_bytes | bbraft_node_uint }}"
+    bbraft_node_self_fence_seconds_int: "{{ bbraft_node_self_fence_seconds | bbraft_node_uint }}"
+    bbraft_node_lazy_fetch_parallel_int: "{{ bbraft_node_lazy_fetch_parallel | bbraft_node_uint }}"
+    bbraft_node_lazy_reconnect_seconds_int: "{{ bbraft_node_lazy_reconnect_seconds | bbraft_node_uint }}"
+    bbraft_node_memory_snapshots_max_int: "{{ bbraft_node_memory_snapshots_max | bbraft_node_uint }}"
+    bbraft_node_output_journal_max_int: "{{ bbraft_node_output_journal_max | bbraft_node_uint }}"
+    bbraft_node_output_journal_max_per_sandbox_int: "{{ bbraft_node_output_journal_max_per_sandbox | bbraft_node_uint }}"
+    bbraft_node_server_tls_flag: "{{ 'true' if (bbraft_node_server_tls | bool) else 'false' }}"
+    bbraft_node_server_tls_ca_enabled: >-
+      {{ (bbraft_node_server_tls | bool) and (bbraft_node_server_tls_ca_file | length > 0) }}
 
 # The limits mirror cmd/bbraft-node/config.go: vCPUs are uint32, and memory
 # and disk must fit their byte conversions.
@@ -499,6 +668,89 @@
   ansible.builtin.assert:
     that: bbraft_node_chunk_cache_bytes_int <= 9223372036854775807
     fail_msg: "bbraft_node_chunk_cache_bytes overflows the node's int64 byte count"
+    quiet: true
+
+# Phase 5 memory snapshots: the binary takes a uint64 but refuses anything
+# above math.MaxInt64 at start, so the role bounds it there.
+# Guest RAM reaches the node's helper in the clear, so the helper locks its
+# pages; swap is the second line of defence: a budget above 0 needs encrypted
+# swap or none, or the operator's explicit bbraft_node_allow_plain_swap.
+- name: The memory snapshot budget and swap state are valid
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_memory_snapshots_max_int <= 9223372036854775807
+      - bbraft_node_swap in ['encrypted', 'none', 'plain']
+      - bbraft_node_allow_plain_swap is sameas true or bbraft_node_allow_plain_swap is sameas false
+      - bbraft_node_memory_mode == '0700'
+      - bbraft_node_memory_dir | bbraft_node_path_valid
+      - bbraft_node_memory_dir == bbraft_node_data_dir ~ '/memory'
+    fail_msg: >-
+      bbraft_node_memory_snapshots_max overflows the node's int64 byte count
+      (it must be a byte count of at most 9223372036854775807; 0 is off), bbraft_node_swap one of encrypted, none or plain,
+      bbraft_node_allow_plain_swap a boolean, and the memory directory
+      <data dir>/memory at mode 0700
+    quiet: true
+
+- name: Memory snapshots need encrypted swap or no swap
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_memory_snapshots_max_int == 0 or bbraft_node_swap != 'plain' or (bbraft_node_allow_plain_swap | bool)
+    fail_msg: >-
+      bbraft_node_memory_snapshots_max is above 0 but the host's swap is plain
+      (bbraft_node_swap, which follows the swap role's swap_encrypt when it is
+      set): guest RAM could be written to disk. Encrypt the swap with the swap
+      role, set bbraft_node_swap to none on a host without swap, or accept the
+      risk with bbraft_node_allow_plain_swap: true
+    quiet: true
+
+# Phase 2b (D12, D17): the self-fence is off or at least the node's minimum
+# (30 s: an idle healthy link is heard about every 20 s) and at most an hour.
+# The minimum appears only in this task and in README.md, so a change to the
+# binary's node.MinSelfFenceSeconds is one line plus its invalid tests.
+- name: The self-fence setting is off or within the node's bounds
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_self_fence_seconds_int == 0 or (bbraft_node_self_fence_seconds_int >= 30 and bbraft_node_self_fence_seconds_int <= 3600)
+    fail_msg: >-
+      bbraft_node_self_fence_seconds must be 0 (off) or 30..3600 seconds; the
+      node refuses anything below 30 because an idle healthy link is heard
+      about every 20 s
+    quiet: true
+
+# The lazy restore knobs mirror cmd/bbraft-node's checkLazyFlags bounds.
+- name: The lazy restore settings are within the binary's bounds
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_lazy_fetch_parallel_int >= 1
+      - bbraft_node_lazy_fetch_parallel_int <= 64
+      - bbraft_node_lazy_reconnect_seconds_int >= 1
+      - bbraft_node_lazy_reconnect_seconds_int <= 3600
+      - bbraft_node_read_order_window | bbraft_node_go_duration_range('0s', '10m') is string
+      - bbraft_node_lazy_fetch_timeout | bbraft_node_go_duration_range('10s', '1h') is string
+    fail_msg: >-
+      bbraft_node_lazy_fetch_parallel must be 1..64,
+      bbraft_node_lazy_reconnect_seconds 1..3600,
+      bbraft_node_read_order_window a Go duration 0s..10m and
+      bbraft_node_lazy_fetch_timeout one 10s..1h
+    quiet: true
+
+# Phase 4: the same rules as cmd/bbraft-node (config.go, then
+# node.ValidateOutputJournal): a total of 1..2^60 bytes; a per-sandbox bound of
+# 0 (a quarter of the total, so the total is at least 4 * 128 KiB) or at least
+# 128 KiB and not above the total.
+- name: The output journal bounds are within the node's rules
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_output_journal_max_int >= 1
+      - bbraft_node_output_journal_max_int <= 1152921504606846976
+      - bbraft_node_output_journal_max_per_sandbox_int <= bbraft_node_output_journal_max_int
+      - bbraft_node_output_journal_max_per_sandbox_int != 0 or (bbraft_node_output_journal_max_int // 4) >= 131072
+      - bbraft_node_output_journal_max_per_sandbox_int == 0 or bbraft_node_output_journal_max_per_sandbox_int >= 131072
+    fail_msg: >-
+      bbraft_node_output_journal_max must be 1..1152921504606846976 bytes,
+      bbraft_node_output_journal_max_per_sandbox 0 (a quarter of the total) or
+      at least 131072 and not above the total, and with 0 the total at least
+      524288
     quiet: true
 
 - name: Select the object store mode

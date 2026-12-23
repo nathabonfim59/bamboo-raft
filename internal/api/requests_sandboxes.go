@@ -116,8 +116,8 @@ func (r CreateSandboxRequest) TTL() *int {
 	return r.TTLSeconds.Value
 }
 
-// HostedPortRequest is one entry of the create hostedPorts field. Port
-// hosting is outside the Phase 0.5 subset.
+// HostedPortRequest is one entry of the create hostedPorts field, and the
+// body of POST /api/v1/sandboxes/{sandboxId}/host.
 type HostedPortRequest struct {
 	Port      int     `json:"port"`
 	Public    *bool   `json:"public,omitzero"`
@@ -125,8 +125,8 @@ type HostedPortRequest struct {
 	Title     *string `json:"title,omitzero"`
 }
 
-// CreateSandboxFile is one entry of the create files field. Inline files are
-// outside the Phase 0.5 subset; the CLI uploads through an upload URL.
+// CreateSandboxFile is one entry of the create files field. Encoding says how
+// Content carries the bytes: utf8 (the default) or base64.
 type CreateSandboxFile struct {
 	Path     string `json:"path"`
 	Content  string `json:"content"`

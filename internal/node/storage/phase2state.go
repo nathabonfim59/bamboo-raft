@@ -215,10 +215,7 @@ func (s *Store) readVMFile(id, name string, limit int64) ([]byte, error) {
 	return raw, nil
 }
 
-// writeVMFile replaces vms/<id>/name atomically with writeManifest's
-// pattern: a fresh temporary file (never through a symlink), fsync, rename
-// over the name, then a directory sync. A failed directory sync after the
-// rename wraps ErrManifestDurabilityUnknown.
+// writeVMFile replaces vms/<id>/name atomically with writeFileAtomic.
 func (s *Store) writeVMFile(id, name string, data []byte) error {
 	if !ids.ValidSandbox(id) {
 		return fmt.Errorf("storage: %q is not a sandbox id", id)
@@ -228,34 +225,45 @@ func (s *Store) writeVMFile(id, name string, data []byte) error {
 		return fmt.Errorf("storage: open vm root %s: %w", id, err)
 	}
 	defer vmRoot.Close()
-	tmp := name + manifestTmpExt
-	if err := vmRoot.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("storage: vm %s: clear %s: %w", id, tmp, err)
+	if err := s.writeFileAtomic(vmRoot, name, data); err != nil {
+		return fmt.Errorf("storage: vm %s: %w", id, err)
 	}
-	f, err := vmRoot.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
+	return nil
+}
+
+// writeFileAtomic replaces name in root with writeManifest's pattern: a
+// fresh temporary file (never through a symlink), fsync, rename over the
+// name, then a directory sync. A failed directory sync after the rename
+// wraps ErrManifestDurabilityUnknown.
+func (s *Store) writeFileAtomic(root *os.Root, name string, data []byte) error {
+	tmp := name + manifestTmpExt
+	if err := root.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("clear %s: %w", tmp, err)
+	}
+	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW, 0o600)
 	if err != nil {
-		return fmt.Errorf("storage: vm %s: write %s: %w", id, name, err)
+		return fmt.Errorf("write %s: %w", name, err)
 	}
 	if _, err := f.Write(data); err != nil {
 		f.Close()
-		vmRoot.Remove(tmp)
-		return fmt.Errorf("storage: vm %s: write %s: %w", id, name, err)
+		root.Remove(tmp)
+		return fmt.Errorf("write %s: %w", name, err)
 	}
 	if err := s.cfg.Snapshots.SyncFile(f); err != nil {
 		f.Close()
-		vmRoot.Remove(tmp)
-		return fmt.Errorf("storage: vm %s: sync %s: %w", id, name, err)
+		root.Remove(tmp)
+		return fmt.Errorf("sync %s: %w", name, err)
 	}
 	if err := f.Close(); err != nil {
-		vmRoot.Remove(tmp)
-		return fmt.Errorf("storage: vm %s: close %s: %w", id, name, err)
+		root.Remove(tmp)
+		return fmt.Errorf("close %s: %w", name, err)
 	}
-	if err := s.cfg.Snapshots.Rename(vmRoot, tmp, name); err != nil {
-		vmRoot.Remove(tmp)
-		return fmt.Errorf("storage: vm %s: publish %s: %w", id, name, err)
+	if err := s.cfg.Snapshots.Rename(root, tmp, name); err != nil {
+		root.Remove(tmp)
+		return fmt.Errorf("publish %s: %w", name, err)
 	}
-	if err := s.cfg.Snapshots.SyncDir(vmRoot, "."); err != nil {
-		return fmt.Errorf("storage: vm %s: sync dir: %w:%w", id, ErrManifestDurabilityUnknown, err)
+	if err := s.cfg.Snapshots.SyncDir(root, "."); err != nil {
+		return fmt.Errorf("sync dir: %w:%w", ErrManifestDurabilityUnknown, err)
 	}
 	return nil
 }

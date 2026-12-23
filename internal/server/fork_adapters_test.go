@@ -42,6 +42,15 @@ type forkTestStore struct {
 	// replayed is the fork a keyed replay returns; empty ID means not found.
 	replayed db.Sandbox
 	replays  int
+	// needs is the answer of StartNeedsEnvironment, asked what it was asked.
+	needs    bool
+	needsErr error
+	asked    []db.StartRequest
+}
+
+func (s *forkTestStore) StartNeedsEnvironment(_ context.Context, r db.StartRequest) (bool, error) {
+	s.asked = append(s.asked, r)
+	return s.needs, s.needsErr
 }
 
 func (s *forkTestStore) ReplayFork(context.Context, uuid.UUID, string, []byte) (db.CreateSandboxResult, bool, error) {

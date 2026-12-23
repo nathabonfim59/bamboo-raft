@@ -84,7 +84,7 @@ func TestCompareCandidates(t *testing.T) {
 		{[]string{"c", "d"}, []string{"c", "d", "a", "b"}},
 	} {
 		got := slices.Clone(cands)
-		slices.SortFunc(got, func(x, y Candidate) int { return compareCandidates(tc.prefer, x, y) })
+		rankCandidates(PlaceRequest{Prefer: tc.prefer}, got)
 		ids := make([]string, len(got))
 		for i, c := range got {
 			ids[i] = c.Node.ID

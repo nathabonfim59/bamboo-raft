@@ -345,7 +345,7 @@ func TestRunToolUnprovenReapRetains(t *testing.T) {
 	m.hooks.kill = func(*processHandle) error { return nil } // set before any spawn, never changed
 	target := jailerToolTarget(t, os.O_RDONLY)
 	spec := jailerToolSpec("/usr/bin/sleep", target)
-	spec.Timeout = 200 * time.Millisecond
+	spec.Timeout = 3 * time.Second // it counts from before the launch
 	_, err := m.RunTool(t.Context(), spec)
 	if !errors.Is(err, ErrToolRetained) {
 		t.Fatalf("RunTool = %v, want ErrToolRetained", err)

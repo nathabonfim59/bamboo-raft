@@ -15,18 +15,53 @@ import (
 // live. A generation is live when it is pending (an attempt may still be
 // writing it, for every sandbox) or purge-free and one of:
 //
-//  1. on a sandbox that is neither deleted nor expired: its chain's latest
-//     completed generation, or a completed one cut after the history cutoff;
-//  2. the restore source of such a sandbox, until the sandbox has a completed
-//     generation of its own on its current chain cut after the restore;
+//  1. on a sandbox that is neither deleted nor expired, and not deleted by
+//     its owner itself: its chain's latest completed generation, or a
+//     completed one cut after the history cutoff. "Latest" counts deleted
+//     generations too, so deleting the newest does not bring the one before
+//     it back beyond the history;
+//  2. the restore source of such a sandbox while its restore is pending
+//     (hydration_pending: a lazily restored disk may still read the source's
+//     chunks from the object store, also once a newer generation of its own
+//     exists, since that generation can name new chunks for data the backing
+//     still serves partly from the source), and after that until the sandbox
+//     has a completed generation of its own on its current chain cut after
+//     hydrated_at. Admission records the source, so a pending row always has
+//     one; the accepted cost is that a create whose restore failed keeps its
+//     source live while the errored sandbox is not deleted;
 //  3. on such a sandbox, newer than the chain's latest completed generation in
 //     any status (a failed or abandoned attempt may have written a manifest
 //     the next attempt skipped chunks for);
-//  4. pinned by a live saved snapshot, or by a queued or running job.
+//  4. pinned by a live saved snapshot, or by a queued or running job;
+//  5. the good generation of such a sandbox (good_generation_id), unless its
+//     owner deleted it: its VM failed, so the generation its stop cut
+//     afterwards is only crash-consistent, and this is the newest one from
+//     before. The next READY clears it; a saved snapshot or a fork of the
+//     newer one does not;
+//  6. deleted by its owner but still its chain's newest completed generation,
+//     on such a sandbox whose disk is on a node (node_id or disk_node_id):
+//     the node's next snapshot of that disk reuses the chunks of its last
+//     manifest without uploading them again, for a running VM and a stopped
+//     kept disk alike. It lets go when a newer generation completes, the disk
+//     leaves every node, or the sandbox is deleted or expires.
+//
+// Rules 2, 4 and 6 hold for a generation its owner deleted: a fork, a saved
+// snapshot or the next generation still reads its data.
 const gcLiveSQL = `
 	SELECT g.id FROM snapshots g
 	WHERE g.status = 'pending' OR (g.purged_at IS NULL AND (
-		EXISTS (
+		(g.deleted_at IS NULL AND ` + gcOwnChainSQL + `)
+		OR ` + gcForkSourceSQL + `
+		OR ` + gcSavedSQL + `
+		OR ` + gcJobSQL + `
+		OR (g.deleted_at IS NULL AND ` + gcGoodSQL + `)
+		OR ` + gcHeldNewestSQL + `))`
+
+// The liveness rules of gcLiveSQL over a generation row g, one fragment each,
+// so that a deletion's proof can say which rule keeps a generation.
+const (
+	// gcOwnChainSQL: rules 1 and 3 (the deleted_at test is the caller's).
+	gcOwnChainSQL = `EXISTS (
 			SELECT 1 FROM sandboxes s
 			WHERE s.id = g.sandbox_id AND s.chain_id = g.chain_id
 			  AND s.deleted_at IS NULL AND s.data_expired_at IS NULL
@@ -37,22 +72,49 @@ const gcLiveSQL = `
 				ELSE g.generation > COALESCE((
 					SELECT max(c.generation) FROM snapshots c
 					WHERE c.chain_id = g.chain_id AND c.status = 'completed'), -1)
-			  END)
-		OR EXISTS (
+			  END)`
+	// gcAttemptSQL: rule 3 alone (a newer attempt in any status), for the
+	// reasons of a proof.
+	gcAttemptSQL = `(g.status <> 'completed' AND EXISTS (
+			SELECT 1 FROM sandboxes s
+			WHERE s.id = g.sandbox_id AND s.chain_id = g.chain_id
+			  AND s.deleted_at IS NULL AND s.data_expired_at IS NULL
+			  AND g.generation > COALESCE((
+					SELECT max(c.generation) FROM snapshots c
+					WHERE c.chain_id = g.chain_id AND c.status = 'completed'), -1)))`
+	// gcForkSourceSQL: rule 2.
+	gcForkSourceSQL = `EXISTS (
 			SELECT 1 FROM sandboxes s
 			WHERE s.restore_source_generation_id = g.id
 			  AND s.deleted_at IS NULL AND s.data_expired_at IS NULL
-			  AND NOT EXISTS (
+			  AND (s.hydration_pending OR NOT EXISTS (
 				SELECT 1 FROM snapshots n
 				WHERE n.sandbox_id = s.id AND n.chain_id = s.chain_id
-				  AND n.status = 'completed' AND n.cut_at > s.hydrated_at))
-		OR EXISTS (
+				  AND n.status = 'completed' AND n.cut_at > s.hydrated_at)))`
+	// gcSavedSQL: rule 4, a saved snapshot.
+	gcSavedSQL = `EXISTS (
 			SELECT 1 FROM saved_snapshots v
 			WHERE v.generation_id = g.id AND v.deleted_at IS NULL
-			  AND v.retired_at IS NULL AND v.status IN ('saving', 'ready'))
-		OR EXISTS (
+			  AND v.retired_at IS NULL AND v.status IN ('saving', 'ready'))`
+	// gcJobSQL: rule 4, a job.
+	gcJobSQL = `EXISTS (
 			SELECT 1 FROM jobs j
-			WHERE j.source_generation_id = g.id AND j.state IN ('queued', 'running'))))`
+			WHERE j.source_generation_id = g.id AND j.state IN ('queued', 'running'))`
+	// gcGoodSQL: rule 5 (the deleted_at test is the caller's).
+	gcGoodSQL = `EXISTS (
+			SELECT 1 FROM sandboxes s
+			WHERE s.good_generation_id = g.id
+			  AND s.deleted_at IS NULL AND s.data_expired_at IS NULL)`
+	// gcHeldNewestSQL: rule 6.
+	gcHeldNewestSQL = `(g.deleted_at IS NOT NULL AND g.status = 'completed' AND EXISTS (
+			SELECT 1 FROM sandboxes s
+			WHERE s.id = g.sandbox_id AND s.chain_id = g.chain_id
+			  AND s.deleted_at IS NULL AND s.data_expired_at IS NULL
+			  AND (s.node_id IS NOT NULL OR s.disk_node_id IS NOT NULL)
+			  AND g.generation = (
+				SELECT max(c.generation) FROM snapshots c
+				WHERE c.chain_id = g.chain_id AND c.status = 'completed')))`
+)
 
 // GCLiveGeneration is one generation the collector must keep.
 type GCLiveGeneration struct {

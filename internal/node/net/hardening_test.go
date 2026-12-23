@@ -2,7 +2,9 @@ package nodenet
 
 import (
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -22,6 +24,14 @@ type hardeningVars struct {
 	OpenUDPPorts []int
 	// VMBridgeInterfaces are the bridges the forward chain accepts IPv4 on.
 	VMBridgeInterfaces []string
+	// VMForwardPorts are the guest-facing ports the input chain accepts.
+	VMForwardPorts []hardeningForwardPort
+}
+
+// hardeningForwardPort is one hardening_vm_forward_ports entry.
+type hardeningForwardPort struct {
+	Interface, Address string
+	Port               int
 }
 
 // renderHardeningTemplate reads and renders the role template with vars. It
@@ -61,7 +71,8 @@ func renderBlock(lines []string, start int, ctx map[string]string, vars hardenin
 			if !ok {
 				return "", 0, fmt.Errorf("unsupported for directive %q", trimmed)
 			}
-			items, err := templateItems(strings.TrimSpace(expr), vars)
+			name = strings.TrimSpace(name)
+			items, err := templateItems(name, strings.TrimSpace(expr), vars)
 			if err != nil {
 				return "", 0, err
 			}
@@ -70,11 +81,11 @@ func renderBlock(lines []string, start int, ctx map[string]string, vars hardenin
 				return "", 0, err
 			}
 			for _, item := range items {
-				inner := ctx
+				inner := maps.Clone(ctx)
 				if inner == nil {
 					inner = make(map[string]string, 1)
 				}
-				inner[strings.TrimSpace(name)] = item
+				maps.Copy(inner, item)
 				rendered, _, err := renderBlock(lines[i+1:end], 0, inner, vars, "")
 				if err != nil {
 					return "", 0, err
@@ -148,12 +159,32 @@ func templateBlockEnd(lines []string, start int, kind string) (int, error) {
 	return 0, fmt.Errorf("unterminated %s block at line %d", kind, start+1)
 }
 
-func templateItems(expr string, vars hardeningVars) ([]string, error) {
+// templateItems returns the loop variable bindings of each iteration of a for
+// block over expr: the plain value under name, or one name.field binding per
+// field of a forward port entry.
+func templateItems(name, expr string, vars hardeningVars) ([]map[string]string, error) {
+	plain := func(values []string) []map[string]string {
+		out := make([]map[string]string, len(values))
+		for i, v := range values {
+			out[i] = map[string]string{name: v}
+		}
+		return out
+	}
 	switch strings.TrimSpace(strings.TrimSuffix(expr, "| default([])")) {
 	case "hardening_trusted_interfaces":
-		return vars.TrustedInterfaces, nil
+		return plain(vars.TrustedInterfaces), nil
 	case "hardening_vm_bridge_interfaces":
-		return vars.VMBridgeInterfaces, nil
+		return plain(vars.VMBridgeInterfaces), nil
+	case "hardening_vm_forward_ports":
+		out := make([]map[string]string, len(vars.VMForwardPorts))
+		for i, f := range vars.VMForwardPorts {
+			out[i] = map[string]string{
+				name + ".interface": f.Interface,
+				name + ".address":   f.Address,
+				name + ".port":      strconv.Itoa(f.Port),
+			}
+		}
+		return out, nil
 	default:
 		return nil, fmt.Errorf("unsupported for expression %q", expr)
 	}
@@ -235,6 +266,31 @@ func TestRenderHardeningTemplate(t *testing.T) {
 	}
 	if strings.Contains(rendered, "{{") || strings.Contains(rendered, "{%") {
 		t.Error("rendered template still contains template syntax")
+	}
+
+	// The forward ports render one scoped accept each, nothing by default.
+	withPorts := renderHardeningTemplate(t, hardeningVars{
+		VMBridgeInterfaces: []string{"bbraft0"},
+		VMForwardPorts: []hardeningForwardPort{
+			{Interface: "bbraft0", Address: "10.42.0.1", Port: 8480},
+			{Interface: "bbraft0", Address: "10.42.0.1", Port: 8481},
+		},
+	})
+	var got []string
+	for line := range strings.SplitSeq(withPorts, "\n") {
+		if strings.Contains(line, "tcp dport") {
+			got = append(got, strings.TrimSpace(line))
+		}
+	}
+	wantPorts := []string{
+		`iifname "bbraft0" ip daddr 10.42.0.1 tcp dport 8480 accept`,
+		`iifname "bbraft0" ip daddr 10.42.0.1 tcp dport 8481 accept`,
+	}
+	if !slices.Equal(got, wantPorts) {
+		t.Errorf("forward port rules = %q, want %q", got, wantPorts)
+	}
+	if strings.Contains(renderHardeningTemplate(t, hardeningVars{VMBridgeInterfaces: []string{"bbraft0"}}), "tcp dport") {
+		t.Error("an empty forward port list rendered a tcp dport rule")
 	}
 
 	// The default empty bridge list keeps a host that routes nothing.

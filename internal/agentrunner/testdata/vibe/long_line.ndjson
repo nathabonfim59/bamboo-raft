@@ -1,0 +1,3 @@
+# hand-written: a line over the limit is skipped, the next one is read.
+#long-line 67108864
+{"id":"assistant-after","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","createdAt":1,"updatedAt":1,"generationStatus":"completed","type":"message","role":"assistant","content":[{"type":"text","text":"After"}],"source":"harness","outcome":{"type":"committed"}}

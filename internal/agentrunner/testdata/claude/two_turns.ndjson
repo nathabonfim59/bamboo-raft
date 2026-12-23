@@ -1,0 +1,9 @@
+# hand-written from the documented stream-json format; M0 replaces it with a recording.
+# Two turns of one long-lived process: the second one has no init (Claude prints it once).
+#wait-user
+{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","cwd":"/work","tools":[]}
+{"type":"assistant","message":{"id":"msg_a1","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"First"}]},"parent_tool_use_id":null,"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"First","session_id":"sess-1","modelUsage":{"claude-test-1":{"inputTokens":3,"outputTokens":1}}}
+#wait-user
+{"type":"assistant","message":{"id":"msg_a2","model":"claude-test-1","role":"assistant","content":[{"type":"text","text":"Second"}]},"parent_tool_use_id":null,"session_id":"sess-1"}
+{"type":"result","subtype":"success","is_error":false,"result":"Second","session_id":"sess-1","modelUsage":{"claude-test-1":{"inputTokens":3,"outputTokens":1}}}

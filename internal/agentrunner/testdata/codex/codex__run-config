@@ -1,0 +1,17 @@
+#M0-ENCODING raw
+# base URL set through: ~/.codex/config.toml: model_provider mock, [model_providers.mock] base_url, env_key OPENAI_API_KEY
+# --- /home/user/.codex/config.toml (after the run)
+model = "mock-model"
+model_provider = "mock"
+approval_policy = "never"
+sandbox_mode = "danger-full-access"
+
+[model_providers.mock]
+name = "mock"
+base_url = "http://127.0.0.1:18080/openai/v1"
+env_key = "OPENAI_API_KEY"
+wire_api = "responses"
+# environment set for the run (the key is a dummy):
+#   OPENAI_API_KEY=sk-mock-not-a-key
+#   CODEX_HOME=/home/user/.codex
+# command: /home/user/.local/bin/codex app-server

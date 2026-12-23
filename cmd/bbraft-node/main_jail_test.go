@@ -140,7 +140,7 @@ func withJailFakes(t *testing.T, d deps, s *spy, dataDir, imageDir string) *jail
 				return node.CPUEvidence{}, err
 			}
 		}
-		return node.CPUEvidence{QEMUVersion: "10.0.0", Option: opts.Option, Host: opts.Host, Status: "prelaunch", PID: 4242}, nil
+		return node.CPUEvidence{QEMUVersion: "10.0.0", Machine: "pc-q35-10.0", Option: opts.Option, Host: opts.Host, Status: "prelaunch", PID: 4242}, nil
 	}
 	f.d.closeJailer = func(jm *jailer.Manager) error {
 		s.add("closeJailer")
@@ -544,5 +544,48 @@ func TestMainDispatchesHelperFirst(t *testing.T) {
 	}
 	if strings.Contains(string(out), "flag") || strings.Contains(string(out), "network-mode") || strings.Contains(string(out), "token") {
 		t.Fatalf("main parsed flags, environment or credentials before the helper: %s", out)
+	}
+}
+
+// TestRunJailedPinsTheProbedMachine: the machine the jailed probe resolved is
+// handed to the jailer (SetMachine, before any guest launch) and to the node
+// manager's config.
+func TestRunJailedPinsTheProbedMachine(t *testing.T) {
+	f := newJailFixture(t)
+	if err := f.run(t); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.jm.Machine(); got != "pc-q35-10.0" {
+		t.Fatalf("jailer machine %q, want pc-q35-10.0", got)
+	}
+	if got := f.s.nodeCfg.Machine; got != "pc-q35-10.0" {
+		t.Fatalf("node config machine %q, want pc-q35-10.0", got)
+	}
+}
+
+// TestRunJailedProbeWithoutMachineRefusesToStart: a probe that resolved no
+// versioned machine fails the start before the manager is built or anything
+// is served, and no machine is set on the jailer.
+func TestRunJailedProbeWithoutMachineRefusesToStart(t *testing.T) {
+	for _, machine := range []string{"", "q35", "pc-q35-10.0,accel=tcg"} {
+		f := newJailFixture(t)
+		probe := f.d.probeJailed
+		f.d.probeJailed = func(ctx context.Context, jm *jailer.Manager, rc *node.JailReclaimer, opts node.JailProbeOptions) (node.CPUEvidence, error) {
+			ev, err := probe(ctx, jm, rc, opts)
+			ev.Machine = machine
+			return ev, err
+		}
+		err := f.run(t)
+		if err == nil || !strings.Contains(err.Error(), "versioned q35 machine type") {
+			t.Fatalf("machine %q: run = %v, want a refusal naming the machine type", machine, err)
+		}
+		for _, step := range f.s.snapshot() {
+			if step == "newManager" || step == "serve" || step == "newNetwork" {
+				t.Fatalf("machine %q: ran %q after the refusal; steps %v", machine, step, f.s.snapshot())
+			}
+		}
+		if got := f.jm.Machine(); got != "" {
+			t.Fatalf("machine %q: the jailer was given %q", machine, got)
+		}
 	}
 }

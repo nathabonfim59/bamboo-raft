@@ -1,0 +1,66 @@
+# What throwaway EC2 test machines need to be reached over SSM: an instance
+# profile that may talk to Systems Manager and nothing else, and a security
+# group without inbound rules. Plus a monthly budget for the whole account,
+# which only reports: AWS's cost data is hours old. Applied by
+# ../aws-test-machines.yml.
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SSM access for throwaway test machines
+
+Parameters:
+  ProfileName: { Type: String }
+  GroupName: { Type: String }
+  BudgetUSD: { Type: Number }
+  BudgetEmail: { Type: String, Default: "" }
+
+Conditions:
+  HasEmail: !Not [!Equals [!Ref BudgetEmail, ""]]
+
+Resources:
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref ProfileName
+      Description: "Throwaway test machines: SSM access only"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Ref ProfileName
+      Roles: [!Ref Role]
+
+  # In the region's default VPC. No ingress rule: SSM agents dial out.
+  Group:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Ref GroupName
+      GroupDescription: "test machines: no inbound access"
+
+  Budget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        # No BudgetName: a change of the alerts replaces the budget, and the new
+        # one exists beside the old for a moment.
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: { Amount: !Ref BudgetUSD, Unit: USD }
+        CostTypes: { IncludeCredit: false, IncludeRefund: false }
+      NotificationsWithSubscribers: !If
+        - HasEmail
+        - - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50 }
+            Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+          - Notification: { NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100 }
+            Subscribers: [{ SubscriptionType: EMAIL, Address: !Ref BudgetEmail }]
+        - !Ref AWS::NoValue
+
+Outputs:
+  ProfileName: { Value: !Ref Profile }
+  GroupId: { Value: !GetAtt Group.GroupId }

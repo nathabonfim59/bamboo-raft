@@ -168,21 +168,21 @@ func TestRecordRecoverEventLeaseFencing(t *testing.T) {
 	job := phase1ClaimKind(t, s, "recover-worker", db.JobRecover)
 
 	// Wrong token or wrong worker is fenced off.
-	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", uuid.NewV7(), own, sbx.ID, db.EventInput{Type: "sandbox.recovered"}); !errors.Is(err, db.ErrJobNotLeased) {
+	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", uuid.NewV7(), own, sbx.ID, db.EventInput{Type: "recover.reset"}); !errors.Is(err, db.ErrJobNotLeased) {
 		t.Fatalf("wrong token: %v, want ErrJobNotLeased", err)
 	}
-	if err := s.RecordRecoverEvent(t.Context(), job.ID, "other-worker", job.LeaseToken, own, sbx.ID, db.EventInput{Type: "sandbox.recovered"}); !errors.Is(err, db.ErrJobNotLeased) {
+	if err := s.RecordRecoverEvent(t.Context(), job.ID, "other-worker", job.LeaseToken, own, sbx.ID, db.EventInput{Type: "recover.reset"}); !errors.Is(err, db.ErrJobNotLeased) {
 		t.Fatalf("wrong worker: %v, want ErrJobNotLeased", err)
 	}
-	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", job.LeaseToken, other, sbx.ID, db.EventInput{Type: "sandbox.recovered"}); !errors.Is(err, db.ErrJobNotLeased) {
+	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", job.LeaseToken, other, sbx.ID, db.EventInput{Type: "recover.reset"}); !errors.Is(err, db.ErrJobNotLeased) {
 		t.Fatalf("foreign owner: %v, want ErrJobNotLeased", err)
 	}
 
 	// Live claim writes the event.
-	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", job.LeaseToken, own, sbx.ID, db.EventInput{Type: "sandbox.recovered"}); err != nil {
+	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", job.LeaseToken, own, sbx.ID, db.EventInput{Type: "recover.reset"}); err != nil {
 		t.Fatalf("RecordRecoverEvent: %v", err)
 	}
-	if n := count(t, s, `SELECT count(*) FROM sandbox_events WHERE sandbox_id = $1 AND type = 'sandbox.recovered'`, sbx.ID); n != 1 {
+	if n := count(t, s, `SELECT count(*) FROM sandbox_events WHERE sandbox_id = $1 AND type = 'recover.reset'`, sbx.ID); n != 1 {
 		t.Fatalf("recovered events = %d, want 1", n)
 	}
 
@@ -190,10 +190,10 @@ func TestRecordRecoverEventLeaseFencing(t *testing.T) {
 	if _, err := s.Pool().Exec(t.Context(), `UPDATE jobs SET leased_until = now() - interval '1 second' WHERE id = $1`, job.ID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", job.LeaseToken, own, sbx.ID, db.EventInput{Type: "sandbox.recovered"}); !errors.Is(err, db.ErrJobNotLeased) {
+	if err := s.RecordRecoverEvent(t.Context(), job.ID, "recover-worker", job.LeaseToken, own, sbx.ID, db.EventInput{Type: "recover.reset"}); !errors.Is(err, db.ErrJobNotLeased) {
 		t.Fatalf("expired lease: %v, want ErrJobNotLeased", err)
 	}
-	if n := count(t, s, `SELECT count(*) FROM sandbox_events WHERE sandbox_id = $1 AND type = 'sandbox.recovered'`, sbx.ID); n != 1 {
+	if n := count(t, s, `SELECT count(*) FROM sandbox_events WHERE sandbox_id = $1 AND type = 'recover.reset'`, sbx.ID); n != 1 {
 		t.Fatalf("recovered events after expired lease = %d, want 1", n)
 	}
 }

@@ -118,7 +118,7 @@ func TestStopRequestValidation(t *testing.T) {
 		{name: "wrong process", owner: processTestOwner, processID: "7", seed: true, status: db.CommandRunning,
 			mutate: func(r *db.CommandRecord) { r.ProcessID = 8 }, want: http.StatusInternalServerError, code: "http_500"},
 		{name: "wrong mode", owner: processTestOwner, processID: "7", seed: true, status: db.CommandRunning,
-			mutate: func(r *db.CommandRecord) { r.Mode = "sync" }, want: http.StatusInternalServerError, code: "http_500"},
+			mutate: func(r *db.CommandRecord) { r.Mode = "sync" }, want: http.StatusNotFound, code: "not_found"},
 		{name: "unknown status", owner: processTestOwner, processID: "7", seed: true, status: db.CommandStatus("future"), want: http.StatusInternalServerError, code: "http_500"},
 		{name: "not ready sandbox", owner: processTestOwner, processID: "7", seed: true, status: db.CommandRunning,
 			targets: []api.CommandTarget{{State: api.StateArchived}}, want: http.StatusConflict, code: "sandbox_not_ready"},

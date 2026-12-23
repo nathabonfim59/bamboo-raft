@@ -308,7 +308,8 @@ func TestJailedWatchHoldsGateThroughSettlement(t *testing.T) {
 	if _, ok := j.jail.Record(id); ok || j.vmRef(id) != (jailer.Ref{}) {
 		t.Fatal("the exited VM's jail was not released")
 	}
-	if j.netReleases() != 1 || j.reserved() != (resources{}) {
+	// Only the disk stays reserved: the VM was READY, so StartVM can need it.
+	if j.netReleases() != 1 || j.reserved() != (resources{diskGiB: defaultTestBaseGiB}) {
 		t.Fatalf("after settlement: network releases %d, reserved %+v", j.netReleases(), j.reserved())
 	}
 	if j.state(t, id).GetState() != nodev1.VMState_VM_STATE_FAILED {
@@ -637,7 +638,7 @@ func jailPrepare(t *testing.T, dataDir, imageDir, id string, state func(s *stora
 
 func jailIntent(t *testing.T, id, attempt string) func(*storage.Store) {
 	return func(s *storage.Store) {
-		if err := s.WriteJailedLaunchIntent(t.Context(), id, attempt, strings.Repeat("ab", 32)); err != nil {
+		if err := s.WriteJailedLaunchIntent(t.Context(), id, attempt, strings.Repeat("ab", 32), ""); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -829,7 +830,7 @@ func TestJailedRecoveryUninstalledImageWithRecord(t *testing.T) {
 func jailLiveHelper(t *testing.T, argv []string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Env = append(os.Environ(), jailArgvHelperEnv+"=1")
+	cmd.Env = append(os.Environ(), jailArgvHelperEnv+"=1", jailRaceEnv)
 	readyR, readyW, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -967,7 +968,7 @@ func (f *jailLiveFixture) prepareVM(t *testing.T, s *storage.Store) {
 		rec = f.record(t, jailIdentityOf(t, pins.Control), jailIdentityOf(t, pins.Console), jailIdentityOf(t, pins.Overlay))
 		pins.Close()
 	}
-	if err := s.WriteJailedLaunchIntent(t.Context(), f.id, f.attempt, f.argvDigest); err != nil {
+	if err := s.WriteJailedLaunchIntent(t.Context(), f.id, f.attempt, f.argvDigest, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.CommitRunning(f.id, f.helper.Process.Pid); err != nil {
@@ -1063,7 +1064,7 @@ func TestJailedRecoveryRefusesUnsafeStartup(t *testing.T) {
 		pinned, cmd := pinnedHelper(t)
 		jailNewFails(t, newFakeJail(t), id, func(t *testing.T, dataDir, imageDir string) {
 			jailPrepare(t, dataDir, imageDir, id, func(s *storage.Store) {
-				if err := s.WriteLaunchIntent(id); err != nil {
+				if err := s.WriteLaunchIntent(id, ""); err != nil {
 					t.Fatal(err)
 				}
 			})

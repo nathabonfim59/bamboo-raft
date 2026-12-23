@@ -216,7 +216,8 @@ func TestBootFailureKeepsFailedRecordAndReleasesCapacity(t *testing.T) {
 }
 
 func TestVMDiesPreservesRecordAndDisk(t *testing.T) {
-	h := newHarness(t, harnessOptions{capacity: &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 1}})
+	// Compute for one VM, disk for two: the dead VM's disk stays reserved.
+	h := newHarness(t, harnessOptions{capacity: &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 2}})
 	id := ids.Sandbox()
 	h.create(id, &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 1})
 	proc := h.launcher.lastProcess()
@@ -237,7 +238,13 @@ func TestVMDiesPreservesRecordAndDisk(t *testing.T) {
 	if err != nil || len(list.Vms) != 1 || list.Vms[0].GetState() != nodev1.VMState_VM_STATE_FAILED {
 		t.Fatalf("ListVMs = %v, %v", list, err)
 	}
-	// Runtime capacity was released while the disk stays.
+	// Compute is released while the disk stays, shortly after FAILED shows:
+	// the exit watcher settles the jail and the network in between.
+	waitFor(t, "compute release", func() bool {
+		h.mg.mu.Lock()
+		defer h.mg.mu.Unlock()
+		return h.mg.reserved.vcpus == 0 && h.mg.reserved.memoryMib == 0
+	})
 	h.create(ids.Sandbox(), &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 1})
 	h.delete(id)
 }

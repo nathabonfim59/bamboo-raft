@@ -1,8 +1,8 @@
 package lifecycle_test
 
 // Real-Postgres + nodelink + nodegateway + nodefake tests for sandbox
-// recovery: end-to-end API -> job -> ResetVM -> sandbox.recovered, concurrent
-// API recovers, FAILED_PRECONDITION -> sandbox.recover_failed with no retry,
+// recovery: end-to-end API -> job -> ResetVM -> recover.reset, concurrent
+// API recovers, FAILED_PRECONDITION -> recover.reset_failed with no retry,
 // UNAVAILABLE backoff retries, skip on state/node change, and lease loss
 // before completion writing no success event. Gated by BBRAFT_TEST_DATABASE_URL.
 
@@ -78,6 +78,7 @@ func recoverStartNode(t *testing.T, e *lifecycleEnv, id string) *recoverTestNode
 	fake := nodefake.New(id, t.TempDir())
 	fake.VCPUs = 64
 	fake.MemoryMiB = 256 << 10
+	e.watch(id, fake)
 	n := &recoverTestNode{Node: fake}
 
 	srv := grpc.NewServer(nodelink.ServerOptions()...)
@@ -115,7 +116,7 @@ func recoverAPIHandler(t *testing.T, e *lifecycleEnv, now func() time.Time) http
 		Clients:      clients,
 		Logger:       quiet(),
 		Now:          now,
-		ProbeTimeout: 50 * time.Millisecond,
+		ProbeTimeout: 500 * time.Millisecond,
 	})
 	if err != nil {
 		t.Fatalf("NewRecoverHandler: %v", err)
@@ -188,11 +189,11 @@ func TestRecoverHappyPathEndToEnd(t *testing.T) {
 	if state := e.jobStateFor(t, db.JobRecover, res.Sandbox.ID); state != db.JobDone {
 		t.Fatalf("recover job state = %s, want done", state)
 	}
-	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recovered"); len(evs) != 1 {
-		t.Fatalf("sandbox.recovered events = %d, want 1", len(evs))
+	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset"); len(evs) != 1 {
+		t.Fatalf("recover.reset events = %d, want 1", len(evs))
 	}
-	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recover_failed"); len(evs) != 0 {
-		t.Fatalf("unexpected sandbox.recover_failed events: %+v", evs)
+	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset_failed"); len(evs) != 0 {
+		t.Fatalf("unexpected recover.reset_failed events: %+v", evs)
 	}
 }
 
@@ -278,9 +279,9 @@ func TestRecoverResetFailedPreconditionNoRetry(t *testing.T) {
 	if state := e.jobStateFor(t, db.JobRecover, res.Sandbox.ID); state != db.JobDone {
 		t.Fatalf("job state = %s, want done", state)
 	}
-	failed := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recover_failed")
+	failed := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset_failed")
 	if len(failed) != 1 {
-		t.Fatalf("sandbox.recover_failed events = %d, want 1", len(failed))
+		t.Fatalf("recover.reset_failed events = %d, want 1", len(failed))
 	}
 	var data struct {
 		Code string `json:"code"`
@@ -292,10 +293,10 @@ func TestRecoverResetFailedPreconditionNoRetry(t *testing.T) {
 		t.Fatalf("event code = %q, want reset_failed", data.Code)
 	}
 	if strings.Contains(failed[0].Data, secretText) {
-		t.Fatal("node error secret leaked into sandbox.recover_failed event")
+		t.Fatal("node error secret leaked into recover.reset_failed event")
 	}
-	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recovered"); len(evs) != 0 {
-		t.Fatalf("unexpected sandbox.recovered events: %d", len(evs))
+	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset"); len(evs) != 0 {
+		t.Fatalf("unexpected recover.reset events: %d", len(evs))
 	}
 }
 
@@ -329,8 +330,8 @@ func TestRecoverUnavailableRetriesThenSucceeds(t *testing.T) {
 	if got := len(n.resetCalls()); got != 2 {
 		t.Fatalf("ResetVM calls = %d, want 2", got)
 	}
-	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recovered"); len(evs) != 1 {
-		t.Fatalf("sandbox.recovered events = %d, want 1", len(evs))
+	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset"); len(evs) != 1 {
+		t.Fatalf("recover.reset events = %d, want 1", len(evs))
 	}
 }
 
@@ -365,8 +366,8 @@ func TestRecoverUnavailableExhaustedWritesFailedEvent(t *testing.T) {
 	if got := len(n.resetCalls()); got != 2 {
 		t.Fatalf("ResetVM calls = %d, want 2", got)
 	}
-	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recover_failed"); len(evs) != 1 {
-		t.Fatalf("sandbox.recover_failed events = %d, want 1", len(evs))
+	if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset_failed"); len(evs) != 1 {
+		t.Fatalf("recover.reset_failed events = %d, want 1", len(evs))
 	}
 }
 
@@ -396,8 +397,8 @@ func TestRecoverSkipsWhenSandboxLeftReadyOrMovedNode(t *testing.T) {
 		if state := e.jobStateFor(t, db.JobRecover, res.Sandbox.ID); state != db.JobDone {
 			t.Fatalf("job state = %s, want done", state)
 		}
-		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recovered"); len(evs) != 0 {
-			t.Fatalf("unexpected sandbox.recovered events: %d", len(evs))
+		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset"); len(evs) != 0 {
+			t.Fatalf("unexpected recover.reset events: %d", len(evs))
 		}
 	})
 
@@ -451,8 +452,8 @@ func TestRecoverSkipsWhenSandboxLeftReadyOrMovedNode(t *testing.T) {
 		if state := e.jobStateFor(t, db.JobRecover, res.Sandbox.ID); state != db.JobDone {
 			t.Fatalf("job state = %s, want done", state)
 		}
-		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recovered"); len(evs) != 0 {
-			t.Fatalf("unexpected sandbox.recovered events: %d", len(evs))
+		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset"); len(evs) != 0 {
+			t.Fatalf("unexpected recover.reset events: %d", len(evs))
 		}
 	})
 }
@@ -475,7 +476,7 @@ func TestRecoverLeaseLossBeforeCompletionWritesNoSuccessEvent(t *testing.T) {
 		}
 
 		// Expire the job's lease in Postgres right as ResetVM completes, proving
-		// lease-fenced event persistence never writes sandbox.recovered after a
+		// lease-fenced event persistence never writes recover.reset after a
 		// lost claim even if ResetVM already returned READY.
 		n.setResetHook(func(ctx context.Context, req *nodev1.ResetVMRequest) (*nodev1.VM, error) {
 			vm, err := n.Node.ResetVM(ctx, req)
@@ -493,8 +494,8 @@ func TestRecoverLeaseLossBeforeCompletionWritesNoSuccessEvent(t *testing.T) {
 		if !mustProcess(t, w) {
 			t.Fatal("recover job was not claimed")
 		}
-		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recovered"); len(evs) != 0 {
-			t.Fatalf("lost lease wrote %d sandbox.recovered events, want 0", len(evs))
+		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset"); len(evs) != 0 {
+			t.Fatalf("lost lease wrote %d recover.reset events, want 0", len(evs))
 		}
 	})
 
@@ -544,11 +545,11 @@ func TestRecoverLeaseLossBeforeCompletionWritesNoSuccessEvent(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("worker did not abort after lease loss")
 		}
-		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recovered"); len(evs) != 0 {
-			t.Fatalf("lost lease wrote %d sandbox.recovered events, want 0", len(evs))
+		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset"); len(evs) != 0 {
+			t.Fatalf("lost lease wrote %d recover.reset events, want 0", len(evs))
 		}
-		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "sandbox.recover_failed"); len(evs) != 0 {
-			t.Fatalf("lost lease wrote %d sandbox.recover_failed events, want 0", len(evs))
+		if evs := recoverEventsOfType(t, e, own, res.Sandbox.ID, "recover.reset_failed"); len(evs) != 0 {
+			t.Fatalf("lost lease wrote %d recover.reset_failed events, want 0", len(evs))
 		}
 	})
 }

@@ -1,0 +1,6 @@
+# hand-written: the process dies after a tool step, with noise and a failure on stderr.
+#stderr Reading API keys from the system keyring (set them as environment variables to skip this)
+#stderr Couldn't load your connectors: Failed to load connectors (HTTP 401). Their tools are unavailable in this session.
+{"id":"effect-d1","sessionId":"03a1edb4-5f0f-a52a-68b5-bd934dc79239","turnId":"turn-1","generationStatus":"completed","type":"effect","title":"file_system.read","detail":{"toolName":"file_system.read","input":{"path":"/x"}},"state":{"status":"completed","outputText":"a"},"toolCallId":"call_d1"}
+#stderr crashed with sk-test-canary-0123456789 and PROMPT-CANARY-do-the-secret-thing
+#exit 1

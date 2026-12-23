@@ -117,7 +117,7 @@ for file in smoke.sh cpu_probe.sh; do
 	cpu_probe.sh)
 		# cpu_probe.sh is a thin wrapper over the shared -probe-cpu core.
 		if grep -q -- '-probe-cpu' "$path" &&
-			grep -q 'accel=kvm' "$script_dir/../internal/node/qemu/cpu_probe.go"; then
+			[ -n "$(find "$script_dir/../internal/node/qemu" -maxdepth 1 -name '*.go' ! -name '*_test.go' -exec grep -l 'accel=kvm' {} +)" ]; then
 			pass "cpu_probe.sh delegates to the shared -probe-cpu q35,accel=kvm core"
 		else
 			fail "cpu_probe.sh lost its shared -probe-cpu q35,accel=kvm delegation"

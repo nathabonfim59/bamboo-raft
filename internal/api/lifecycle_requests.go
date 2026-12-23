@@ -154,10 +154,10 @@ type resumeInput struct {
 	env         db.EnvChange
 	ttl         db.TTLOption
 	changes     resumeChanges
+	environment db.EnvironmentChoice
 }
 
-// parseResumeSandbox reads the optional resume body. Unsupported environment
-// and noEnv requests are rejected explicitly instead of being ignored.
+// parseResumeSandbox reads the optional resume body.
 func parseResumeSandbox(r *http.Request) (resumeInput, *apierr.Error) {
 	raw, present, apiErr := lifecycleReadBody(r)
 	if apiErr != nil || !present {
@@ -222,16 +222,16 @@ func parseResumeSandbox(r *http.Request) (resumeInput, *apierr.Error) {
 		input.env = db.EnvChange{Set: true, Values: values}
 		input.changes.env = true
 	}
+	var (
+		environment *string
+		noEnv       *bool
+	)
 	if !coreJSONAbsent(syntax.Environment) {
 		if !coreJSONString(syntax.Environment) {
 			return resumeInput{}, coreInvalidJSON("environment must be a string")
 		}
-		var environment string
 		if err := json.Unmarshal(syntax.Environment, &environment); err != nil {
 			return resumeInput{}, coreInvalidJSON("environment must be a string")
-		}
-		if environment != "base" {
-			return resumeInput{}, coreUnknownEnvironment()
 		}
 		input.changes.environment = true
 	}
@@ -239,14 +239,14 @@ func parseResumeSandbox(r *http.Request) (resumeInput, *apierr.Error) {
 		if !coreJSONBool(syntax.NoEnv) {
 			return resumeInput{}, coreInvalidJSON("noEnv must be a boolean")
 		}
-		var noEnv bool
 		if err := json.Unmarshal(syntax.NoEnv, &noEnv); err != nil {
 			return resumeInput{}, coreInvalidJSON("noEnv must be a boolean")
 		}
-		if noEnv {
-			return resumeInput{}, coreInvalidJSON("noEnv is not supported in Phase 1")
-		}
 	}
+	if input.environment, apiErr = environmentChoice(environment, noEnv); apiErr != nil {
+		return resumeInput{}, apiErr
+	}
+	input.changes.noEnv = input.environment.NoEnv
 	if !coreJSONAbsent(syntax.TTLSeconds) {
 		ttl, apiErr := parseTTLOption(syntax.TTLSeconds)
 		if apiErr != nil {

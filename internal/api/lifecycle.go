@@ -34,6 +34,15 @@ type LifecycleStore interface {
 	AcceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxID string, force bool) (db.StopOperation, db.Sandbox, db.Job, bool, error)
 	// StopOperation returns one stop by owner, sandbox and stop id.
 	StopOperation(ctx context.Context, owner uuid.UUID, sandboxID, stopID string) (db.StopOperation, error)
+	// AcceptSandboxSuspend is AcceptSandboxStop for a stop that keeps the
+	// guest's memory.
+	AcceptSandboxSuspend(ctx context.Context, owner uuid.UUID, sandboxID string, force bool, mem db.MemorySettings) (db.StopOperation, db.Sandbox, db.Job, bool, error)
+	// SandboxMemory reads the sandbox's memory snapshot view; db.ErrNotFound
+	// for an unknown or foreign sandbox.
+	SandboxMemory(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SandboxMemory, error)
+	// EraseSandboxMemory erases the sandbox's snapshot and returns the view
+	// after it.
+	EraseSandboxMemory(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SandboxMemory, error)
 }
 
 // LifecycleStoreContract keeps the accepted database facade inside the
@@ -64,6 +73,8 @@ type ResumeRequest struct {
 	// FailFast asks admission to refuse immediately when no machine is
 	// ready instead of queueing the start.
 	FailFast bool
+	// Environment re-pins the sandbox; its zero value keeps what it has.
+	Environment db.EnvironmentChoice
 }
 
 // ResumeResult is one accepted resume. Superseded is set when the resume
@@ -99,6 +110,9 @@ type LifecycleOptions struct {
 	// CapacityRetrySeconds is the positive retry hint on a capacity
 	// refusal. Zero or negative uses DefaultCapacityRetrySeconds.
 	CapacityRetrySeconds int
+	// Memory is the install's memory snapshot setting, which a suspend passes
+	// to [db.Store.AcceptSandboxSuspend].
+	Memory db.MemorySettings
 }
 
 // lifecycleHandlers serves PATCH /sandboxes/{sandboxId}, stop, stop status and
@@ -109,6 +123,7 @@ type lifecycleHandlers struct {
 	resume        ResumeAdmission
 	logger        *slog.Logger
 	capacityRetry int
+	memory        db.MemorySettings
 }
 
 // NewLifecycleHandlers returns the Phase 1 lifecycle routes. The caller
@@ -134,12 +149,16 @@ func NewLifecycleHandlers(options LifecycleOptions) (Handlers, error) {
 		resume:        options.Resume,
 		logger:        logger,
 		capacityRetry: capacityRetry,
+		memory:        options.Memory,
 	}
 	return Handlers{
-		UpdateSandbox:  handler.updateSandbox,
-		StopSandbox:    handler.stopSandbox,
-		GetSandboxStop: handler.getSandboxStop,
-		ResumeSandbox:  handler.resumeSandbox,
+		UpdateSandbox:       handler.updateSandbox,
+		StopSandbox:         handler.stopSandbox,
+		GetSandboxStop:      handler.getSandboxStop,
+		ResumeSandbox:       handler.resumeSandbox,
+		SuspendSandbox:      handler.suspendSandbox,
+		GetSandboxMemory:    handler.getSandboxMemory,
+		DeleteSandboxMemory: handler.deleteSandboxMemory,
 	}, nil
 }
 

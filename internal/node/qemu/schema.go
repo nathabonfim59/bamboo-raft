@@ -20,7 +20,15 @@ type Phase2Support struct {
 	// Missing lists what the schema lacks, one human-readable item each,
 	// in a fixed order; empty when Phase 2 is available.
 	Missing []string
+	// LazyMissing lists what lazy restore (Config.Lazy, block-stream
+	// hydration) needs and the schema lacks, in a fixed order. It never makes
+	// Phase 2 unavailable: Available looks at Missing only.
+	LazyMissing []string
 }
+
+// LazyAvailable reports whether this QEMU can do lazy restore: the schema has
+// everything lazyRequirements lists. A QEMU without it still does Phase 2.
+func (s Phase2Support) LazyAvailable() bool { return len(s.LazyMissing) == 0 }
 
 // Available reports whether every Phase 2 requirement is present.
 func (s Phase2Support) Available() bool { return len(s.Missing) == 0 }
@@ -279,5 +287,58 @@ func Phase2SchemaSupport(raw []byte) (Phase2Support, error) {
 			}
 		}
 	}
-	return Phase2Support{Missing: missing}, nil
+	return Phase2Support{Missing: missing, LazyMissing: lazySchemaMissing(s)}, nil
+}
+
+// lazySchemaMissing lists what lazy restore needs and s lacks: block-stream
+// with base-node, backing-file and on-error; the nbd blockdev driver with
+// BlockdevOptionsNbd's reconnect-delay; and an nbd server address that accepts
+// type unix. Reading the NBD options follows the blockdev-add union's nbd
+// variant, as QEMU masks the type names.
+func lazySchemaMissing(s qmpSchema) []string {
+	var missing []string
+	if args, ok := s.command("block-stream"); ok {
+		for _, name := range []string{"base-node", "backing-file", "on-error"} {
+			if _, ok := s.member(args, "", name); !ok {
+				missing = append(missing, "block-stream argument "+name)
+			}
+		}
+	} else {
+		missing = append(missing, "command block-stream")
+	}
+	if args, ok := s.command("blockdev-add"); ok {
+		if typ, ok := s.member(args, "", "driver"); !ok || !s.enumHas(typ, "nbd") {
+			missing = append(missing, "blockdev-add driver value nbd")
+		}
+		nbd, ok := s.variant(args, "nbd")
+		switch {
+		case !ok:
+			missing = append(missing, "blockdev-add driver nbd options")
+		default:
+			if _, ok := s.member(nbd, "", "reconnect-delay"); !ok {
+				missing = append(missing, "blockdev-add driver nbd option reconnect-delay")
+			}
+			serverType, ok := s.member(nbd, "", "server")
+			if !ok || !s.socketAddressHasUnix(serverType) {
+				missing = append(missing, "blockdev-add driver nbd server type unix")
+			}
+		}
+	} else {
+		missing = append(missing, "command blockdev-add")
+	}
+	return missing
+}
+
+// socketAddressHasUnix reports whether the SocketAddress type typ (a union
+// tagged by "type", possibly behind an alternate) has a unix variant.
+func (s qmpSchema) socketAddressHasUnix(typ string) bool {
+	t, ok := s[typ]
+	if !ok {
+		return false
+	}
+	if t.MetaType == "alternate" {
+		return slices.ContainsFunc(t.Members, func(m schemaMember) bool { return s.socketAddressHasUnix(m.Type) })
+	}
+	_, ok = s.variant(t, "unix")
+	return ok
 }

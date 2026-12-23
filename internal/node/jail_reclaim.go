@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"uuid"
@@ -277,17 +278,22 @@ func checkPinIdentity(f *os.File, dev, ino uint64) error {
 }
 
 // controlSockets returns the control directory's only permitted entries,
-// the attempt's QMP socket and a maintenance session's NBD socket, each a
-// socket owned by uid. The directory is VM-writable: at most one entry
-// beyond the supported ones is read, so an attacker-sized directory is
-// refused, not walked.
+// all removed by reclaim: the attempt's QMP socket and a maintenance
+// session's NBD socket, each a socket owned by uid, and the node's
+// lazy.sock, a socket owned by uid (handed over at Start) or by the node
+// (never handed over). Removing lazy.sock rather than giving it back keeps
+// an impostor bound there by the VM out of the next launch, and a later VM
+// given the same uid out of a live export: the node binds a fresh socket for
+// every launch (jailer.LaunchSpec.LazySocket). The directory is VM-writable:
+// at most one entry beyond the supported ones is read, so an attacker-sized
+// directory is refused, not walked.
 func controlSockets(control *os.File, uid uint32) ([]string, error) {
-	entries, err := control.ReadDir(3)
+	entries, err := control.ReadDir(4)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("read control: %w", err)
 	}
-	if len(entries) > 2 {
-		return nil, errors.New("control directory holds more than its QMP and NBD sockets; preserving it")
+	if len(entries) > 3 {
+		return nil, errors.New("control directory holds more than its QMP, NBD and lazy sockets; preserving it")
 	}
 	var sockets []string
 	for _, entry := range entries {
@@ -296,7 +302,9 @@ func controlSockets(control *os.File, uid uint32) ([]string, error) {
 			return nil, fmt.Errorf("control entry %s: %w", entry.Name(), err)
 		}
 		st, _ := info.Sys().(*syscall.Stat_t)
-		if (entry.Name() != qemu.QMPFilename && entry.Name() != storage.NBDSocketName) || info.Mode()&os.ModeSocket == 0 || st == nil || st.Uid != uid {
+		owned := st != nil && (st.Uid == uid || entry.Name() == jailer.LazySocketName && st.Uid == uint32(os.Geteuid()))
+		known := entry.Name() == qemu.QMPFilename || entry.Name() == storage.NBDSocketName || entry.Name() == jailer.LazySocketName
+		if !known || info.Mode()&os.ModeSocket == 0 || !owned {
 			return nil, fmt.Errorf("foreign control entry %q; preserving it", entry.Name())
 		}
 		sockets = append(sockets, entry.Name())
@@ -566,6 +574,9 @@ func (r *JailReclaimer) reclaimProbe(ctx context.Context, rec jailer.Record) (re
 	if control != nil {
 		if sockets, err = controlSockets(control, rec.UID); err != nil {
 			return err
+		}
+		if slices.Contains(sockets, jailer.LazySocketName) {
+			return fmt.Errorf("%s holds %s, which no probe has", controlName, jailer.LazySocketName)
 		}
 	}
 	if err := ctx.Err(); err != nil {

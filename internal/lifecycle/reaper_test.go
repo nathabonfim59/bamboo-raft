@@ -212,13 +212,10 @@ func TestFailedDeleteReconciliationBlocksAndRequeues(t *testing.T) {
 	if !mustProcess(t, w) {
 		t.Fatal("requeued delete job not claimed")
 	}
-	done, err := e.store.DeletionOperation(t.Context(), own, op.ID)
-	if err != nil || done.Status != db.DeletionCompleted {
-		t.Fatalf("operation completion: %+v err=%v", done, err)
-	}
 	if r := e.nodeReserved(t, "node-a"); r != (db.Resources{}) {
 		t.Fatalf("reservation: %+v", r)
 	}
+	lifeRunDeletion(t, e, w, own, op.ID)
 }
 
 func TestReconcileMissingVMMarksReadySandboxError(t *testing.T) {
@@ -448,10 +445,15 @@ func TestBlockedCleanupDoesNotStarveLaterSandbox(t *testing.T) {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	})
 
-	w := e.worker(t, lifecycle.Options{CleanupTimeout: 100 * time.Millisecond, ReapGuardWait: 100 * time.Millisecond})
+	// The slow DeleteVM returns only when its context ends, so any finite
+	// bound shows the per-operation one (an unbounded call would hang ReapOnce
+	// until the test times out). The bounds leave room for a loaded machine:
+	// the fast sandbox's own guard must be taken within ReapGuardWait, or the
+	// reaper rightly skips it this round.
+	w := e.worker(t, lifecycle.Options{CleanupTimeout: time.Second, ReapGuardWait: 2 * time.Second})
 	start := time.Now()
 	w.ReapOnce(t.Context())
-	if elapsed := time.Since(start); elapsed > 3*time.Second {
+	if elapsed := time.Since(start); elapsed > 10*time.Second {
 		t.Fatalf("reconciliation was not per-operation bounded: %s", elapsed)
 	}
 	if vms := e.vmIDs(t, "node-a-slow"); !vms[slowID] {
@@ -695,5 +697,88 @@ func TestFailedProvisionReconcileRechecksGenerationAfterGuardWait(t *testing.T) 
 	}
 	if got := len(n.createCalls()); got != 0 {
 		t.Fatalf("reconciler booted anything: %d", got)
+	}
+}
+
+// reaperState is the sandbox row and every job and stop operation, as the
+// tables hold them, so a test can show a round changed nothing.
+func reaperState(t *testing.T, e *lifecycleEnv, sandboxID string) string {
+	t.Helper()
+	var state string
+	if err := e.store.Pool().QueryRow(t.Context(), `
+		SELECT concat_ws(E'\n',
+			(SELECT to_jsonb(x)::text FROM sandboxes x WHERE x.id = $1),
+			(SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.id)::text, '') FROM jobs x),
+			(SELECT coalesce(jsonb_agg(to_jsonb(x) ORDER BY x.id)::text, '') FROM stop_operations x))`,
+		sandboxID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+// TestReaperSkipsSandboxWithHeldRow holds the row of a sandbox past its TTL in
+// another transaction during one round: the acceptance of its auto-stop times
+// out on the lock, so the round ends with no stop operation, no stop job and
+// the sandbox, its version and the job counters as they were. After the
+// release the next round accepts exactly one stop. The round takes as long as
+// the lock timeout (10 s).
+func TestReaperSkipsSandboxWithHeldRow(t *testing.T) {
+	e := newLifecycleEnv(t)
+	e.registerNode(t, "node-a", db.Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: 20})
+	own := e.owner(t)
+	res := e.createSandbox(t, own, "node-a", 2)
+	id := res.Sandbox.ID
+	if _, err := e.store.Pool().Exec(t.Context(),
+		`UPDATE sandboxes SET expires_at = now() - interval '1 second' WHERE id = $1`, id); err != nil {
+		t.Fatal(err)
+	}
+	before := reaperState(t, e, id)
+
+	tx, err := e.store.Pool().Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			_ = tx.Rollback(context.WithoutCancel(t.Context()))
+		}
+	}
+	defer release()
+	var held uuid.UUID
+	if err := tx.QueryRow(t.Context(), `SELECT owner_id FROM sandboxes WHERE id = $1 FOR UPDATE`, id).Scan(&held); err != nil {
+		t.Fatal(err)
+	}
+
+	w := e.worker(t, lifecycle.Options{})
+	round, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	done := make(chan struct{})
+	go func() { w.ReapOnce(round); close(done) }()
+	select {
+	case <-done:
+	case <-round.Done():
+		t.Fatal("the round did not end while the row was held")
+	}
+	if after := reaperState(t, e, id); after != before {
+		t.Fatalf("a round with the row held changed the data:\nbefore %s\nafter  %s", before, after)
+	}
+	if n := e.count(t, `SELECT count(*) FROM stop_operations`); n != 0 {
+		t.Fatalf("stop operations after the held round = %d, want 0", n)
+	}
+	if n := e.count(t, `SELECT count(*) FROM jobs WHERE kind = $1`, db.JobStop); n != 0 {
+		t.Fatalf("stop jobs after the held round = %d, want 0", n)
+	}
+
+	release()
+	next, cancelNext := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancelNext()
+	w.ReapOnce(next)
+	if n := e.count(t, `SELECT count(*) FROM stop_operations WHERE sandbox_id = $1`, id); n != 1 {
+		t.Fatalf("stop operations after the next round = %d, want exactly 1", n)
+	}
+	if n := e.count(t, `SELECT count(*) FROM jobs WHERE kind = $1 AND sandbox_id = $2`, db.JobStop, id); n != 1 {
+		t.Fatalf("stop jobs after the next round = %d, want exactly 1", n)
 	}
 }

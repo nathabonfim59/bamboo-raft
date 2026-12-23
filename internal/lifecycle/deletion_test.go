@@ -3,6 +3,7 @@ package lifecycle_test
 import (
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,12 +26,18 @@ func TestTTLDuringBlockedBootCannotCompleteOrReleaseBeforeGuard(t *testing.T) {
 	e := newLifecycleEnv(t)
 	e.registerNode(t, "node-a", db.Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: 20})
 	n := e.startNode(t, "node-a")
-	n.Node.BootDelay = 1 * time.Second
+	// The boot outlasts everything the test checks before it expires the claim
+	// (the stop attempt through the slow store, the reservation and operation
+	// checks), however slow the machine; the redelivered boot is covered by the
+	// 20 s completion deadline below.
+	n.Node.BootDelay = 5 * time.Second
 	own := e.owner(t)
 	res := e.createSandbox(t, own, "node-a", 3)
 	full := res.Sandbox.Reserved
 
-	provisionWorker := e.worker(t, lifecycle.Options{Lease: 300 * time.Millisecond})
+	// The lease holds under load (renewals bounded at 500 ms); the test ends
+	// the claim by SQL below.
+	provisionWorker := e.worker(t, lifecycle.Options{Lease: 1500 * time.Millisecond})
 	attemptCtx, cancelAttempt := context.WithCancel(t.Context())
 	t.Cleanup(cancelAttempt)
 	provisionDone := make(chan error, 1)
@@ -237,16 +244,12 @@ func TestDeleteIsIdempotentAndDuplicateDeliveryIsQuiet(t *testing.T) {
 	if !mustProcess(t, w) {
 		t.Fatal("delete job not claimed")
 	}
-	op, err := e.store.DeletionOperation(t.Context(), own, active.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if op.Status != db.DeletionCompleted {
-		t.Fatalf("operation status: %s", op.Status)
-	}
+	// The job ran the own node's step: the reservation is back before the
+	// other steps ran.
 	if r := e.nodeReserved(t, "node-a"); r != (db.Resources{}) {
 		t.Fatalf("reservation: %+v", r)
 	}
+	op := lifeRunDeletion(t, e, w, own, active.ID)
 	before := len(n.deleteCalls())
 
 	payload, err := json.Marshal(db.DeleteVMPayload{
@@ -303,6 +306,41 @@ func TestDeletePayloadTamperNeverReachesNode(t *testing.T) {
 	}
 	if len(n.deleteCalls()) != 0 {
 		t.Fatal("tampered delete payload reached the node")
+	}
+}
+
+// lifeRunDeletion runs the worker's deletion steps until the operation
+// completes, and returns it.
+func lifeRunDeletion(t *testing.T, e *lifecycleEnv, w *lifecycle.Worker, owner uuid.UUID, opID string) db.DeletionOperation {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := w.RunDeletionSteps(t.Context()); err != nil {
+			t.Fatalf("deletion steps: %v", err)
+		}
+		op, err := e.store.DeletionOperation(t.Context(), owner, opID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if op.Status == db.DeletionCompleted {
+			return op
+		}
+		if time.Now().After(deadline) {
+			// Name the open steps: the operation alone does not say which one holds it.
+			steps, err := e.store.DeletionSteps(t.Context(), owner, opID)
+			if err != nil {
+				t.Fatalf("deletion did not complete (status %s, stage %s); steps: %v", op.Status, op.Stage, err)
+			}
+			var open []string
+			for _, st := range steps {
+				if !st.Done {
+					open = append(open, fmt.Sprintf("%s:%s wait=%q attempts=%d next=%s",
+						st.Kind, st.Target, st.Wait, st.Attempts, st.NextAttemptAt.Format(time.RFC3339)))
+				}
+			}
+			t.Fatalf("deletion did not complete (status %s, stage %s); open steps %v", op.Status, op.Stage, open)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/api"
+	"github.com/nathabonfim59/bamboo-raft/internal/testport"
 )
 
 func TestClientMeSendsPinnedRequest(t *testing.T) {
@@ -362,9 +363,7 @@ func TestClientRawErrorsDoNotEchoTokens(t *testing.T) {
 	const token = "sentinel-upload-token"
 
 	t.Run("closed server", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
-		base := server.URL
-		server.Close()
+		base := fmt.Sprintf("http://127.0.0.1:%d", testport.Reserve(t, 1)[0])
 		client, err := NewClient(base, "test-key", nil)
 		if err != nil {
 			t.Fatalf("new client: %v", err)

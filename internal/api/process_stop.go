@@ -81,7 +81,7 @@ func (h *commandStopHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Nothing is running: answer the durable final record and its
 		// native result, with signaled false because this call sent no
 		// signal.
-		apierr.Write(w, http.StatusOK, TypeCommandStopped, commandStoppedResponse(record, false))
+		apierr.Write(w, http.StatusOK, TypeCommandStopped, h.stoppedResponse(r.Context(), owner, record, false))
 		return
 	case record.Status == db.CommandFailed:
 		// A definite start failure never created a process.
@@ -174,7 +174,18 @@ func (h *commandStopHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Context().Err() != nil {
 		return
 	}
-	apierr.Write(w, http.StatusOK, TypeCommandStopped, commandStoppedResponse(updated, response.GetSignaled()))
+	apierr.Write(w, http.StatusOK, TypeCommandStopped, h.stoppedResponse(r.Context(), owner, updated, response.GetSignaled()))
+}
+
+// stoppedResponse is the stop envelope. A sandbox that keeps no command
+// history answers command null: the record exists for status by process id,
+// but it is not history and holds no command text.
+func (h *commandStopHandler) stoppedResponse(ctx context.Context, owner uuid.UUID, record db.CommandRecord, signaled bool) CommandStopResponse {
+	response := commandStoppedResponse(record, signaled)
+	if h.commands.commandRecordHidden(ctx, owner, record.SandboxID) {
+		response.Command = nil
+	}
+	return response
 }
 
 // validateKillResponse checks that the node answered for this process with a
@@ -234,10 +245,13 @@ func commandRecordStatusWireable(status db.CommandStatus) bool {
 }
 
 // readCommandRecord reads and validates one owner-scoped detached command
-// record. *db.Store's read joins the sandbox row, so an unknown, deleted or
-// foreign sandbox is indistinguishable from an unknown process. A record that
-// names another owner, sandbox, process or mode is a safe internal error and
-// never reaches the wire or a node call.
+// record; the status, stop and attach routes read it here. *db.Store's read
+// joins the sandbox row, so an unknown, deleted or foreign sandbox is
+// indistinguishable from an unknown process. These routes serve detached
+// commands only: the record of a command of another mode (a setup script, an
+// exec command) answers the same 404 as an unknown id. A record that names
+// another owner, sandbox or process is a safe internal error and never reaches
+// the wire or a node call.
 func (h *commandsHandler) readCommandRecord(ctx context.Context, owner uuid.UUID, sandboxID string, processID uint32) (db.CommandRecord, *apierr.Error) {
 	if h.store == nil {
 		h.logger.ErrorContext(ctx, "api: command process has no command store",
@@ -252,6 +266,9 @@ func (h *commandsHandler) readCommandRecord(ctx context.Context, owner uuid.UUID
 		h.logger.ErrorContext(ctx, "api: command record failed",
 			"sandbox_id", sandboxID, "process_id", processID, "error", commandErrorName(err))
 		return db.CommandRecord{}, commandInternal()
+	}
+	if record.Mode != db.CommandModeDetached {
+		return db.CommandRecord{}, commandNotFound()
 	}
 	if err := validateStoredCommand(owner, sandboxID, processID, record); err != nil {
 		h.logger.ErrorContext(ctx, "api: command record is malformed",

@@ -275,6 +275,7 @@ func newCancelProbeHarness(t *testing.T) (*harness, *cancelProbe) {
 	if err != nil {
 		t.Fatalf("guest.New: %v", err)
 	}
+	guest.SkipHelperExitSleep(svc)
 	lis := bufconn.Listen(1 << 20)
 	g := grpc.NewServer(grpc.ChainStreamInterceptor(probe.interceptor))
 	svc.Register(g)

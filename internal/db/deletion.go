@@ -68,10 +68,14 @@ type DeletionOperation struct {
 	AttemptCount int
 	RequestedAt  time.Time
 	CompletedAt  *time.Time
+	// ReleasedAt is when a sandbox deletion returned the sandbox's
+	// reservation: once its own node proved the erase, before the operation
+	// completes. Nil until then, and for snapshot deletions.
+	ReleasedAt *time.Time
 }
 
 const deletionCols = `id, owner_id, kind, target_id, reason, status, stage, expected_by,
-	attempt_count, requested_at, completed_at`
+	attempt_count, requested_at, completed_at, released_at`
 
 func scanDeletion(row scanner) (DeletionOperation, error) {
 	var (
@@ -79,7 +83,7 @@ func scanDeletion(row scanner) (DeletionOperation, error) {
 		stage *string
 	)
 	err := row.Scan(&op.ID, &op.OwnerID, &op.Kind, &op.TargetID, &op.Reason, &op.Status,
-		&stage, &op.ExpectedBy, &op.AttemptCount, &op.RequestedAt, &op.CompletedAt)
+		&stage, &op.ExpectedBy, &op.AttemptCount, &op.RequestedAt, &op.CompletedAt, &op.ReleasedAt)
 	if err == nil && stage != nil {
 		op.Stage = DeletionStage(*stage)
 	}
@@ -102,12 +106,19 @@ func newDeletionID() (string, error) {
 // enqueues the node deletion job. Accepting twice returns the existing active
 // operation without new side effects. The operation keeps saved snapshots
 // intact.
+//
+// The transaction waits at most [txLockTimeout] for a lock: SQLSTATE 55P03
+// comes back as the ordinary wrapped error and means nothing was written, try
+// again.
 func (s *Store) AcceptSandboxDeletion(ctx context.Context, owner uuid.UUID, sandboxID string, reason DeletionReason) (DeletionOperation, Sandbox, error) {
 	var (
 		op  DeletionOperation
 		sbx Sandbox
 	)
 	err := s.runTx(ctx, "accept sandbox deletion", func(ctx context.Context, tx pgx.Tx) error {
+		if err := setLockTimeoutTx(ctx, tx); err != nil {
+			return err
+		}
 		// Take the sandbox row lock first so a concurrent delete, stop or
 		// resume serializes against this acceptance.
 		row := tx.QueryRow(ctx, `
@@ -151,6 +162,15 @@ func (s *Store) acceptSandboxDeletionLockedTx(ctx context.Context, tx pgx.Tx, lo
 	if err != nil {
 		return DeletionOperation{}, Sandbox{}, fmtError("accept deletion soft delete", err)
 	}
+	// The keys limited to this sandbox alone go with it, in the same commit.
+	if err := revokeSandboxKeysTx(ctx, tx, sbx.OwnerID, sbx.ID); err != nil {
+		return DeletionOperation{}, Sandbox{}, err
+	}
+	// Its AI placeholders stop working with the delete; the records step
+	// erases the rows.
+	if err := revokeSandboxAIPlaceholdersTx(ctx, tx, sbx.OwnerID, sbx.ID); err != nil {
+		return DeletionOperation{}, Sandbox{}, err
+	}
 
 	var active string
 	err = tx.QueryRow(ctx, `
@@ -190,6 +210,16 @@ func (s *Store) acceptSandboxDeletionLockedTx(ctx context.Context, tx pgx.Tx, lo
 		op.ID, sbx.OwnerID, op.Kind, op.TargetID, op.Reason, op.Status).Scan(&op.RequestedAt)
 	if err != nil {
 		return DeletionOperation{}, Sandbox{}, fmtError("insert deletion operation", err)
+	}
+	if err := insertSandboxDeletionStepsTx(ctx, tx, op, DeletionQuiet, s.SinkRetention()); err != nil {
+		return DeletionOperation{}, Sandbox{}, err
+	}
+	if err := insertGCDeletionStepsTx(ctx, tx, op); err != nil { // snapshot_deletion.go
+		return DeletionOperation{}, Sandbox{}, err
+	}
+	if err := tx.QueryRow(ctx, `SELECT expected_by FROM deletion_operations WHERE id = $1`, op.ID).
+		Scan(&op.ExpectedBy); err != nil {
+		return DeletionOperation{}, Sandbox{}, fmtError("read deletion expected time", err)
 	}
 
 	if err := insertEventTx(ctx, tx, sbx, EventInput{
@@ -311,56 +341,6 @@ func (s *Store) BeginDeletionAttempt(ctx context.Context, owner uuid.UUID, opID 
 	op, err := scanDeletion(row)
 	if err != nil {
 		return DeletionOperation{}, errNoRows("begin deletion attempt", err)
-	}
-	return op, nil
-}
-
-// CompleteDeletion finishes an owner-scoped operation after the node
-// confirmed cleanup: in one transaction it marks the operation completed
-// (stage completed, completed_at set) and releases the sandbox's reservation
-// through the exactly-once zero-and-clear path, so capacity returns exactly
-// when the durable record says the VM is gone and no later delivery can
-// double-release. Completing an already completed operation returns it
-// unchanged (idempotent duplicate delivery).
-func (s *Store) CompleteDeletion(ctx context.Context, owner uuid.UUID, opID string) (DeletionOperation, error) {
-	var op DeletionOperation
-	err := s.runTx(ctx, "complete deletion", func(ctx context.Context, tx pgx.Tx) error {
-		row := tx.QueryRow(ctx, `
-			UPDATE deletion_operations SET
-				status = 'completed',
-				stage = 'completed',
-				completed_at = now(),
-				updated_at = now()
-			WHERE id = $1 AND owner_id = $2 AND status <> 'completed'
-			RETURNING `+deletionCols,
-			opID, owner)
-		var err error
-		op, err = scanDeletion(row)
-		if errors.Is(err, pgx.ErrNoRows) {
-			// Either duplicate delivery of a completed operation
-			// (return it) or a foreign/unknown one (NotFound).
-			existing, rerr := s.deletionRowTx(ctx, tx, owner, opID)
-			if rerr != nil {
-				return rerr
-			}
-			if existing.Status != DeletionCompleted {
-				return ErrConflict
-			}
-			op = existing
-			return nil
-		}
-		if err != nil {
-			return fmtError("complete deletion", err)
-		}
-		if op.Kind == DeletionSandbox {
-			if err := s.releaseSandboxReservationTx(ctx, tx, owner, op.TargetID); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
-		return DeletionOperation{}, err
 	}
 	return op, nil
 }

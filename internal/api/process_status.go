@@ -103,24 +103,12 @@ func (h *commandsHandler) serveStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	record, err := h.store.CommandRecord(r.Context(), owner, sandboxID, processID)
-	if err != nil {
+	record, apiErr := h.readCommandRecord(r.Context(), owner, sandboxID, processID)
+	if apiErr != nil {
 		if r.Context().Err() != nil {
 			return
 		}
-		if errors.Is(err, db.ErrNotFound) {
-			apierr.WriteError(w, r, commandNotFound())
-			return
-		}
-		h.logger.ErrorContext(r.Context(), "api: command status record failed",
-			"sandbox_id", sandboxID, "process_id", processID, "error", commandErrorName(err))
-		apierr.WriteError(w, r, commandInternal())
-		return
-	}
-	if err := validateStoredCommand(owner, sandboxID, processID, record); err != nil {
-		h.logger.ErrorContext(r.Context(), "api: command status record is malformed",
-			"sandbox_id", sandboxID, "process_id", processID, "reason", err.Error())
-		apierr.WriteError(w, r, commandInternal())
+		apierr.WriteError(w, r, apiErr)
 		return
 	}
 	if record.Status == db.CommandFailed {
@@ -342,20 +330,17 @@ func commandStatusResponse(processID uint32, record db.CommandRecord, output *no
 	known := true
 	response.Known = &known
 	if process.State == nodev1.ProcessState_PROCESS_STATE_EXITED && process.Exit != nil {
-		if process.Exit.Signal != "" {
-			response.Signal = new(process.Exit.Signal)
+		if signal := nodeSignal(process.Exit.Signal); signal != "" {
+			response.Signal = new(signal)
 		}
 		if process.Exit.OomKilled {
 			response.OOMKilled = new(true)
 		}
 	}
-	command := process.Command
-	if command == "" {
-		command = record.Command
-	}
+	command := nodeCommand(process.Command, record.Command)
 	response.Command = &command
-	if process.Cwd != "" {
-		response.Cwd = new(process.Cwd)
+	if cwd := nodePath(process.GetCwd()); cwd != "" {
+		response.Cwd = new(cwd)
 	} else if record.Cwd != nil {
 		response.Cwd = new(*record.Cwd)
 	}
@@ -374,11 +359,11 @@ func commandStatusResponse(processID uint32, record db.CommandRecord, output *no
 			response.FinishedAt = new(*record.FinishedAt)
 		}
 	}
-	response.LogPath = process.LogPath
+	response.LogPath = nodePath(process.LogPath)
 	if response.LogPath == "" {
 		response.LogPath = record.LogPath
 	}
-	response.ErrLogPath = process.ErrLogPath
+	response.ErrLogPath = nodePath(process.ErrLogPath)
 	if response.ErrLogPath == "" {
 		response.ErrLogPath = record.ErrLogPath
 	}

@@ -9,12 +9,15 @@ package db
 // that the node is still lost. Two lifecycle workers deciding the same
 // sandbox therefore serialize on its row, and the second finds it moved.
 //
-// Every outcome releases the sandbox's reservation on the lost node and
-// records the node's copy in vm_evictions, so a returning node has the copy
-// deleted by VM reconciliation before anything else looks at it, and
-// capacity accounting never counts it meanwhile.
+// Every outcome that continues from the object store releases the sandbox's
+// reservation on the lost node and records the node's copy in vm_evictions, so
+// a returning node has the copy deleted by VM reconciliation before anything
+// else looks at it, and capacity accounting never counts it meanwhile. Without
+// a generation that copy is the only one: [Store.FailLostSandbox] archives the
+// sandbox and keeps it.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -161,12 +164,15 @@ func lockLostSandboxTx(ctx context.Context, tx pgx.Tx, p NodeLossParams) (Sandbo
 }
 
 // hasCompletedGenerationTx reports whether the sandbox's chain has a
-// completed, unpurged generation.
+// completed, unpurged generation that a restore may start from: its newest
+// one, unless the owner deleted it (a restore never falls back to an older
+// generation, see [Store.LatestGeneration]).
 func hasCompletedGenerationTx(ctx context.Context, tx pgx.Tx, sbx Sandbox) (bool, error) {
 	var ok bool
 	if err := tx.QueryRow(ctx, `
-		SELECT EXISTS (SELECT 1 FROM snapshots
-			WHERE chain_id = $1 AND sandbox_id = $2 AND status = 'completed' AND purged_at IS NULL)`,
+		SELECT COALESCE((SELECT deleted_at IS NULL FROM snapshots
+			WHERE chain_id = $1 AND sandbox_id = $2 AND status = 'completed' AND purged_at IS NULL
+			ORDER BY generation DESC LIMIT 1), false)`,
 		sbx.ChainID, sbx.ID).Scan(&ok); err != nil {
 		return false, fmtError("completed generation check", err)
 	}
@@ -180,7 +186,8 @@ func hasCompletedGenerationTx(ctx context.Context, tx pgx.Tx, sbx Sandbox) (bool
 // sandbox's chain with that manifest), grows the disk to the generation's
 // disk, releases the reservation on the lost node, reserves the shape on
 // ToNode, moves the sandbox to provisioning on ToNode with a fresh lifecycle
-// generation and no local disk, records the lost node's copy as an eviction,
+// generation and no local disk, sets hydration_pending (hydrated_at cleared)
+// with the generation as restore source, records the lost node's copy as an eviction,
 // enqueues a [JobResume] that restores the manifest there (source generation
 // recorded) and records the state event and [EventSandboxMoved].
 //
@@ -233,10 +240,17 @@ func (s *Store) MoveLostSandbox(ctx context.Context, p NodeLossParams, m NodeLos
 		desired := sbx.Desired
 		desired.DiskGiB = max(desired.DiskGiB, DiskGiBFor(diskBytes))
 
+		// A row left on the lost node can never serve the moved sandbox.
+		if _, err := s.eraseMemoryTx(ctx, tx, MemoryOfSandbox(p.Owner, p.SandboxID), MemoryRefusedElsewhere); err != nil {
+			return err
+		}
 		if err := releaseNodeTx(ctx, tx, sbx.NodeID, sbx.Reserved); err != nil {
 			return err
 		}
 		if err := reserveResumeCapacityTx(ctx, tx, m.ToNode, desired); err != nil {
+			return err
+		}
+		if _, err := restoreDiskTx(ctx, tx, p.Owner, sbx.ID, m.GenerationID); err != nil {
 			return err
 		}
 		out, err = scanSandbox(tx.QueryRow(ctx, `
@@ -246,11 +260,13 @@ func (s *Store) MoveLostSandbox(ctx context.Context, p NodeLossParams, m NodeLos
 				desired_disk_gib = $3,
 				reserved_vcpus = $4, reserved_memory_mib = $5, reserved_disk_gib = $3,
 				node_id = $6, disk_node_id = NULL,
+				hydration_pending = true, hydrated_at = NULL, restore_source_generation_id = $7,
+				read_order_learned_at = NULL,
 				error_reason = '', ssh_endpoint = NULL, ssh_host_key = NULL,
 				updated_at = now()
 			WHERE id = $1 AND version = $2
 			RETURNING `+sandboxCols,
-			sbx.ID, sbx.Version, desired.DiskGiB, desired.VCPUs, desired.MemoryMiB, m.ToNode))
+			sbx.ID, sbx.Version, desired.DiskGiB, desired.VCPUs, desired.MemoryMiB, m.ToNode, m.GenerationID))
 		if err != nil {
 			return fmtError("move lost sandbox transition", err)
 		}
@@ -280,7 +296,7 @@ func (s *Store) MoveLostSandbox(ctx context.Context, p NodeLossParams, m NodeLos
 		if err != nil {
 			return err
 		}
-		if err := insertEventTx(ctx, tx, out, EventInput{Type: EventStatePrefix + string(StateProvisioning)}); err != nil {
+		if err := insertStateEventTx(ctx, tx, out, sbx.State, EventInput{}); err != nil {
 			return err
 		}
 		return insertEventTx(ctx, tx, out, EventInput{
@@ -294,22 +310,29 @@ func (s *Store) MoveLostSandbox(ctx context.Context, p NodeLossParams, m NodeLos
 	return out, job, nil
 }
 
-// FailLostSandbox ends a ready-ish sandbox of a lost node that has nothing
-// to restore from (snapshots off, or no completed generation yet): in one
-// transaction it rechecks the sandbox and the node, releases its whole
-// reservation, moves it to error with reason [NodeLostReason], clears
-// node_id and disk_node_id (the copy on the lost node is no longer the
-// sandbox's VM) and records that copy as an eviction.
+// FailLostSandbox archives a ready-ish sandbox of a lost node that has nothing
+// to restore from (snapshots off, or no completed generation yet), so the disk
+// on that node is the only copy: in one transaction it rechecks the sandbox and
+// the node, releases only its vCPUs and memory, and moves it to archived with
+// reason [NodeLostReason]. node_id, disk_node_id and the disk reservation stay,
+// no eviction is recorded, and kept_disk_unsaved is set, so the sandbox resumes
+// on that node only. Like every archived sandbox it has a stop operation,
+// completed here; nothing stopped the VM, which may still run: VM
+// reconciliation stops it when the node returns.
 //
 // Errors are those of [Store.MoveLostSandbox]; a sandbox with snapshots on
-// that has a completed generation answers [ErrConflict]: it is moved, not
-// failed.
+// that has a completed generation answers [ErrConflict]: it is moved instead.
 func (s *Store) FailLostSandbox(ctx context.Context, p NodeLossParams) (Sandbox, error) {
 	if err := p.validate(); err != nil {
 		return Sandbox{}, err
 	}
 	var out Sandbox
 	err := s.runTx(ctx, "fail lost sandbox", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		sbx, err := lockLostSandboxTx(ctx, tx, p)
 		if err != nil {
 			return err
@@ -324,14 +347,42 @@ func (s *Store) FailLostSandbox(ctx context.Context, p NodeLossParams) (Sandbox,
 				return ErrConflict
 			}
 		}
-		out, err = detachLostTx(ctx, tx, sbx, StateError, NodeLostReason, p.LostNode)
+		if err := releaseSandboxComputeTx(ctx, tx, sbx); err != nil {
+			return err
+		}
+		op, err := insertStopTx(ctx, tx, p.Owner, sbx, false)
 		if err != nil {
 			return err
 		}
-		return insertEventTx(ctx, tx, out, EventInput{
-			Type: EventStatePrefix + string(StateError),
-			Data: mustJSON(map[string]any{"reason": NodeLostReason}),
-		})
+		op, err = completeStopTx(ctx, tx, p.Owner, p.SandboxID, op.ID)
+		if err != nil {
+			return err
+		}
+		out, err = scanSandbox(tx.QueryRow(ctx, `
+			UPDATE sandboxes SET
+				state = 'archived', version = version + 1, error_reason = $3,
+				stop_operation_id = $4, stopped_at = now(),
+				disk_node_id = node_id, kept_disk_unsaved = true,
+				reserved_vcpus = 0, reserved_memory_mib = 0,
+				ssh_endpoint = NULL, ssh_host_key = NULL, updated_at = now()
+			WHERE id = $1 AND version = $2
+			RETURNING `+sandboxCols, sbx.ID, sbx.Version, NodeLostReason, op.ID))
+		if err != nil {
+			return fmtError("archive lost sandbox", err)
+		}
+		if err := insertEventTx(ctx, tx, out, EventInput{
+			Type: "stop.completed",
+			Data: mustJSON(stopCompletedData(op, false, NodeLostReason)),
+		}); err != nil {
+			return err
+		}
+		if err := insertStateEventTx(ctx, tx, out, sbx.State, reasonEvent(NodeLostReason)); err != nil {
+			return err
+		}
+		// Zero data retention: nothing of a stopped sandbox is kept, and the
+		// disk on the lost node is erased when the node returns.
+		out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, err
@@ -348,14 +399,20 @@ func (s *Store) FailLostSandbox(ctx context.Context, p NodeLossParams) (Sandbox,
 // another node.
 //
 // Errors are those of [Store.MoveLostSandbox]; without a completed
-// generation it answers [ErrNoRestorableData] (the disk is the only copy and
-// stays where it is).
+// generation, or with a kept disk whose writes no generation has
+// (kept_disk_unsaved), it answers [ErrNoRestorableData] (the disk is the only
+// copy and stays where it is).
 func (s *Store) EvictLostDisk(ctx context.Context, p NodeLossParams) (Sandbox, error) {
 	if err := p.validate(); err != nil {
 		return Sandbox{}, err
 	}
 	var out Sandbox
 	err := s.runTx(ctx, "evict lost disk", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		sbx, err := lockLostSandboxTx(ctx, tx, p)
 		if err != nil {
 			return err
@@ -365,17 +422,28 @@ func (s *Store) EvictLostDisk(ctx context.Context, p NodeLossParams) (Sandbox, e
 		}
 		if ok, err := hasCompletedGenerationTx(ctx, tx, sbx); err != nil {
 			return err
-		} else if !ok || sbx.DataExpiredAt != nil {
+		} else if !ok || sbx.DataExpiredAt != nil || sbx.KeptDiskUnsaved {
 			return ErrNoRestorableData
 		}
-		out, err = detachLostTx(ctx, tx, sbx, StateArchived, sbx.ErrorReason, p.LostNode)
+		// The RAM belongs to the disk left on the lost node.
+		if _, err := s.eraseMemoryTx(ctx, tx, MemoryOfSandbox(p.Owner, p.SandboxID), MemoryRefusedEvicted); err != nil {
+			return err
+		}
+		out, err = detachLostTx(ctx, tx, sbx, p.LostNode)
 		if err != nil {
 			return err
 		}
-		return insertEventTx(ctx, tx, out, EventInput{
+		if err := insertEventTx(ctx, tx, out, EventInput{
 			Type: EventSandboxDiskEvicted,
 			Data: mustJSON(map[string]any{"reason": NodeLostReason}),
-		})
+		}); err != nil {
+			return err
+		}
+		// An archived sandbox of an account with zero data retention is a
+		// missed path: delete it here too, so that the eviction never leaves
+		// a sandbox that a resume could restore.
+		out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, err
@@ -389,12 +457,14 @@ func (s *Store) EvictLostDisk(ctx context.Context, p NodeLossParams) (Sandbox, e
 // failing) and the node, releases the whole reservation, moves the sandbox to
 // archived with no node and no local disk, completes the operation, records
 // the copy as an eviction and records stop.completed with reason
-// [NodeLostReason]. Writes made after that generation are lost. The queued
+// [NodeLostReason]. An internal stop keeps its own reason instead, on the row
+// and in both events. Writes made after that generation are lost. The queued
 // stop job later finds the operation completed and ends.
 //
 // Errors are those of [Store.MoveLostSandbox]; a superseded or completed
-// operation [ErrConflict]; without a completed generation
-// [ErrNoRestorableData] (the stop keeps failing until the node returns).
+// operation [ErrConflict]; without a completed generation, or with a kept disk
+// no generation has (kept_disk_unsaved), [ErrNoRestorableData] (the stop keeps
+// failing until the node returns).
 func (s *Store) FinishLostStop(ctx context.Context, p NodeLossParams) (Sandbox, StopOperation, error) {
 	if err := p.validate(); err != nil {
 		return Sandbox{}, StopOperation{}, err
@@ -404,6 +474,11 @@ func (s *Store) FinishLostStop(ctx context.Context, p NodeLossParams) (Sandbox, 
 		op  StopOperation
 	)
 	err := s.runTx(ctx, "finish lost stop", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		sbx, err := lockLostSandboxTx(ctx, tx, p)
 		if err != nil {
 			return err
@@ -420,10 +495,14 @@ func (s *Store) FinishLostStop(ctx context.Context, p NodeLossParams) (Sandbox, 
 		}
 		if ok, err := hasCompletedGenerationTx(ctx, tx, sbx); err != nil {
 			return err
-		} else if !ok || !sbx.SnapshotsEnabled || sbx.DataExpiredAt != nil {
+		} else if !ok || !sbx.SnapshotsEnabled || sbx.DataExpiredAt != nil || sbx.KeptDiskUnsaved {
 			return ErrNoRestorableData
 		}
-		out, err = detachLostTx(ctx, tx, sbx, StateArchived, "", p.LostNode)
+		// A suspend in flight on the lost node keeps nothing: its disk goes.
+		if _, err := s.eraseMemoryTx(ctx, tx, MemoryOfSandbox(p.Owner, p.SandboxID), MemoryRefusedEvicted); err != nil {
+			return err
+		}
+		out, err = detachLostTx(ctx, tx, sbx, p.LostNode)
 		if err != nil {
 			return err
 		}
@@ -431,9 +510,15 @@ func (s *Store) FinishLostStop(ctx context.Context, p NodeLossParams) (Sandbox, 
 		if err != nil {
 			return err
 		}
-		data := stopCompletedData(op, false)
-		data["reason"] = NodeLostReason
-		return insertEventTx(ctx, tx, out, EventInput{Type: "stop.completed", Data: mustJSON(data)})
+		data := stopCompletedData(op, false, cmp.Or(sbx.ErrorReason, NodeLostReason))
+		if err := insertEventTx(ctx, tx, out, EventInput{Type: "stop.completed", Data: mustJSON(data)}); err != nil {
+			return err
+		}
+		if err := insertStateEventTx(ctx, tx, out, sbx.State, reasonEvent(sbx.ErrorReason)); err != nil {
+			return err
+		}
+		out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, StopOperation{}, err
@@ -441,24 +526,24 @@ func (s *Store) FinishLostStop(ctx context.Context, p NodeLossParams) (Sandbox, 
 	return out, op, nil
 }
 
-// detachLostTx is the common write of the outcomes that leave nothing on any
-// node: release the locked sandbox's reservation, set state and reason, clear
-// node_id, disk_node_id and the reservation counters, and record the lost
-// node's copy as an eviction. A sandbox that was archiving gets its stopped
-// time now, as a completed stop does.
-func detachLostTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, to SandboxState, reason, lostNode string) (Sandbox, error) {
+// detachLostTx is the common write of the outcomes that leave an archived
+// sandbox with nothing on any node: release the locked sandbox's reservation,
+// clear node_id, disk_node_id and the reservation counters, and record the lost
+// node's copy as an eviction. The reason stays. A sandbox that was archiving
+// gets its stopped time now, as a completed stop does.
+func detachLostTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, lostNode string) (Sandbox, error) {
 	if err := releaseNodeTx(ctx, tx, sbx.NodeID, sbx.Reserved); err != nil {
 		return Sandbox{}, err
 	}
 	out, err := scanSandbox(tx.QueryRow(ctx, `
 		UPDATE sandboxes SET
-			state = $3, version = version + 1, error_reason = $4,
+			state = 'archived', version = version + 1,
 			node_id = NULL, disk_node_id = NULL,
 			reserved_vcpus = 0, reserved_memory_mib = 0, reserved_disk_gib = 0,
-			stopped_at = CASE WHEN $5 THEN now() ELSE stopped_at END,
+			stopped_at = CASE WHEN $3 THEN now() ELSE stopped_at END,
 			ssh_endpoint = NULL, ssh_host_key = NULL, updated_at = now()
 		WHERE id = $1 AND version = $2
-		RETURNING `+sandboxCols, sbx.ID, sbx.Version, string(to), reason, sbx.State == StateArchiving))
+		RETURNING `+sandboxCols, sbx.ID, sbx.Version, sbx.State == StateArchiving))
 	if err != nil {
 		return Sandbox{}, fmtError("detach lost sandbox", err)
 	}

@@ -128,6 +128,9 @@ const (
 
 	// capNetAdminBit is CAP_NET_ADMIN in the kernel capability bit numbering.
 	capNetAdminBit = 12
+	// capIPCLockBit is CAP_IPC_LOCK: a node with a memory snapshot budget
+	// needs it for its memory helper's mlockall, as the role's unit gives it.
+	capIPCLockBit = 14
 )
 
 // kvmNetNodeConfig is the JSON passed to the re-executed node helper.
@@ -141,6 +144,14 @@ type kvmNetNodeConfig struct {
 	ReadyFile    string `json:"readyFile"`
 	NodeID       string `json:"nodeId"`
 	Token        string `json:"token"`
+	// PortStreamsPerVM is Config.PortStreamsPerVM; zero is the node's default.
+	PortStreamsPerVM uint32 `json:"portStreamsPerVM,omitzero"`
+	// MemorySnapshotsMax is Config.MemorySnapshotsMax; zero keeps memory
+	// snapshots off (Phase 5 tests set it).
+	MemorySnapshotsMax uint64 `json:"memorySnapshotsMax,omitzero"`
+	// MemoryFaultDir, when set, makes the helper's MemoryFaults read
+	// <dir>/<sandbox>.<step> files (resumekvmFileFaults).
+	MemoryFaultDir string `json:"memoryFaultDir,omitzero"`
 }
 
 // kvmNetContainmentConfig is the JSON passed to the containment helper.
@@ -233,10 +244,22 @@ func TestKVMNetworkAcceptance(t *testing.T) {
 			// assertions below.
 			t.Run("AllPhase1", func(t *testing.T) {
 				nodetest.Run(t, client, nodetest.Options{
-					Resources:   &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 10},
-					BootTimeout: 3 * time.Minute,
-					FenceWatch:  3 * time.Minute,
-					Phase1:      nodetest.AllPhase1,
+					Resources:     &nodev1.Resources{Vcpus: 2, MemoryMib: 2048, DiskGib: 10},
+					BootTimeout:   3 * time.Minute,
+					FenceWatch:    3 * time.Minute,
+					Phase1:        nodetest.AllPhase1,
+					Phase3:        nodetest.Phase3{Ports: true, Relay: true, Desktop: true, RawPorts: true, Health: true},
+					Phase5:        nodetest.Phase5{Assign: true},
+					StartListener: portStartListener,
+					Degrade:       healthDegrade,
+					// The Phase 4 groups run because Info reports them; on
+					// this network they get every hook but the restart and
+					// the host crash of the node helper, which the jailed
+					// acceptance and TestKVMOutputNodeProcess prove.
+					ReadOnlyDir: nodetest.SudoReadOnlyDir,
+					DialSSH:     tp.dialSSH,
+					PlantOrphan: erasePlantOrphan(cfg.DataDir),
+					Traces:      eraseTracesOf(cfg.DataDir),
 				})
 			})
 			tp.sshAcceptance(t, client, cfg.StateDir)
@@ -360,7 +383,9 @@ func TestKVMNetworkNodeHelper(t *testing.T) {
 			Min: kvmNetSSHPortMin,
 			Max: kvmNetSSHPortMax,
 		},
+		RawPorts: nodenet.PortRange{Min: 31000, Max: 31010},
 		StateDir: cfg.StateDir,
+		PortMark: DefaultPortMark,
 	}, nodenet.Deps{Logger: log})
 	if err != nil {
 		t.Fatalf("nodenet.New: %v", err)
@@ -391,6 +416,11 @@ func TestKVMNetworkNodeHelper(t *testing.T) {
 		BootTimeout:  3 * time.Minute,
 		Network:      netMgr,
 		Log:          log,
+		// The Health cases wait for several probes.
+		HealthInterval:     time.Second,
+		PortStreamsPerVM:   cfg.PortStreamsPerVM,
+		MemorySnapshotsMax: cfg.MemorySnapshotsMax,
+		memoryFaults:       resumekvmFaultsFor(cfg.MemoryFaultDir),
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -606,6 +636,11 @@ type kvmNetTopology struct {
 	// name absent here, and never deletes a name whose inode changed.
 	ownedNS  map[string]uint64
 	nsRunDir string
+
+	// memoryLock gives the node helper CAP_IPC_LOCK besides CAP_NET_ADMIN
+	// (startNodeHelper sets it for a memory snapshot budget); the memlock
+	// limit is the test binary's own, inherited.
+	memoryLock bool
 
 	helper         *kvmNetProcess
 	client         nodev1.NodeClient
@@ -845,6 +880,7 @@ func (tp *kvmNetTopology) startNodeHelper(t *testing.T, cfg kvmNetNodeConfig) {
 	if err != nil {
 		t.Fatalf("encode helper config: %v", err)
 	}
+	tp.memoryLock = cfg.MemorySnapshotsMax > 0
 	p := tp.startContained(t, "TestKVMNetworkNodeHelper", kvmNetHelperEnv, string(raw), cfg.ReadyFile)
 	ready := p.waitReady(t, cfg.ReadyFile)
 	tp.assertHelperIdentity(t, ready)
@@ -869,6 +905,10 @@ func (tp *kvmNetTopology) startContained(t *testing.T, testName, envName, envVal
 		_ = logFile.Close()
 		t.Fatalf("helper stdin pipe: %v", err)
 	}
+	caps := "+net_admin"
+	if tp.memoryLock {
+		caps += ",+ipc_lock"
+	}
 	args := []string{
 		"netns", "exec", tp.nodeNS,
 		"unshare", "--pid", "--fork", "--mount-proc", "--kill-child=KILL", "--",
@@ -876,13 +916,23 @@ func (tp *kvmNetTopology) startContained(t *testing.T, testName, envName, envVal
 		"--reuid=" + strconv.Itoa(tp.uid),
 		"--regid=" + strconv.Itoa(tp.gid),
 		"--init-groups",
-		"--inh-caps=+net_admin",
-		"--ambient-caps=+net_admin",
-		"--bounding-set=-all,+net_admin",
+		"--inh-caps=" + caps,
+		"--ambient-caps=" + caps,
+		"--bounding-set=-all," + caps,
 		"--pdeathsig", "keep",
 		"--",
-		exe, "-test.run=^" + testName + "$", "-test.v",
 	}
+	helper := []string{exe, "-test.run=^" + testName + "$", "-test.v"}
+	if tp.memoryLock {
+		// Not PID 1 of the namespace: the memory helper refuses a parent pid
+		// of 1 (memhelper: "bad parent pid"), since after PR_SET_PDEATHSIG a
+		// parent of 1 means the real one died; a node is never PID 1 in
+		// production. A shell is PID 1 and waits for the helper, which keeps
+		// the parent's stdin pipe (an asynchronous command's stdin would
+		// otherwise be /dev/null, and EOF on it stops the helper).
+		helper = append([]string{"/bin/sh", "-c", `exec 3<&0; "$0" "$@" <&3 3<&- & wait "$!"`}, helper...)
+	}
+	args = append(args, helper...)
 	cmd := exec.Command("ip", args...)
 	cmd.Dir = tp.baseDir
 	cmd.Env = kvmNetEnvWith(os.Environ(), envName, envValue)
@@ -947,26 +997,29 @@ func (tp *kvmNetTopology) dialDirect(t *testing.T, path string) nodev1.NodeClien
 // kvmNetValidateIdentity enforces the exact temporary privilege boundary: the
 // helper is the review uid/gid, and both effective and ambient capability sets
 // are NET_ADMIN alone. Merely containing NET_ADMIN is not enough.
-func kvmNetValidateIdentity(ready kvmNetReady, uid, gid int) error {
+func kvmNetValidateIdentity(ready kvmNetReady, uid, gid int, memoryLock bool) error {
 	if uid <= 0 || gid <= 0 {
 		return fmt.Errorf("expected helper identity %d:%d is not nonroot", uid, gid)
 	}
 	if ready.UID != uid || ready.GID != gid {
 		return fmt.Errorf("helper identity = %d:%d, want nonroot %d:%d", ready.UID, ready.GID, uid, gid)
 	}
-	want := uint64(1) << capNetAdminBit
+	want, names := uint64(1)<<capNetAdminBit, "CAP_NET_ADMIN"
+	if memoryLock {
+		want, names = want|1<<capIPCLockBit, "CAP_NET_ADMIN and CAP_IPC_LOCK"
+	}
 	if ready.CapEff != want {
-		return fmt.Errorf("helper effective capabilities %#x, want exactly CAP_NET_ADMIN %#x", ready.CapEff, want)
+		return fmt.Errorf("helper effective capabilities %#x, want exactly %s %#x", ready.CapEff, names, want)
 	}
 	if ready.CapAmb != want {
-		return fmt.Errorf("helper ambient capabilities %#x, want exactly CAP_NET_ADMIN %#x", ready.CapAmb, want)
+		return fmt.Errorf("helper ambient capabilities %#x, want exactly %s %#x", ready.CapAmb, names, want)
 	}
 	return nil
 }
 
 func (tp *kvmNetTopology) assertHelperIdentity(t *testing.T, ready kvmNetReady) {
 	t.Helper()
-	if err := kvmNetValidateIdentity(ready, tp.uid, tp.gid); err != nil {
+	if err := kvmNetValidateIdentity(ready, tp.uid, tp.gid, tp.memoryLock); err != nil {
 		t.Fatalf("%v", err)
 	}
 	info, err := os.Stat(filepath.Join(tp.nsRunDir, tp.nodeNS))
@@ -1264,9 +1317,19 @@ func (p *kvmNetProcess) forceKill(t *testing.T) {
 	p.forced = true
 }
 
+// kvmNetReadyWait is how long a helper may take to write its ready file.
+const kvmNetReadyWait = 2 * time.Minute
+
 func (p *kvmNetProcess) waitReady(t *testing.T, path string) kvmNetReady {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Minute)
+	return p.waitReadyWithin(t, path, kvmNetReadyWait)
+}
+
+// waitReadyWithin is waitReady with a wait of its own, for a helper whose start
+// is known to take longer (envkColdReadyWait).
+func (p *kvmNetProcess) waitReadyWithin(t *testing.T, path string, wait time.Duration) kvmNetReady {
+	t.Helper()
+	deadline := time.Now().Add(wait)
 	for {
 		raw, err := os.ReadFile(path)
 		if err == nil {
@@ -1283,7 +1346,7 @@ func (p *kvmNetProcess) waitReady(t *testing.T, path string) kvmNetReady {
 			t.Fatalf("helper %s exited before readiness: %v\n%s", p.name, p.err(), p.logTail())
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for helper %s readiness at %s\n%s", p.name, path, p.logTail())
+			t.Fatalf("timed out after %v waiting for helper %s readiness at %s\n%s", wait, p.name, path, p.logTail())
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
@@ -2231,8 +2294,30 @@ func TestKVMNetworkKnownHosts(t *testing.T) {
 func TestKVMNetworkIdentityBoundary(t *testing.T) {
 	want := uint64(1) << capNetAdminBit
 	base := kvmNetReady{UID: 1000, GID: 1000, CapEff: want, CapAmb: want}
-	if err := kvmNetValidateIdentity(base, 1000, 1000); err != nil {
+	if err := kvmNetValidateIdentity(base, 1000, 1000, false); err != nil {
 		t.Fatalf("valid identity rejected: %v", err)
+	}
+	// With a memory snapshot budget the helper holds CAP_IPC_LOCK too, and
+	// exactly the two; without one CAP_IPC_LOCK is one too many.
+	lock := want | 1<<capIPCLockBit
+	locked := kvmNetReady{UID: 1000, GID: 1000, CapEff: lock, CapAmb: lock}
+	if err := kvmNetValidateIdentity(locked, 1000, 1000, true); err != nil {
+		t.Fatalf("valid identity with the memory lock rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		ready  kvmNetReady
+		memory bool
+	}{
+		{"memory lock missing", base, true},
+		{"memory lock not ambient", kvmNetReady{UID: 1000, GID: 1000, CapEff: lock, CapAmb: want}, true},
+		{"memory lock without a budget", locked, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := kvmNetValidateIdentity(tc.ready, 1000, 1000, tc.memory); err == nil {
+				t.Fatal("invalid identity boundary was accepted")
+			}
+		})
 	}
 	for _, tc := range []struct {
 		name  string
@@ -2271,7 +2356,7 @@ func TestKVMNetworkIdentityBoundary(t *testing.T) {
 		{name: "actual gid zero", ready: kvmNetReady{UID: 1000, GID: 0, CapEff: want, CapAmb: want}, uid: 1000, gid: 1000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := kvmNetValidateIdentity(tc.ready, tc.uid, tc.gid); err == nil {
+			if err := kvmNetValidateIdentity(tc.ready, tc.uid, tc.gid, false); err == nil {
 				t.Fatal("invalid identity boundary was accepted")
 			}
 		})

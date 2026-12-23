@@ -1,0 +1,214 @@
+# Renders one Phase 3 fixture (-e @phase3/<name>.yml) into a temporary tree and
+# checks it. No user, systemd unit or service is touched. A fixture sets role
+# variables and these expectations:
+#   p3_present      strings the unit must contain
+#   p3_absent       strings the unit must not contain
+#   p3_privileged   whether the unit gets CAP_NET_BIND_SERVICE
+#   p3_files        files in the configuration directory: {name, mode}
+#   p3_missing      names that must not exist in the configuration directory
+#   p3_contents     files whose content must equal a value: {name, value}
+- name: Render and assert a Phase 3 fixture
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars_files:
+    - vars.yml
+  vars:
+    bbraft_server_binary_src: "{{ playbook_dir }}/fixtures/bbraft-server"
+    bbraft_server_master_key_source: "{{ playbook_dir }}/fixtures/master-key"
+    bbraft_server_manage_service: false
+    bbraft_server_verify_unit: true
+    p3_present: []
+    p3_absent: []
+    p3_privileged: false
+    p3_files: []
+    p3_missing: []
+    p3_contents: []
+  tasks:
+    - name: Temporary root
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: bbraft-server-phase3
+      register: p3_root
+
+    - name: Point every path into the temporary root
+      ansible.builtin.set_fact:
+        bbraft_server_config_dir: "{{ p3_root.path }}/etc"
+        bbraft_server_state_dir: "{{ p3_root.path }}/state"
+        bbraft_server_binary_path: "{{ p3_root.path }}/bin/bbraft-server"
+        bbraft_server_unit_path: "{{ p3_root.path }}/bbraft-server.service"
+        bbraft_server_s3_dir: "{{ p3_root.path }}/s3"
+        bbraft_server_file_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_file_group: "{{ ansible_facts['user_gid'] }}"
+        bbraft_server_binary_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_binary_group: "{{ ansible_facts['user_gid'] }}"
+        bbraft_server_unit_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_unit_group: "{{ ansible_facts['user_gid'] }}"
+        bbraft_server_s3_dir_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_s3_dir_group: "{{ ansible_facts['user_gid'] }}"
+        bbraft_server_s3_secret_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_s3_secret_group: "{{ ansible_facts['user_gid'] }}"
+
+    # The service user does not exist here, so check that the secrets default to
+    # it before pointing them at the test user.
+    - name: The edge secrets default to the service user and mode 0600
+      ansible.builtin.assert:
+        that:
+          - p3_defaults.bbraft_server_edge_secret_owner == p3_want_owner
+          - p3_defaults.bbraft_server_edge_secret_group == p3_want_group
+          - p3_defaults.bbraft_server_edge_secret_mode == '0600'
+        quiet: true
+      vars:
+        p3_want_owner: !unsafe "{{ bbraft_server_user }}"
+        p3_want_group: !unsafe "{{ bbraft_server_group }}"
+        p3_defaults: "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../defaults/main.yml') | from_yaml }}"
+
+    - name: Let the test user own the edge secrets
+      ansible.builtin.set_fact:
+        bbraft_server_edge_secret_owner: "{{ ansible_facts['user_id'] }}"
+        bbraft_server_edge_secret_group: "{{ ansible_facts['user_gid'] }}"
+
+    - name: Create the simulated service directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: "0750"
+      loop:
+        - "{{ bbraft_server_config_dir }}"
+        - "{{ bbraft_server_state_dir }}"
+        - "{{ bbraft_server_binary_path | dirname }}"
+
+    - name: Validate the inputs
+      ansible.builtin.include_role:
+        name: bbraft_server
+        tasks_from: validate
+
+    - name: Render the files and the unit
+      ansible.builtin.include_role:
+        name: bbraft_server
+        tasks_from: files
+
+    - name: Read the unit
+      ansible.builtin.slurp:
+        src: "{{ bbraft_server_unit_path }}"
+      register: p3_unit_slurp
+
+    - name: Decode the unit
+      ansible.builtin.set_fact:
+        p3_unit: "{{ p3_unit_slurp.content | b64decode }}"
+
+    - name: The unit carries the expected settings
+      ansible.builtin.assert:
+        that: item in p3_unit
+        fail_msg: "the unit lacks: {{ item }}"
+        quiet: true
+      loop: "{{ p3_present }}"
+
+    - name: The unit omits what the fixture does not set
+      ansible.builtin.assert:
+        that: item not in p3_unit
+        fail_msg: "the unit must not contain: {{ item }}"
+        quiet: true
+      loop: "{{ p3_absent }}"
+
+    - name: The bind capability is granted exactly when the edge listens below 1024
+      ansible.builtin.assert:
+        that: >-
+          (p3_privileged and
+           '\nCapabilityBoundingSet=CAP_NET_BIND_SERVICE\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n' in p3_unit) or
+          (not p3_privileged and
+           '\nCapabilityBoundingSet=\nAmbientCapabilities=\n' in p3_unit and
+           'CAP_NET_BIND_SERVICE' not in p3_unit)
+        fail_msg: "wrong capability lines; privileged should be {{ p3_privileged }}"
+        quiet: true
+
+    - name: Stat the expected files
+      ansible.builtin.stat:
+        path: "{{ bbraft_server_config_dir }}/{{ item.name }}"
+        get_checksum: false
+      loop: "{{ p3_files }}"
+      register: p3_stats
+
+    - name: Each file has its mode and owner
+      ansible.builtin.assert:
+        that:
+          - item.stat.exists
+          - item.stat.mode == item.item.mode
+          - item.stat.uid | string == ansible_facts['user_uid'] | string
+        fail_msg: "{{ item.item.name }} is missing or has mode {{ item.stat.mode | default('missing') }}, want {{ item.item.mode }}"
+        quiet: true
+      loop: "{{ p3_stats.results }}"
+
+    - name: Stat the files that must not be written
+      ansible.builtin.stat:
+        path: "{{ bbraft_server_config_dir }}/{{ item }}"
+        get_checksum: false
+      loop: "{{ p3_missing }}"
+      register: p3_absent_stats
+
+    - name: Unset features write no file
+      ansible.builtin.assert:
+        that: not item.stat.exists
+        fail_msg: "{{ item.item }} was written although it is not configured"
+        quiet: true
+      loop: "{{ p3_absent_stats.results }}"
+
+    - name: Read the files with known contents
+      ansible.builtin.slurp:
+        src: "{{ bbraft_server_config_dir }}/{{ item.name }}"
+      loop: "{{ p3_contents }}"
+      register: p3_slurped
+      no_log: true
+
+    - name: Each file holds exactly its value
+      ansible.builtin.assert:
+        that: (item.content | b64decode) == (item.item.value | trim) ~ '\n'
+        fail_msg: "a deployed file does not hold the configured value"
+        quiet: true
+      loop: "{{ p3_slurped.results }}"
+      no_log: true
+
+    # Search the whole tree: each secret may exist in its own file and nowhere
+    # else, so not in the unit and not in the environment file. no_log keeps the
+    # searched values out of the output, which run by phase3.sh is checked for
+    # them.
+    - name: Find every file holding an edge secret
+      ansible.builtin.command:
+        argv: [grep, -rlF, -e, placeholder-edge-tls-key-not-real, -e, placeholder-dnsimple-token-not-real, "{{ p3_root.path }}"]
+      register: p3_secret_hits
+      changed_when: false
+      failed_when: p3_secret_hits.rc > 1
+      no_log: true
+
+    - name: Edge secrets are only in their own files
+      ansible.builtin.assert:
+        that: >-
+          p3_secret_hits.stdout_lines | difference([
+          bbraft_server_config_dir ~ '/edge-tls.key',
+          bbraft_server_config_dir ~ '/edge-dnsimple-token']) | length == 0
+        fail_msg: "an edge secret reached a file other than its own: {{ p3_secret_hits.stdout_lines }}"
+        quiet: true
+
+    - name: Verify the unit with systemd-analyze
+      ansible.builtin.command:
+        argv: [systemd-analyze, verify, "{{ bbraft_server_unit_path }}"]
+      register: p3_verify
+      changed_when: false
+      when: bbraft_server_verify_unit | bool
+
+    - name: Systemd ignored no setting
+      ansible.builtin.assert:
+        that:
+          - "'ignoring' not in p3_verify_output"
+          - "'not valid' not in p3_verify_output"
+          - "'not absolute' not in p3_verify_output"
+        fail_msg: "systemd-analyze verify ignored a setting: {{ p3_verify_output }}"
+        quiet: true
+      vars:
+        p3_verify_output: "{{ (p3_verify.stdout ~ '\n' ~ p3_verify.stderr) | lower }}"
+      when: bbraft_server_verify_unit | bool
+
+    - name: Remove the temporary root
+      ansible.builtin.file:
+        path: "{{ p3_root.path }}"
+        state: absent

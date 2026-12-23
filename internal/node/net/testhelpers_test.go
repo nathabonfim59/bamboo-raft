@@ -55,6 +55,9 @@ type netTestRunner struct {
 	failIf   func(netTestCommand) error
 	cancelOn string
 	cancel   context.CancelFunc
+	// before, when set, runs at the start of every Run, outside the runner's
+	// lock: a test blocks a command in it.
+	before func(netTestCommand)
 }
 
 type netTestOutput struct {
@@ -69,6 +72,12 @@ func netTestNewRunner(t *testing.T) *netTestRunner {
 
 func (r *netTestRunner) Run(ctx context.Context, name string, args []string, stdin []byte) error {
 	cmd := netTestCommand{Name: name, Args: slices.Clone(args), Stdin: string(stdin)}
+	r.mu.Lock()
+	before := r.before
+	r.mu.Unlock()
+	if before != nil {
+		before(cmd)
+	}
 
 	r.mu.Lock()
 	r.runs = append(r.runs, cmd)

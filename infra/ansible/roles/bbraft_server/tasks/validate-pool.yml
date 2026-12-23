@@ -1,0 +1,27 @@
+# The warm pool (-pool.*). Imported by validate.yml; mirrors
+# internal/server/config/pool.go.
+- name: Warm pool settings are well formed
+  ansible.builtin.assert:
+    that:
+      - bbraft_server_pool_size is string
+      - >-
+        bbraft_server_pool_size | length == 0 or
+        bbraft_server_pool_size is match('^(small|default|large|xlarge)=[0-9]+(,(small|default|large|xlarge)=[0-9]+)*$')
+      - bbraft_server_pool_max_age is string
+      - bbraft_server_pool_max_age is match('^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$')
+      - bbraft_server_pool_interval is string
+      - bbraft_server_pool_interval is match('^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$')
+      - bbraft_server_pool_agents is string
+      - >-
+        bbraft_server_pool_agents | length == 0 or
+        bbraft_server_pool_agents is match('^[A-Za-z0-9_-]+( *, *[A-Za-z0-9_-]+)*$')
+      - bbraft_server_pool_agents_timeout is string
+      - bbraft_server_pool_agents_timeout is match('^([0-9]+(\.[0-9]+)?(ns|us|ms|s|m|h))+$')
+    fail_msg: >-
+      bbraft_server_pool_size must be "" (no pool) or machine types with
+      counts such as "default=2,small=1" (small, default, large, xlarge, each
+      at most once); bbraft_server_pool_max_age and bbraft_server_pool_interval
+      must be Go durations such as 24h and 10s; bbraft_server_pool_agents must
+      be "" or a comma list of provider names such as "pi,opencode", and
+      bbraft_server_pool_agents_timeout a Go duration such as 10m
+    quiet: true

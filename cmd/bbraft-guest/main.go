@@ -25,16 +25,61 @@ import (
 
 	"github.com/mdlayher/vsock"
 
+	"github.com/nathabonfim59/bamboo-raft/internal/computeruse"
 	"github.com/nathabonfim59/bamboo-raft/internal/guest"
+	"github.com/nathabonfim59/bamboo-raft/internal/guest/guestcall"
+	"github.com/nathabonfim59/bamboo-raft/internal/guest/hostcmd"
+	"github.com/nathabonfim59/bamboo-raft/internal/guest/session"
 	"github.com/nathabonfim59/bamboo-raft/internal/version"
 )
 
 func main() {
+	// Inside the VM this binary is also installed as /usr/local/bin/host:
+	// under that name it runs the hosted-port CLI against the agent's unix
+	// socket instead of the agent.
+	if hostcmd.IsHostInvocation(os.Args[0]) {
+		os.Exit(hostcmd.Main(os.Args[1:], os.Stdout, os.Stderr, os.Getenv))
+	}
 	// A credential-dropped file helper is this same binary re-executed by the
 	// running agent; it serves one file operation on stdin/stdout as the
 	// sandbox user and never starts the vsock service or touches the freezer.
 	if guest.FileHelperRequested() {
 		os.Exit(guest.FileHelperMain())
+	}
+	// What sshd runs for every SSH session. It must work without the agent and
+	// touch none of its state.
+	if len(os.Args) > 1 && os.Args[1] == "session" {
+		os.Exit(session.Main(os.Args[2:], os.Stderr))
+	}
+	// What sshd runs to read the user's keys: it needs no agent either.
+	if len(os.Args) > 1 && os.Args[1] == "authorized-keys" {
+		os.Exit(session.AuthorizedKeysMain(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	// The system git credential helper: it asks the platform through the
+	// running agent and must not start one nor touch its state.
+	if len(os.Args) > 1 && os.Args[1] == "git-credential" {
+		os.Exit(gitCredentialMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	// A client of the running agent: it must not start a second one, nor thaw
+	// a root the agent froze for a snapshot.
+	if len(os.Args) > 1 && os.Args[1] == "call" {
+		os.Exit(callMain(os.Args[2:], os.Stdin, os.Stdout, os.Stderr))
+	}
+	// The in-VM agent server, run as the sandbox user by its own unit: a
+	// client of the running agent's socket, like call.
+	if len(os.Args) > 1 && os.Args[1] == "agent-server" {
+		os.Exit(agentServerMain(os.Args[2:], os.Stderr))
+	}
+	// The computer-use MCP server, run by a harness as the sandbox user on
+	// stdio: a client of the running agent (only to start the desktop on
+	// demand), like call.
+	if len(os.Args) > 2 && os.Args[1] == "mcp" && os.Args[2] == "computer" {
+		os.Exit(computeruse.Main(os.Args[3:], os.Stdin, os.Stdout, os.Stderr, version.Version))
+	}
+	// The desktop video streamer, run as the sandbox user by its own unit
+	// with the desktop: it never touches the agent.
+	if len(os.Args) > 2 && os.Args[1] == "desktop" && os.Args[2] == "stream" {
+		os.Exit(desktopStreamMain(os.Args[3:], os.Stderr))
 	}
 	if version.Requested(os.Args[1:]) {
 		fmt.Println("bbraft-guest", version.Version)
@@ -88,6 +133,11 @@ func runWithDeps(args []string, stderr io.Writer, recoverRoot func(context.Conte
 		"home", cfg.home,
 	)
 
+	cgroups := setupCgroups(cfg.cgroupRoot, log)
+	if cgroups != nil {
+		// Runs after stopAgent: no command starts once the service closed.
+		defer cgroups.Close()
+	}
 	svc, err := guest.New(guest.Config{
 		Log:           log,
 		Version:       version.Version,
@@ -97,16 +147,19 @@ func runWithDeps(args []string, stderr io.Writer, recoverRoot func(context.Conte
 		TmpRoot:       cfg.tmp,
 		DefaultLease:  cfg.freezeLease,
 		WatchdogRetry: cfg.watchdogRetry,
+		Cgroups:       cgroups,
 	})
 	if err != nil {
 		return fmt.Errorf("build service: %w", err)
 	}
 
-	ln, err := listenVsock(uint32(cfg.cid), uint32(cfg.port))
+	ln, err := listenVsock(uint32(cfg.port), cfg.cid, log, vsock.ListenContextID)
 	if err != nil {
 		shutdownThaw(svc, log)
 		return fmt.Errorf("listen on vsock port %d: %w", cfg.port, err)
 	}
+	defer startSocket(ctx, svc, cfg.socket, log)()
+	defer startHealth(svc, healthListenAddr, log)()
 	srv := grpc.NewServer()
 	svc.Register(srv)
 	serveErr := make(chan error, 1)
@@ -121,10 +174,34 @@ func runWithDeps(args []string, stderr io.Writer, recoverRoot func(context.Conte
 	// Thaw before anything logs or drains: on a frozen filesystem both
 	// could block forever, and an exiting agent must never leave the
 	// guest frozen.
+	stopAgent(svc, srv, log)
+	return nil
+}
+
+// setupCgroups moves the agent into its own cgroup and creates the one its
+// commands run in. A failure is logged and the agent runs as before, with
+// its commands in its own group; PrepareSuspend then refuses (the node keeps
+// no memory snapshot). It never stops the agent from starting.
+func setupCgroups(root string, log *slog.Logger) *guest.Cgroups {
+	if root == "" {
+		log.Warn("commands cgroup disabled; memory snapshots are refused")
+		return nil
+	}
+	c, err := guest.SetupCgroups(root, "/proc/self/cgroup", guest.DefaultCgroupRecord, os.Getpid())
+	if err != nil {
+		log.Error("commands cgroup unavailable; memory snapshots are refused", "err", err)
+		return nil
+	}
+	return c
+}
+
+// stopAgent ends the agent: thaw first, then the gRPC server, and only then
+// the service's roots. The thaw comes before anything that logs or drains.
+func stopAgent(svc *guest.Service, srv *grpc.Server, log *slog.Logger) {
 	shutdownThaw(svc, log)
 	log.Info("shutting down")
 	stopServe(srv, log)
-	return nil
+	closeService(svc, log)
 }
 
 // shutdownThaw thaws the guest before any other shutdown step, logging or
@@ -135,11 +212,24 @@ func runWithDeps(args []string, stderr io.Writer, recoverRoot func(context.Conte
 // the guest. Shutdown with a context that cannot expire only returns after a
 // successful thaw (or after the thawed freezer failed to close), so this
 // helper can never log or return while the guest is still frozen.
+//
+// It is only the first half of the service's end (guest.Service.Quiesce): the
+// roots stay open until the gRPC server has stopped, see closeService.
 func shutdownThaw(svc *guest.Service, log *slog.Logger) {
-	if err := svc.Shutdown(context.Background()); err != nil {
+	if err := svc.Quiesce(context.Background()); err != nil {
 		// The guest thawed but cleanup failed; the watchdog is no longer
 		// needed. Logging is safe now and the caller may exit.
 		log.Error("shutdown cleanup failed after thaw", "err", err)
+	}
+}
+
+// closeService closes the service's roots and process directory. It runs
+// after the gRPC server has stopped: a StartProcess that was running when the
+// agent began to stop then finishes completely, and one that arrives later is
+// refused UNAVAILABLE by the quiesced service, never with an internal error.
+func closeService(svc *guest.Service, log *slog.Logger) {
+	if err := svc.Shutdown(context.Background()); err != nil {
+		log.Error("closing the service failed", "err", err)
 	}
 }
 
@@ -160,13 +250,33 @@ func stopServe(srv *grpc.Server, log *slog.Logger) {
 	}
 }
 
-// listenVsock listens on the vsock port, letting the kernel pick the
-// context ID unless an explicit one is configured.
-func listenVsock(cid, port uint32) (net.Listener, error) {
-	if cid == 0 {
-		return vsock.Listen(port, nil)
+// vmaddrCIDAny is VMADDR_CID_ANY: bind(2) accepts connections addressed to
+// any CID the VM answers to. It is a safeguard (design D2): should a memory
+// resume ever land on another CID than the one the agent started under, the
+// listener still accepts. On the same node the CID does not change.
+const vmaddrCIDAny uint32 = 0xFFFFFFFF
+
+// listenCID returns the CID the agent binds: always VMADDR_CID_ANY. A
+// configured CID (older images set one) is not honoured; it only produces a
+// warning, so those images' settings do not fail.
+func listenCID(configured uint64, log *slog.Logger) uint32 {
+	if configured != 0 {
+		log.Warn("ignoring the configured vsock CID: the agent always listens on any CID",
+			"configured_cid", configured)
 	}
-	return vsock.ListenContextID(cid, port, nil)
+	return vmaddrCIDAny
+}
+
+// listenVsock listens on the vsock port on any CID. The listen function is
+// vsock.ListenContextID in production (vsock.Listen would bind the VM's own
+// CID, not ANY); tests pass a recorder.
+func listenVsock(port uint32, configuredCID uint64, log *slog.Logger,
+	listen func(cid, port uint32, cfg *vsock.Config) (*vsock.Listener, error)) (net.Listener, error) {
+	ln, err := listen(listenCID(configuredCID, log), port, nil)
+	if err != nil {
+		return nil, err
+	}
+	return ln, nil
 }
 
 // flags holds the parsed command line.
@@ -179,6 +289,8 @@ type flags struct {
 	tmp           string
 	freezeLease   time.Duration
 	watchdogRetry time.Duration
+	socket        string
+	cgroupRoot    string
 }
 
 // parseFlags fills flags from command-line flags with BBRAFT_* environment
@@ -190,7 +302,7 @@ func parseFlags(args []string, out io.Writer) (*flags, error) {
 	var f flags
 	var err error
 	fs.Uint64Var(&f.cid, "guest.vsock-cid", 0,
-		"vsock CID to listen on; 0 picks this VM's CID (env BBRAFT_GUEST_VSOCK_CID)")
+		"deprecated and ignored: the agent always listens on any vsock CID; a non-zero value only logs a warning (env BBRAFT_GUEST_VSOCK_CID)")
 	fs.Uint64Var(&f.port, "guest.vsock-port", 10789,
 		"vsock port to listen on (env BBRAFT_GUEST_VSOCK_PORT)")
 	fs.IntVar(&f.uid, "guest.uid", 1000,
@@ -205,6 +317,10 @@ func parseFlags(args []string, out io.Writer) (*flags, error) {
 		"default freeze lease when the node requests none (env BBRAFT_GUEST_FREEZE_LEASE)")
 	fs.DurationVar(&f.watchdogRetry, "guest.watchdog-retry", 5*time.Second,
 		"delay between watchdog thaw attempts (env BBRAFT_GUEST_WATCHDOG_RETRY)")
+	fs.StringVar(&f.socket, "guest.socket", guestcall.DefaultSocket,
+		"unix socket for guest calls from inside the VM; empty disables (env BBRAFT_GUEST_SOCKET)")
+	fs.StringVar(&f.cgroupRoot, "guest.cgroup-root", guest.DefaultCgroupRoot,
+		"cgroup v2 mount: commands run in their own group there, which memory snapshots need; empty disables (env BBRAFT_GUEST_CGROUP_ROOT)")
 	if err := fs.Parse(args); err != nil {
 		return nil, err
 	}
@@ -253,6 +369,12 @@ func parseFlags(args []string, out io.Writer) (*flags, error) {
 		if f.watchdogRetry, err = envDuration("guest.watchdog-retry", 5*time.Second); err != nil {
 			return nil, err
 		}
+	}
+	if !explicit["guest.socket"] {
+		f.socket = envString("guest.socket", guestcall.DefaultSocket)
+	}
+	if !explicit["guest.cgroup-root"] {
+		f.cgroupRoot = envString("guest.cgroup-root", guest.DefaultCgroupRoot)
 	}
 	if f.port == 0 || f.port > 0xFFFFFFFF {
 		return nil, errors.New("-guest.vsock-port must be between 1 and 4294967295")

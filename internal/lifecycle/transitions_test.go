@@ -28,6 +28,7 @@ func TestCanTransitionTable(t *testing.T) {
 		{"archived to ready", db.StateArchived, db.StateReady, true},
 		{"error to cancelled", db.StateError, db.StateCancelled, true},
 		{"error to ready", db.StateError, db.StateReady, false},
+		{"error to archiving", db.StateError, db.StateArchiving, true},
 		{"cancelled to anything", db.StateCancelled, db.StateReady, false},
 		{"unknown source", db.SandboxState("bogus"), db.StateReady, false},
 		{"ready to provisioning", db.StateReady, db.StateProvisioning, false},

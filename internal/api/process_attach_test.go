@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json/v2"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -319,7 +320,23 @@ func (w *processAttachTestWriter) headerSnapshot() http.Header {
 	return w.header.Clone()
 }
 
+// frames returns the complete frames written so far. It is for a handler that
+// may still be running: a trailing frame that is not finished yet (its newline
+// has not arrived) is not an error, it is not returned. After the handler
+// returned use framesDone.
 func (w *processAttachTestWriter) frames(t *testing.T) []api.CommandAttachFrame {
+	t.Helper()
+	_, body := w.snapshot()
+	frames, err := processAttachTestLiveFrames(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return frames
+}
+
+// framesDone returns the frames of a finished stream: the handler returned, so
+// every line must decode, including a last one without its newline.
+func (w *processAttachTestWriter) framesDone(t *testing.T) []api.CommandAttachFrame {
 	t.Helper()
 	_, body := w.snapshot()
 	return processAttachTestParseFrames(t, body)
@@ -477,8 +494,10 @@ func processAttachTestBeginWriter(t *testing.T, handler http.Handler, ctx contex
 	return done
 }
 
-func processAttachTestParseFrames(t *testing.T, body []byte) []api.CommandAttachFrame {
-	t.Helper()
+// processAttachTestDecodeFrames decodes every line of body, which must be a
+// finished stream: a line that does not decode, such as a frame cut short, is
+// an error.
+func processAttachTestDecodeFrames(body []byte) ([]api.CommandAttachFrame, error) {
 	var frames []api.CommandAttachFrame
 	for _, line := range bytes.Split(body, []byte{'\n'}) {
 		if len(bytes.TrimSpace(line)) == 0 {
@@ -486,11 +505,80 @@ func processAttachTestParseFrames(t *testing.T, body []byte) []api.CommandAttach
 		}
 		var frame api.CommandAttachFrame
 		if err := json.Unmarshal(line, &frame); err != nil {
-			t.Fatalf("decode attach frame %s: %v", line, err)
+			return nil, fmt.Errorf("decode attach frame %s: %w", line, err)
 		}
 		frames = append(frames, frame)
 	}
+	return frames, nil
+}
+
+// processAttachTestParseFrames parses the body of a FINISHED stream (the
+// handler returned): every line must decode.
+func processAttachTestParseFrames(t *testing.T, body []byte) []api.CommandAttachFrame {
+	t.Helper()
+	frames, err := processAttachTestDecodeFrames(body)
+	if err != nil {
+		t.Fatal(err)
+	}
 	return frames
+}
+
+// processAttachTestLiveFrames parses a snapshot of a stream the handler may
+// still be writing. A frame can reach the writer in two Writes (the JSON
+// encoder flushes in the middle of a value when its buffer is nearly full), so
+// only the lines up to the last newline are complete; the rest is left for the
+// next snapshot.
+func processAttachTestLiveFrames(body []byte) ([]api.CommandAttachFrame, error) {
+	end := bytes.LastIndexByte(body, '\n') + 1
+	return processAttachTestDecodeFrames(body[:end])
+}
+
+// TestAttachWriterSplitFrame: the JSON encoder can hand one frame to the
+// writer in two Writes. A snapshot taken between them has no frame yet (not a
+// failure); the frame appears once its newline has arrived; a finished stream
+// that ends in a cut frame still fails.
+func TestAttachWriterSplitFrame(t *testing.T) {
+	writer := newProcessAttachTestWriter()
+	write := func(part string) {
+		t.Helper()
+		if _, err := writer.Write([]byte(part)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(`{"type":"attached"}` + "\n" + `{"type":"hear`)
+	if frames := writer.frames(t); len(frames) != 1 || frames[0].Type != api.CommandAttachAttached {
+		t.Fatalf("after the first part: frames = %+v, want only the complete attached frame", frames)
+	}
+	write(`tbeat"}` + "\n")
+	frames := writer.frames(t)
+	if len(frames) != 2 || frames[1].Type != api.CommandAttachHeartbeat {
+		t.Fatalf("after the second part: frames = %+v, want attached and heartbeat", frames)
+	}
+	if done := writer.framesDone(t); len(done) != 2 {
+		t.Errorf("framesDone = %+v, want the same two frames", done)
+	}
+
+	t.Run("OnlyAPartialFrame", func(t *testing.T) {
+		writer := newProcessAttachTestWriter()
+		if _, err := writer.Write([]byte(`{"type":"hear`)); err != nil {
+			t.Fatal(err)
+		}
+		if frames := writer.frames(t); len(frames) != 0 {
+			t.Fatalf("frames = %+v, want none before the frame is complete", frames)
+		}
+	})
+	t.Run("FinishedStreamWithACutFrameFails", func(t *testing.T) {
+		if _, err := processAttachTestDecodeFrames([]byte(`{"type":"attached"}` + "\n" + `{"type":"hear`)); err == nil {
+			t.Fatal("a finished body that ends in a cut frame decoded")
+		}
+		if _, err := processAttachTestLiveFrames([]byte(`{"type":"attached"}` + "\n" + `{"type":"hear`)); err != nil {
+			t.Fatalf("a live snapshot with a cut last frame failed: %v", err)
+		}
+		if _, err := processAttachTestLiveFrames([]byte(`{"type":"nope` + "\n")); err == nil {
+			t.Fatal("a complete line that is not JSON was ignored in a live snapshot")
+		}
+	})
 }
 
 func processAttachTestValidate(t *testing.T, status int, header http.Header, body []byte) {

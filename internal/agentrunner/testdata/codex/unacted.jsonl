@@ -1,0 +1,11 @@
+# hand-written: Codex accepts a steer (id 4) and ends the turn without echoing it.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_u","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_u1","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_u","turn":{"id":"turn_u1","items":[],"status":"inProgress","error":null}}}
+{"method":"item/started","params":{"item":{"type":"userMessage","id":"um_u1","clientId":null,"content":[{"type":"text","text":"first","text_elements":[]}]},"threadId":"thr_u","turnId":"turn_u1"}}
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_u1","text":""},"threadId":"thr_u","turnId":"turn_u1"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_u","turnId":"turn_u1","itemId":"msg_u1","delta":"Working"}}
+{"id":4,"result":{"turnId":"turn_u1"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_u1","text":"Working"},"threadId":"thr_u","turnId":"turn_u1"}}
+{"method":"turn/completed","params":{"threadId":"thr_u","turn":{"id":"turn_u1","items":[],"status":"completed","error":null}}}

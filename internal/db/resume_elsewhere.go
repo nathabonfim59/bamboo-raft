@@ -51,18 +51,24 @@ type ResumeElsewhereParams struct {
 // resolved machine shape to the generation's disk, releases the sandbox's
 // old reservation, reserves the full shape on ToNode, moves the sandbox to
 // provisioning on ToNode with a fresh lifecycle generation and no local disk,
-// records the old disk node's copy as an eviction and enqueues a [JobResume]
+// sets hydration_pending (hydrated_at cleared) with the generation as restore
+// source, records the old disk node's copy as an eviction and enqueues a [JobResume]
 // whose payload carries the manifest and whose source_generation_id is the
 // generation.
 //
 // A deleted or foreign sandbox answers [ErrNotFound]; a state other than
 // archived [ErrInvalidState]; snapshots off [ErrSnapshotsDisabled]; expired
-// data [ErrSnapshotDataExpired]; a generation that is not this sandbox's
+// data [ErrSnapshotDataExpired]; a kept disk with writes no generation has
+// [ErrKeptDiskUnsaved]; a generation that is not this sandbox's
 // current chain's, not completed, purged or with another manifest
 // [ErrSnapshotNotFound]; ToNode being the disk node or holding an open
 // eviction of the sandbox [ErrConflict]; a full ToNode [ErrNoCapacity]; an
 // unknown ToNode [ErrNodeUnavailable]; a shape smaller than the retained disk
 // [ErrTypeTooSmall].
+//
+// The transaction waits at most [txLockTimeout] for a lock: SQLSTATE 55P03
+// comes back as the ordinary wrapped error and means nothing was written, try
+// again.
 func (s *Store) AcceptSandboxResumeElsewhere(ctx context.Context, p ResumeElsewhereParams) (ResumeAcceptance, error) {
 	if p.Owner == uuid.Nil() {
 		return ResumeAcceptance{}, ErrNoOwner
@@ -72,6 +78,16 @@ func (s *Store) AcceptSandboxResumeElsewhere(ctx context.Context, p ResumeElsewh
 	}
 	var out ResumeAcceptance
 	err := s.runTx(ctx, "accept sandbox resume elsewhere", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first (see lockRetentionTx): the
+		// memory snapshot's decision reads it (resumeMemoryTx). It sets the
+		// lock timeout too.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+		account, err := s.lockQuotaTx(ctx, tx, p.Owner)
+		if err != nil {
+			return err
+		}
 		sbx, err := sandboxRowForUpdateTx(ctx, tx, p.Owner, p.SandboxID)
 		if err != nil {
 			return err
@@ -86,6 +102,8 @@ func (s *Store) AcceptSandboxResumeElsewhere(ctx context.Context, p ResumeElsewh
 			return ErrSnapshotsDisabled
 		case sbx.DataExpiredAt != nil:
 			return ErrSnapshotDataExpired
+		case sbx.KeptDiskUnsaved:
+			return ErrKeptDiskUnsaved
 		}
 		desired, machineType, err := resumeShape(sbx, p.ResumeParams)
 		if err != nil {
@@ -119,6 +137,11 @@ func (s *Store) AcceptSandboxResumeElsewhere(ctx context.Context, p ResumeElsewh
 			}
 		}
 
+		pin, err := s.pinResumeTx(ctx, tx, sbx, p.ResumeParams)
+		if err != nil {
+			return err
+		}
+
 		// Release first: ToNode may be the sandbox's old node_id when the
 		// disk there is already gone.
 		if err := releaseNodeTx(ctx, tx, sbx.NodeID, sbx.Reserved); err != nil {
@@ -127,14 +150,33 @@ func (s *Store) AcceptSandboxResumeElsewhere(ctx context.Context, p ResumeElsewh
 		if err := reserveResumeCapacityTx(ctx, tx, p.ToNode, desired); err != nil {
 			return err
 		}
-		if _, err := transitionResumeTx(ctx, tx, sbx, p.ResumeParams, envSealed, desired, machineType, p.ToNode); err != nil {
+		if _, err := transitionResumeTx(ctx, tx, sbx, p.ResumeParams, envSealed, desired, desired, machineType, p.ToNode, false, pin); err != nil {
 			return err
 		}
+		// The disk it had is given up: from now on it is the generation's.
+		if _, err := restoreDiskTx(ctx, tx, p.Owner, sbx.ID, p.GenerationID); err != nil {
+			return err
+		}
+		// The restore starts: pending until the new node reports the disk
+		// hydrated, with the generation as restore source from now on (the
+		// copy left on the old node is evicted, so nothing reads the old
+		// source any more).
 		out.Sandbox, err = scanSandbox(tx.QueryRow(ctx, `
-			UPDATE sandboxes SET disk_node_id = NULL WHERE id = $1
-			RETURNING `+sandboxCols, sbx.ID))
+			UPDATE sandboxes SET disk_node_id = NULL,
+				hydration_pending = true, hydrated_at = NULL, restore_source_generation_id = $2,
+				read_order_learned_at = NULL
+			WHERE id = $1
+			RETURNING `+sandboxCols, sbx.ID, p.GenerationID))
 		if err != nil {
 			return fmtError("resume elsewhere disk node", err)
+		}
+		if err := admitStartsTx(ctx, tx, account, startResume, out.Sandbox); err != nil {
+			return err
+		}
+		// A memory snapshot serves a StartVM of its own disk only, never a
+		// restore (not even on its node): no ResumeNode, so it is erased.
+		if _, err := s.resumeMemoryTx(ctx, tx, sbx, memoryResume{Enabled: p.MemorySnapshots}); err != nil {
+			return err
 		}
 		if oldDisk != "" {
 			if err := insertEvictionTx(ctx, tx, oldDisk, sbx.ID, EvictionReasonResumedElsewhere); err != nil {
@@ -193,7 +235,7 @@ func lockResumeGenerationTx(ctx context.Context, tx pgx.Tx, p ResumeElsewherePar
 	err := tx.QueryRow(ctx, `
 		SELECT manifest_key, image, disk_bytes FROM snapshots
 		WHERE id = $1 AND owner_id = $2 AND sandbox_id = $3 AND chain_id = $4
-		  AND status = 'completed' AND purged_at IS NULL
+		  AND status = 'completed' AND purged_at IS NULL AND deleted_at IS NULL
 		FOR SHARE`, p.GenerationID, p.Owner, p.SandboxID, chain).Scan(&key, &image, &disk)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", 0, ErrSnapshotNotFound
@@ -266,6 +308,11 @@ func (s *Store) FinalizeSandboxResumeElsewhereFailure(ctx context.Context, jobID
 	}
 	var out Sandbox
 	err := s.runTx(ctx, "finalize sandbox resume elsewhere failure", func(ctx context.Context, tx pgx.Tx) error {
+		// The account's retention row first: see lockRetentionTx.
+		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			return err
+		}
+
 		sbx, _, err := s.lockResumeElsewhereTx(ctx, tx, jobID, worker, token, p)
 		if err != nil {
 			return err
@@ -281,7 +328,7 @@ func (s *Store) FinalizeSandboxResumeElsewhereFailure(ctx context.Context, jobID
 				stopped_at = now(), error_reason = $3,
 				ssh_endpoint = NULL, ssh_host_key = NULL, updated_at = now()
 			WHERE id = $1 AND owner_id = $2 AND version = $4
-			  AND state = 'provisioning' AND lifecycle_generation = $5
+			  AND state IN ('provisioning', 'provisioned', 'cloning') AND lifecycle_generation = $5
 			  AND deleted_at IS NULL
 			RETURNING `+sandboxCols,
 			p.SandboxID, p.Owner, reason, sbx.Version, p.Generation)
@@ -292,10 +339,18 @@ func (s *Store) FinalizeSandboxResumeElsewhereFailure(ctx context.Context, jobID
 		if err != nil {
 			return fmtError("finalize resume elsewhere failure transition", err)
 		}
-		return insertEventTx(ctx, tx, out, EventInput{
+		if err := insertEventTx(ctx, tx, out, EventInput{
 			Type: "resume.failed",
 			Data: mustJSON(map[string]any{"generation": p.Generation, "reason": reason}),
-		})
+		}); err != nil {
+			return err
+		}
+		if err := insertStateEventTx(ctx, tx, out, sbx.State, reasonEvent(reason)); err != nil {
+			return err
+		}
+		// Zero data retention: a sandbox that falls back to archived is deleted.
+		out, err = s.acceptZDRDeletionIfOnTx(ctx, tx, out, false)
+		return err
 	})
 	if err != nil {
 		return Sandbox{}, err

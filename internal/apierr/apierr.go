@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 )
 
 // The API error codes. Codes are
@@ -41,6 +42,10 @@ const (
 	CodeSandboxStopping         = "sandbox_stopping"
 	CodeSandboxRunningStopFirst = "sandbox_running_stop_first"
 	CodeSnapshotsDisabled       = "snapshots_disabled"
+	// CodeMemorySnapshotsDisabled and CodeMemoryNotAllowed are the 409 of a
+	// suspend the server will never do (extension POST .../suspend).
+	CodeMemorySnapshotsDisabled = "memory_snapshots_disabled"
+	CodeMemoryNotAllowed        = "memory_not_allowed"
 	CodeSnapshotDataExpired     = "snapshot_data_expired"
 	CodeResumeFailed            = "resume_failed"
 	CodeSnapshotCompacted       = "snapshot_compacted"
@@ -67,6 +72,149 @@ const (
 	// CodeCountWithFailFast reports `count` together with `failFast`. The
 	// pinned spec answers 400.
 	CodeCountWithFailFast = "count_with_fail_fast"
+	// CodeHostingDisabled reports a request to host a port on a server with
+	// no edge domain. It answers 409.
+	CodeHostingDisabled = "hosting_disabled"
+	// CodeInvalidHostedPorts reports a bad or duplicate hostedPorts entry, or
+	// more hosted ports than a sandbox can hold. It answers 400.
+	CodeInvalidHostedPorts = "invalid_hosted_ports"
+	// CodeCountWithHostedPorts reports `count` together with `hostedPorts`.
+	CodeCountWithHostedPorts = "count_with_hosted_ports"
+	// CodeFailFastWithHostedPorts reports `failFast` together with
+	// `hostedPorts`.
+	CodeFailFastWithHostedPorts = "fail_fast_with_hosted_ports"
+	// CodeInvalidPort reports a port path segment outside 1..65535.
+	CodeInvalidPort = "invalid_port"
+	// CodeHostedPortNotFound reports a port that was never hosted on the
+	// sandbox. It answers 404.
+	CodeHostedPortNotFound = "hosted_port_not_found"
+	// CodePortNotHosted reports a port that is not hosted on the sandbox, on
+	// the v1 DELETE /sandboxes/{sandboxId}/ports/{port}. It answers 404; the
+	// extension route keeps [CodeHostedPortNotFound].
+	CodePortNotHosted = "port_not_hosted"
+	// CodeDesktopUnavailable reports a sandbox whose node or image has no
+	// desktop. It answers 409.
+	CodeDesktopUnavailable = "desktop_unavailable"
+	// CodeBrowserViewUnsupported reports a node that cannot run the
+	// browser-only view (it would show the full desktop). It answers 409.
+	CodeBrowserViewUnsupported = "browser_view_unsupported"
+	// CodeInvalidChromeProfileDir reports a chromeProfileDir the browser-only
+	// view refuses. It answers 400.
+	CodeInvalidChromeProfileDir = "invalid_chrome_profile_dir"
+	// CodeInvalidProtocol reports a raw port protocol other than tcp or udp.
+	// It answers 400.
+	CodeInvalidProtocol = "invalid_protocol"
+	// CodeTooManyPorts reports one more raw port than a sandbox can hold. It
+	// answers 400.
+	CodeTooManyPorts = "too_many_ports"
+	// CodeRawPortsUnavailable reports a sandbox on a node that cannot publish
+	// raw ports. It answers 409.
+	CodeRawPortsUnavailable = "raw_ports_unavailable"
+	// CodeInvalidURL reports a webhook URL that may not be registered. It
+	// answers 400.
+	CodeInvalidURL = "invalid_url"
+	// CodeInvalidEvents reports a webhook event list that is empty, repeats a
+	// type or names an unknown one. It answers 400.
+	CodeInvalidEvents = "invalid_events"
+	// CodeMachineClassPlanRequired reports a machine type the account's quota
+	// profile does not allow. It answers 403.
+	CodeMachineClassPlanRequired = "machine_class_plan_required"
+	// CodeTTLLimitExceeded reports an auto-stop longer than the account's
+	// quota profile allows, or none where it requires one. It answers 400.
+	CodeTTLLimitExceeded = "ttl_limit_exceeded"
+	// CodeSandboxBusy reports a stop, resume or delete that waited too long
+	// for other work on the sandbox. Nothing was changed. It answers 503 with
+	// Retry-After.
+	CodeSandboxBusy = "sandbox_busy"
+	// CodeMonitoringOff reports a read of command history, output or
+	// processes of a sandbox whose monitoring is off. It answers 409.
+	CodeMonitoringOff = "monitoring_off"
+	// CodeMonitoringOffForAccount reports a create or fork that passes
+	// monitoring true while the account's monitoring-off setting is on. It
+	// answers 409.
+	CodeMonitoringOffForAccount = "monitoring_off_for_account"
+	// CodeSnapshotsOffForAccount reports a create or fork that passes snapshots
+	// true while the account's snapshots-off setting is on. It answers 409.
+	CodeSnapshotsOffForAccount = "snapshots_off_for_account"
+	// CodeZeroDataRetention reports a save of a snapshot while the account has
+	// zero data retention on: nothing is kept. It answers 409.
+	CodeZeroDataRetention = "zero_data_retention"
+	// CodeInvalidEnvironment reports an environment configuration or change
+	// that is refused: the message names the field and the rule, never a
+	// value. It answers 400.
+	CodeInvalidEnvironment = "invalid_environment"
+	// CodeInvalidAccess reports a non-null access member of an environment
+	// update, which is not supported yet. It answers 400.
+	CodeInvalidAccess = "invalid_access"
+	// CodeAIProxyOff reports proxyAiCredentials set to true, which needs the
+	// AI credentials proxy that this server does not have. It answers 400.
+	CodeAIProxyOff = "ai_proxy_off"
+	// CodeCredentialProfileNotFound reports a credentialProfileId, or a copyFrom
+	// of a new profile, that names no credential profile of the account. It
+	// answers 404.
+	CodeCredentialProfileNotFound = "credential_profile_not_found"
+	// CodeNotAnAPIKey reports a key set or added for a credential id that is
+	// not an API key (a sign-in or Bedrock id): the server never holds those.
+	// It answers 400.
+	CodeNotAnAPIKey = "not_an_api_key"
+	// CodeInUse reports a delete of a credential profile that an environment
+	// names. It answers 409.
+	CodeInUse = "in_use"
+	// CodeNotOrgMember reports an organization that does not exist or that the
+	// caller does not belong to; there are no organizations yet, so every
+	// organization is one. It answers 403.
+	CodeNotOrgMember = "not_org_member"
+	// CodeIsDefault reports a delete of the default or the last environment.
+	// It answers 409.
+	CodeIsDefault = "is_default"
+	// CodeInvalidFiles reports a create's files with a bad or repeated path, a
+	// malformed entry, or more than the limits. It answers 400.
+	CodeInvalidFiles = "invalid_files"
+	// CodeInvalidSetupScript reports a create's setupScript that is not a string
+	// or is too large. It answers 400.
+	CodeInvalidSetupScript = "invalid_setup_script"
+	// CodeAPIKeyActionForbidden reports a request whose API key does not
+	// hold the action its route needs (internal/authz). It answers 403.
+	CodeAPIKeyActionForbidden = "api_key_action_forbidden"
+	// CodeAPIKeyExpired reports a request whose API key has expired. It
+	// answers 403, and ends an open stream as its error frame.
+	CodeAPIKeyExpired = "api_key_expired"
+	// CodeAPIKeyRevoked ends an open stream whose API key was revoked, as
+	// its error frame. A new request with a revoked key is 401
+	// unauthorized, the same answer as an unknown key.
+	CodeAPIKeyRevoked = "api_key_revoked"
+	// CodeAPIKeySandboxForbidden reports a key that asks for a sandbox or an
+	// environment the key it is made by does not reach. It answers 403.
+	CodeAPIKeySandboxForbidden = "api_key_sandbox_forbidden"
+	// CodeAPIKeyOrgForbidden reports an org key on a route of the account
+	// itself (webhooks, keys, telemetry, data retention and the other account
+	// settings). It answers 403.
+	CodeAPIKeyOrgForbidden = "api_key_org_forbidden"
+	// CodeAPIKeyOrgMismatch reports an org key on a request that names another
+	// wallet than its org. It answers 403.
+	CodeAPIKeyOrgMismatch = "api_key_org_mismatch"
+
+	// CodeInvalidRequest: a request that breaks a rule the schema cannot
+	// express, such as a prompt naming both a new and an existing
+	// conversation, or an agent server's call that breaks the protocol.
+	CodeInvalidRequest = "invalid_request"
+	// CodeNoRunningTurn: a steer found no running turn to take it;
+	// error.details.reason says why.
+	CodeNoRunningTurn = "no_running_turn"
+	// CodeProviderNotConfigured: a prompt for a harness that has no
+	// credential in the sandbox. The v1 API allows it as 409 on a prompt;
+	// this server never answers it (the agent server decides when the run
+	// starts and fails the run with credprofiles.NotConfiguredMessage), and
+	// the code names that failure in the documentation.
+	CodeProviderNotConfigured = "provider_not_configured"
+	// CodeInvalidSpeed: a prompt whose fast and speed disagree. It answers 400.
+	CodeInvalidSpeed = "invalid_speed"
+	// CodeFastModeNotSupported: fast on a model whose catalog entry has no
+	// fast mode, or on a model the catalog does not list. It answers 400.
+	CodeFastModeNotSupported = "fast_mode_not_supported"
+	// CodeUltrafastNotSupported: ultrafast on a model whose catalog entry has
+	// no ultrafast mode, or on a model the catalog does not list. It answers 400.
+	CodeUltrafastNotSupported = "ultrafast_not_supported"
 )
 
 // Error is a v1 API error. The wire form repeats Code, Message and Status
@@ -76,6 +224,9 @@ type Error struct {
 	Code    string
 	Message string
 	Details map[string]any
+	// RetryAfter, when positive, is sent as the Retry-After header, in
+	// seconds.
+	RetryAfter int
 }
 
 // New returns an Error without details.
@@ -187,6 +338,9 @@ func writeError(w http.ResponseWriter, reqID string, err error) {
 		reqID = NewRequestID()
 	}
 	w.Header().Set("X-Request-Id", reqID)
+	if e.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(e.RetryAfter))
+	}
 	env := errorEnvelope{
 		OK:      false,
 		Type:    "sandbox.error",

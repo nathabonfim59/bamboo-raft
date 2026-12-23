@@ -1,0 +1,19 @@
+# hand-written: unknown methods, lines that are not messages, a request of the app server, another thread's work, an item of a kind that is not mapped and a line over 64 MiB are all passed over.
+{"id":1,"result":{"userAgent":"bbraft/0.178.0","codexHome":"/home/user/.codex","platformFamily":"unix","platformOs":"linux"}}
+{"id":2,"result":{"thread":{"id":"thr_k","turns":[]},"model":"mock-model","modelProvider":"mock","cwd":"/home/user/m0repo","approvalPolicy":"never","approvalsReviewer":"user","sandbox":{"type":"dangerFullAccess"}}}
+{"id":3,"result":{"turn":{"id":"turn_k","items":[],"status":"inProgress","error":null}}}
+{"method":"turn/started","params":{"threadId":"thr_k","turn":{"id":"turn_k","items":[],"status":"inProgress","error":null}}}
+{"method":"foo/bar","params":{"threadId":"thr_k","x":1}}
+not json
+[1,2]
+{"method":"thread/tokenUsage/updated","params":{"threadId":"thr_k","turnId":"turn_k","tokenUsage":{"total":{"totalTokens":1}}}}
+{"id":"srv-1","method":"item/commandExecution/requestApproval","params":{"threadId":"thr_k","turnId":"turn_k","itemId":"x"}}
+#wait-raw srv-1
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_other","turnId":"turn_other","itemId":"msg_other","delta":"Elsewhere"}}
+{"method":"item/started","params":{"item":{"type":"reasoning","id":"rs_k","summary":[],"content":[]},"threadId":"thr_k","turnId":"turn_k"}}
+{"method":"item/completed","params":{"item":{"type":"reasoning","id":"rs_k","summary":["thinking"],"content":[]},"threadId":"thr_k","turnId":"turn_k"}}
+#long-line 67108864
+{"method":"item/started","params":{"item":{"type":"agentMessage","id":"msg_k","text":""},"threadId":"thr_k","turnId":"turn_k"}}
+{"method":"item/agentMessage/delta","params":{"threadId":"thr_k","turnId":"turn_k","itemId":"msg_k","delta":"After"}}
+{"method":"item/completed","params":{"item":{"type":"agentMessage","id":"msg_k","text":"After"},"threadId":"thr_k","turnId":"turn_k"}}
+{"method":"turn/completed","params":{"threadId":"thr_k","turn":{"id":"turn_k","items":[],"status":"completed","error":null}}}

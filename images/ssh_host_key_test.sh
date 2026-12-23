@@ -42,9 +42,20 @@ check_config() { # <sshd_config>; reports missing required directives
 		"PasswordAuthentication no"
 		"PermitRootLogin no"
 		"AllowUsers user"
-		"AuthorizedKeysFile .ssh/authorized_keys"
+		"AuthorizedKeysFile none"
+		"AuthorizedKeysCommand /usr/local/bin/bbraft-guest authorized-keys -home %h -type %t -key %k -- /usr/local/bin/bbraft-guest session -sftp /usr/lib/openssh/sftp-server"
+		"AuthorizedKeysCommandUser user"
+		"PermitUserEnvironment SHLVL"
 		"UsePAM yes"
 		"StrictModes yes"
+		"AllowAgentForwarding no"
+		"AllowTcpForwarding yes"
+		"GatewayPorts no"
+		"PermitListen 127.0.0.1:* localhost:*"
+		"PermitOpen any"
+		"AllowStreamLocalForwarding no"
+		"PermitTunnel no"
+		"X11Forwarding no"
 		"Subsystem sftp /usr/lib/openssh/sftp-server"
 	)
 	for want in "${required[@]}"; do
@@ -53,6 +64,11 @@ check_config() { # <sshd_config>; reports missing required directives
 			missing=1
 		fi
 	done
+	# A forced command would replace the command= of a key and of a certificate.
+	if grep -qiE '^[[:space:]]*ForceCommand[[:space:]]' "$file"; then
+		printf 'sshd_config has a ForceCommand\n' >&2
+		missing=1
+	fi
 	# No second host key source, and no image-provided authorized_keys.
 	if grep -qE '^[[:space:]]*HostKey[[:space:]]+/etc/' "$file"; then
 		printf 'sshd_config names an /etc host key\n' >&2

@@ -116,7 +116,7 @@ func (m *Manager) recoverMaintenanceJailed(ctx context.Context, meta storage.VMM
 	if argv[0] != m.cfg.JailBinary {
 		return unresolved(fmt.Errorf("argv0 is not the trusted QEMU %s", m.cfg.JailBinary))
 	}
-	if err := jailer.ValidateMaintenanceArgv(id, argv[1:], jailDisks()); err != nil {
+	if err := m.validateRecoveredMaintenance(id, argv[1:]); err != nil {
 		return unresolved(err)
 	}
 	if err := m.jail.VerifyProcess(ctx, rec); err != nil {
@@ -134,6 +134,24 @@ func (m *Manager) recoverMaintenanceJailed(ctx context.Context, meta storage.VMM
 		return true, false, nil
 	}
 	return true, true, nil
+}
+
+// validateRecoveredMaintenance checks a recovered jailed maintenance argv
+// (without argv0) against the forms the VM can have been launched with: a lazy
+// restore (it has a lazy.json) may carry the lazy layer, any other VM never.
+func (m *Manager) validateRecoveredMaintenance(id string, args []string) error {
+	err := jailer.ValidateMaintenanceArgv(id, args, jailDisks())
+	if err == nil {
+		return nil
+	}
+	_, lazyRestore, serr := m.store.ReadLazyState(id)
+	if serr != nil {
+		return errors.Join(err, serr)
+	}
+	if !lazyRestore {
+		return err
+	}
+	return jailer.ValidateLazyMaintenanceArgv(id, args, jailDisks())
 }
 
 // recoverAfterMaintenance registers a non-jailed record whose maintenance
@@ -201,7 +219,7 @@ func (m *Manager) quitRecoveredMaintenance(ctx context.Context, pinned *pinnedPr
 
 // maintOwnedPaths is ownedPaths for a non-jailed maintenance argv: the
 // trusted executable, the maintenance -name marker, the VM's QMP socket and
-// disk.
+// disk (in whichever -blockdev: a lazy graph names the base first).
 func maintOwnedPaths(info procInfo, id, workDir, diskPath, expectedExe string) bool {
 	if expectedExe == "" || info.exe != expectedExe {
 		return false
@@ -212,7 +230,7 @@ func maintOwnedPaths(info procInfo, id, workDir, diskPath, expectedExe string) b
 	if argAfter(info.argv, "-qmp") != "unix:"+filepath.Join(workDir, qemu.QMPFilename)+",server=on,wait=off" {
 		return false
 	}
-	return strings.Contains(argAfter(info.argv, "-blockdev"), ",file.filename="+diskPath+",")
+	return blockdevHasFile(info.argv, diskPath)
 }
 
 // findOwnedMaintenance scans /proc for this sandbox's non-jailed maintenance
