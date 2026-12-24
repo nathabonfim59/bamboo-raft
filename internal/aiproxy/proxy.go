@@ -306,6 +306,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		st.outcome = outcome
 		st.status = writeRefusal(w, shape, why)
 	}
+	if cutWouldBeInvisible(r) {
+		refuse("http_version", refuseHTTPVersion)
+		return
+	}
 	if r.Method == http.MethodConnect || r.Header.Get("Upgrade") != "" {
 		refuse("upgrade", refuseBadRequest)
 		return
@@ -490,7 +494,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		mt, _, _ := mime.ParseMediaType(res.Header.Get("Content-Type"))
 		parser = newUsageParser(st.wire, mt == "text/event-stream", res.Header.Get("Content-Encoding"))
 	}
-	cut := p.copyResponse(w, res.Body, idle, parser, st)
+	cut := p.copyResponse(ctx, w, res.Body, idle, parser, st)
 	for k, v := range res.Trailer {
 		h[http.TrailerPrefix+k] = v
 	}
@@ -511,10 +515,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			st.outcome = "cut"
 		}
 		// The client must see an incomplete answer, not a short complete
-		// one: the server aborts the connection (or the HTTP/2 stream). The
-		// deferred log line and releases still run.
+		// one: the server aborts the connection (or the HTTP/2 stream), and
+		// an answer without a length is chunked, since older protocols are
+		// refused. The deferred log line and releases still run.
 		panic(http.ErrAbortHandler)
 	}
+}
+
+// cutWouldBeInvisible reports a request whose protocol cannot show a cut
+// answer. Before HTTP/1.1 there is no chunked encoding: a streamed answer
+// ends where the connection closes, so an aborted one looks complete.
+func cutWouldBeInvisible(r *http.Request) bool {
+	return !r.ProtoAtLeast(1, 1)
 }
 
 // copyResponse copies the answer to the client as it comes: each read is
@@ -522,11 +534,22 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the client has it. Each read and each write resets the idle timer; a write
 // that the client does not take within the idle timeout fails. It reports
 // whether the answer was cut (the provider's or the client's side).
-func (p *Proxy) copyResponse(w http.ResponseWriter, body io.Reader, idle *time.Timer, parser *usageParser, st *requestState) bool {
+//
+// ctx is the upstream request's. An answer that ends after ctx was cancelled
+// (the idle timeout, the server stopping, the client leaving) is cut even
+// though its read saw a plain end: cancelling closes the upstream connection,
+// TLS says goodbye before it closes, and a provider can finish its answer in
+// between. The price: an answer that was whole, cancelled just before its last
+// read returned, is cut and counted as an error too, since the two look the
+// same here. With a Content-Length the client still has every byte of it.
+func (p *Proxy) copyResponse(ctx context.Context, w http.ResponseWriter, body io.Reader, idle *time.Timer, parser *usageParser, st *requestState) bool {
 	rc := http.NewResponseController(w)
 	buf := make([]byte, 32<<10)
 	for {
 		n, rerr := body.Read(buf)
+		// Sampled before the write: the client cannot have these bytes yet, so
+		// one that leaves once it has its whole answer is not taken for a cut.
+		cancelled := ctx.Err() != nil
 		if n > 0 {
 			idle.Reset(p.limits.IdleTimeout)
 			// Real time: the deadline is the connection's.
@@ -542,7 +565,7 @@ func (p *Proxy) copyResponse(w http.ResponseWriter, body io.Reader, idle *time.T
 		}
 		if rerr == io.EOF {
 			_ = rc.SetWriteDeadline(time.Time{})
-			return false
+			return cancelled
 		}
 		if rerr != nil {
 			return true

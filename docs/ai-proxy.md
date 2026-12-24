@@ -153,9 +153,19 @@ upgrade is refused (`400`); harnesses fall back to HTTP.
 5. **No redirects** are followed: a `3xx` goes back to the client as it came.
 6. **The answer** streams back unchanged and unbuffered: each read from the
    provider is written and flushed to the client before the next. A stream the
-   provider cuts, or that the idle timeout ends, is cut for the client too (the
-   connection is aborted, so the client never takes a short answer for a
-   complete one).
+   provider cuts, or that the idle timeout or a server stop ends, is cut for
+   the client too (the connection is aborted, so the client never takes a short
+   answer for a complete one). This holds even when the provider finishes its
+   answer while the proxy is closing the connection to it.
+
+**HTTP/1.1 or later is required.** A request in HTTP/1.0 or older is refused
+(`505`) before anything goes to the provider. Such a protocol has no chunked
+encoding, so a streamed answer ends where the connection closes and a cut one
+would look complete. Nothing that bamboo-raft puts between a sandbox and the
+proxy changes the version: the node's [forward](node.md#ai-proxy-forward)
+copies bytes and reads no HTTP, so the proxy sees what the harness sent. A
+reverse proxy of your own in front of this listener has to speak HTTP/1.1 to
+it (nginx: `proxy_http_version 1.1`). `GET /healthz` answers any version.
 
 The proxy's own answers use the provider's error shape: Anthropic's
 (`{"type":"error","error":{"type":...,"message":...}}`) on `/anthropic` and on
@@ -173,6 +183,7 @@ everywhere else:
 | `413` | a body over the limit | `request_too_large` | `request_too_large` |
 | `502` | the provider did not answer, or a custom API's address is refused | `api_error` | `upstream_error` |
 | `503` | the placeholder or the key cannot be read now | `api_error` | null |
+| `505` | a request older than HTTP/1.1 | `invalid_request_error` | `http_version_not_supported` |
 
 ## Bodies and the provider's prompt cache
 

@@ -19,6 +19,7 @@ const (
 	refuseUpstream                    // 502: the provider did not answer
 	refuseUnavailable                 // 503: the proxy cannot check the placeholder now
 	refuseNeedsPrivate                // 502: a custom API needs -aiproxy.allow-private-custom-apis
+	refuseHTTPVersion                 // 505: a request older than HTTP/1.1
 )
 
 // refusalInfo is the status and texts of a refusal per shape.
@@ -51,6 +52,8 @@ var refusals = map[refusal]refusalInfo{
 		"the AI credentials proxy cannot serve this request now; retry later"},
 	refuseNeedsPrivate: {http.StatusBadGateway, "api_error", "server_error", "custom_api_needs_private_networks",
 		"this custom API is not allowed: a plain http URL or a private network address needs -aiproxy.allow-private-custom-apis on the server"},
+	refuseHTTPVersion: {http.StatusHTTPVersionNotSupported, "invalid_request_error", "invalid_request_error", "http_version_not_supported",
+		"the AI credentials proxy needs HTTP/1.1 or later: over an older protocol a cut answer would look complete"},
 }
 
 // writeRefusal answers r in the shape. A 429 says when to retry.

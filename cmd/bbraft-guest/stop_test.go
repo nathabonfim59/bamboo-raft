@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net"
+	"os"
 	"path/filepath"
 	"sync"
 	"syscall"
@@ -27,7 +28,7 @@ func TestStartProcessDuringStop(t *testing.T) {
 	for round := range 10 {
 		t.Run("", func(t *testing.T) {
 			log := slog.New(slog.DiscardHandler)
-			svc, err := guest.New(guest.Config{Log: log, HomeRoot: t.TempDir(), TmpRoot: t.TempDir(), Freezer: &mainTestFreezer{}, NoSetGroups: true})
+			svc, err := guest.New(guest.Config{Log: log, UID: os.Getuid(), GID: os.Getgid(), HomeRoot: t.TempDir(), TmpRoot: t.TempDir(), Freezer: &mainTestFreezer{}, NoSetGroups: true})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -89,7 +90,7 @@ func TestStartProcessDuringStop(t *testing.T) {
 func TestStopOrder(t *testing.T) {
 	log := slog.New(slog.DiscardHandler)
 	home := t.TempDir()
-	svc, err := guest.New(guest.Config{Log: log, HomeRoot: home, TmpRoot: t.TempDir(), Freezer: &mainTestFreezer{}, NoSetGroups: true})
+	svc, err := guest.New(guest.Config{Log: log, UID: os.Getuid(), GID: os.Getgid(), HomeRoot: home, TmpRoot: t.TempDir(), Freezer: &mainTestFreezer{}, NoSetGroups: true})
 	if err != nil {
 		t.Fatal(err)
 	}

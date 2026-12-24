@@ -252,12 +252,20 @@ type sinkFlushGate struct {
 	open    bool
 	opened  chan struct{}
 	started int
+	// begun is closed by the first Flush call: the cycle starts a flush in a
+	// goroutine, so a test that needs it running waits here, not on a sleep.
+	begun chan struct{}
 }
 
-func newSinkFlushGate() *sinkFlushGate { return &sinkFlushGate{opened: make(chan struct{})} }
+func newSinkFlushGate() *sinkFlushGate {
+	return &sinkFlushGate{opened: make(chan struct{}), begun: make(chan struct{})}
+}
 
 func (g *sinkFlushGate) Flush(ctx context.Context) error {
 	g.mu.Lock()
+	if g.started == 0 {
+		close(g.begun)
+	}
 	g.started++
 	ch := g.opened
 	g.mu.Unlock()
@@ -343,6 +351,13 @@ func TestSinkTrackerStoreDown(t *testing.T) {
 		if !agedAt.After(now) {
 			t.Fatalf("at %s the step could complete (aged at %s) while the output is undelivered", now.Sub(push), agedAt)
 		}
+	}
+	// The flush runs in a goroutine the first cycle started: wait until it has
+	// begun before counting. No second one can start while it is held.
+	select {
+	case <-gate.begun:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the first flush never started")
 	}
 	gate.mu.Lock()
 	started := gate.started

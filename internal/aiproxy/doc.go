@@ -49,6 +49,13 @@
 // Responses; streamed and not) for the model and the token counts, which go
 // to a [Sink]. A parser that fails loses the counts, never the stream.
 //
+// An answer that is cut is never made to look complete: the handler aborts
+// the connection (or the HTTP/2 stream). That includes an answer whose read
+// ends plainly after the request was cancelled (the idle timeout, the server
+// stopping). A request older than HTTP/1.1 is refused (505), because without
+// chunked encoding the client could not tell an aborted answer from a whole
+// one.
+//
 // # Logs
 //
 // Nothing of a body, a header, a placeholder or a key is logged: one line per
