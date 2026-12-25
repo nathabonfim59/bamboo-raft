@@ -63,7 +63,8 @@ verify_archive() {
 	local d=$1 got gh=$1/gnupg
 	# gpg gets a home of its own. The caller's may say use-keyboxd (new homes of
 	# recent GnuPG do), and then the key goes to that daemon instead of pin.kbx.
-	mkdir -m 700 "$gh" && : >"$gh/common.conf" || die "cannot create $gh"
+	mkdir -m 700 "$gh" || die "cannot create $gh"
+	: >"$gh/common.conf" || die "cannot write $gh/common.conf"
 	fetch "$key_url" "$d/key.bin"
 	GNUPGHOME=$gh gpg --batch --no-default-keyring --keyring "$d/pin.kbx" --import "$d/key.bin" 2>"$d/import.log" ||
 		die "the archive key does not import: $(tr '\n' ' ' <"$d/import.log")"

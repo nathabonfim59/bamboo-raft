@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type DefaultTheme } from 'vitepress'
@@ -10,6 +10,7 @@ import {
   resolveRepoLink,
   siteOnlyPages,
 } from '../../scripts/doc-links.mjs'
+import { settingsTables } from './settings-tables'
 
 // The repository's Markdown is the single source of the site: VitePress reads it in place
 // (srcDir is the repository root) and the rewrites give each file a clean URL. See
@@ -37,6 +38,21 @@ function goPackageItems(): DefaultTheme.SidebarItem[] {
   return items.sort((a, b) => a.text!.localeCompare(b.text!))
 }
 
+// One sidebar entry per generated HTTP API page, by its title; the two catch-all pages go last.
+function httpPageItems(): DefaultTheme.SidebarItem[] {
+  const httpDir = join(root, 'docs', 'api-reference', 'http')
+  if (!existsSync(httpDir)) return []
+  const last = ['extensions', 'schemas']
+  return readdirSync(httpDir)
+    .filter((file) => file.endsWith('.md') && file !== 'index.md')
+    .map((file) => file.slice(0, -'.md'.length))
+    .sort((a, b) => last.indexOf(a) - last.indexOf(b) || a.localeCompare(b))
+    .map((page) => {
+      const title = readFileSync(join(httpDir, `${page}.md`), 'utf-8').match(/^# (.+?)(?: \{#.*\})?$/m)
+      return { text: title?.[1] ?? page, link: `/api-reference/http/${page}` }
+    })
+}
+
 // Copy the hand-written pages into the output as .md files at their URLs, so llms.txt can link
 // to Markdown. The generated API reference is left out: it is large and has its own HTML pages.
 function copyMarkdown(outDir: string) {
@@ -61,13 +77,19 @@ export default defineConfig({
   head: [
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/bamboo-raft/favicon.svg' }],
     ['link', { rel: 'apple-touch-icon', href: '/bamboo-raft/apple-touch-icon.png' }],
-    ['meta', { name: 'theme-color', content: '#24733a' }],
+    ['meta', { name: 'theme-color', content: '#123b20' }],
     ['meta', { property: 'og:image', content: 'https://nathabonfim59.github.io/bamboo-raft/social-card.png' }],
     ['meta', { name: 'twitter:card', content: 'summary_large_image' }],
   ],
+  // Every HTTP operation has the same subsections; its page outline lists only the operations.
+  transformPageData(page) {
+    if (page.relativePath.startsWith('api-reference/http/')) page.frontmatter.outline ??= 2
+  },
   buildEnd: ({ outDir }) => copyMarkdown(outDir),
   vite: {
     publicDir: join(root, 'docs', 'public'),
+    // srcDir is the whole repository: keep the dev server's watcher out of build output and VM images.
+    server: { watch: { ignored: ['bin', 'images', '.cache', '.tty59'].map((dir) => join(root, dir, '**')) } },
     // The brand replaces three default-theme components; the theme's slots and data stay the same.
     resolve: {
       alias: [
@@ -81,6 +103,7 @@ export default defineConfig({
     // Links are written for GitHub, relative to the file. Resolve each one from the file's real
     // location: to the page's URL when the target is a page, otherwise to the file on GitHub.
     config(md) {
+      md.use(settingsTables)
       md.core.ruler.push('bbraft-repo-links', (state) => {
         // realPath is the file's location in the repository; path is its rewritten page path.
         const file = (state.env?.realPath ?? state.env?.path) as string | undefined
@@ -102,85 +125,101 @@ export default defineConfig({
     logo: { light: '/lockup-light.svg', dark: '/lockup-dark.svg', alt: 'bamboo-raft' },
     siteTitle: false,
     nav: [
-      { text: 'Docs', link: '/server', activeMatch: '^/(get-started|agent-install|accounts|deploy|upgrade|server|edge|webhooks|telemetry|quotas|data-retention|memory-snapshots|node|guest-image|integrated-agents|ai-credentials|ai-proxy|computer-use|desktop-stream|logs|windows|infra|cli|environments|recipes|api$|e2e)' },
+      { text: 'Docs', link: '/get-started', activeMatch: '^/(?!api-reference/).+' },
       { text: 'API reference', link: '/api-reference/http/', activeMatch: '^/api-reference/' },
       { text: 'Releases', link: `${repositoryUrl}/releases` },
     ],
-    sidebar: [
-      {
-        text: 'Run it',
-        items: [
-          { text: 'Install with an agent', link: '/agent-install' },
-          { text: 'Control plane', link: '/server' },
-          { text: 'Edge and hosted ports', link: '/edge' },
-          { text: 'Webhooks', link: '/webhooks' },
-          { text: 'Telemetry', link: '/telemetry' },
-          { text: 'Quotas and rate limits', link: '/quotas' },
-          { text: 'Data retention and deletion', link: '/data-retention' },
-          { text: 'Memory snapshots', link: '/memory-snapshots' },
-          { text: 'KVM node', link: '/node' },
-          { text: 'Several nodes', link: '/deploy' },
-          { text: 'Upgrade checklist', link: '/upgrade-checklist' },
-          { text: 'Accounts and API keys', link: '/accounts' },
-          { text: 'Scoped API keys', link: '/api-keys' },
-          { text: 'Organizations', link: '/orgs' },
-          { text: 'Guest image', link: '/guest-image' },
-          { text: 'Integrated agents', link: '/integrated-agents' },
-          { text: 'AI credentials', link: '/ai-credentials' },
-          { text: 'AI proxy', link: '/ai-proxy' },
-          { text: 'Computer use', link: '/computer-use' },
-          { text: 'Desktop stream', link: '/desktop-stream' },
-          { text: 'Logs', link: '/logs' },
-          { text: 'Hyper-V dev node', link: '/windows-hyperv-node' },
-        ],
-      },
-      {
-        text: 'Provision hosts',
-        items: [
-          { text: 'Infrastructure', link: '/infra/' },
-          { text: 'Install stick for nodes', link: '/infra/usb' },
-          { text: 'Role: bbraft_node', link: '/infra/bbraft-node' },
-          { text: 'Role: bbraft_server', link: '/infra/bbraft-server' },
-          { text: 'Role: postgres', link: '/infra/postgres' },
-        ],
-      },
-      {
-        text: 'Use it',
-        items: [
-          { text: 'Get started', link: '/get-started' },
-          { text: 'CLI', link: '/cli' },
-          { text: 'Environments and secrets', link: '/environments' },
-          { text: 'Recipe: an agent on your repository', link: '/recipes/agent-on-your-repo' },
-          { text: 'Recipe: many agents in parallel', link: '/recipes/parallel-agents' },
-          { text: 'API behavior', link: '/api' },
-        ],
-      },
-      {
-        text: 'HTTP API reference',
-        collapsed: false,
-        items: [
-          { text: 'Overview', link: '/api-reference/http/' },
-          { text: 'Account', link: '/api-reference/http/account' },
-          { text: 'Sandboxes', link: '/api-reference/http/sandboxes' },
-          { text: 'Lifecycle', link: '/api-reference/http/lifecycle' },
-          { text: 'Commands', link: '/api-reference/http/commands' },
-          { text: 'Files', link: '/api-reference/http/files' },
-          { text: 'SSH', link: '/api-reference/http/ssh' },
-          { text: 'Saved snapshots', link: '/api-reference/http/saved-snapshots' },
-          { text: 'Extensions', link: '/api-reference/http/extensions' },
-          { text: 'Schemas', link: '/api-reference/http/schemas' },
-        ],
-      },
-      {
-        text: 'Go API reference',
-        collapsed: true,
-        items: [{ text: 'Overview', link: '/api-reference/go/' }, ...goPackageItems()],
-      },
-      {
-        text: 'Develop',
-        items: [{ text: 'End-to-end tests', link: '/e2e-smoke' }],
-      },
-    ],
+    // Two sidebars: the guides, grouped by what the reader is doing, and the generated reference.
+    sidebar: {
+      '/': [
+        {
+          text: 'Start here',
+          items: [
+            { text: 'Get started', link: '/get-started' },
+            { text: 'Install with an agent', link: '/agent-install' },
+          ],
+        },
+        {
+          text: 'Use sandboxes',
+          items: [
+            { text: 'CLI', link: '/cli' },
+            { text: 'API behavior', link: '/api' },
+            { text: 'HTTP API reference', link: '/api-reference/http/' },
+            { text: 'Environments and secrets', link: '/environments' },
+            { text: 'Logs', link: '/logs' },
+          ],
+        },
+        {
+          text: 'Work with agents',
+          items: [
+            { text: 'Integrated agents', link: '/integrated-agents' },
+            { text: 'An agent on your repository', link: '/recipes/agent-on-your-repo' },
+            { text: 'Many agents in parallel', link: '/recipes/parallel-agents' },
+            { text: 'Computer use', link: '/computer-use' },
+            { text: 'Desktop stream', link: '/desktop-stream' },
+            { text: 'AI credentials', link: '/ai-credentials' },
+            { text: 'AI proxy', link: '/ai-proxy' },
+          ],
+        },
+        {
+          text: 'Run the server',
+          items: [
+            { text: 'Control plane', link: '/server' },
+            { text: 'Accounts and API keys', link: '/accounts' },
+            { text: 'Scoped API keys', link: '/api-keys' },
+            { text: 'Organizations', link: '/orgs' },
+            { text: 'Quotas and rate limits', link: '/quotas' },
+            { text: 'Edge and hosted ports', link: '/edge' },
+            { text: 'Webhooks', link: '/webhooks' },
+            { text: 'Telemetry', link: '/telemetry' },
+            { text: 'Data retention and deletion', link: '/data-retention' },
+            { text: 'Upgrade checklist', link: '/upgrade-checklist' },
+          ],
+        },
+        {
+          text: 'Run the nodes',
+          items: [
+            { text: 'KVM node', link: '/node' },
+            { text: 'Several nodes', link: '/deploy' },
+            { text: 'Guest image', link: '/guest-image' },
+            { text: 'Memory snapshots', link: '/memory-snapshots' },
+            { text: 'Hyper-V dev node', link: '/windows-hyperv-node' },
+          ],
+        },
+        {
+          text: 'Provision hosts',
+          items: [
+            { text: 'Infrastructure', link: '/infra/' },
+            { text: 'Install stick for nodes', link: '/infra/usb' },
+            { text: 'Role: bbraft_node', link: '/infra/bbraft-node' },
+            { text: 'Role: bbraft_server', link: '/infra/bbraft-server' },
+            { text: 'Role: postgres', link: '/infra/postgres' },
+          ],
+        },
+        {
+          text: 'Develop',
+          items: [
+            { text: 'End-to-end tests', link: '/e2e-smoke' },
+            { text: 'Go API reference', link: '/api-reference/go/' },
+          ],
+        },
+      ],
+      '/api-reference/': [
+        {
+          text: 'HTTP API reference',
+          items: [
+            { text: 'Overview', link: '/api-reference/http/' },
+            { text: 'API behavior', link: '/api' },
+            ...httpPageItems(),
+          ],
+        },
+        {
+          text: 'Go API reference',
+          collapsed: true,
+          items: [{ text: 'Overview', link: '/api-reference/go/' }, ...goPackageItems()],
+        },
+      ],
+    },
     socialLinks: [{ icon: 'github', link: repositoryUrl }],
     // Every hand-written page edits its own source file, wherever it lives in the repository.
     editLink: {
@@ -188,7 +227,7 @@ export default defineConfig({
       pattern: ({ filePath }) => `https://github.com/nathabonfim59/bamboo-raft/edit/main/${filePath}`,
     },
     search: { provider: 'local' },
-    outline: { label: 'Contents', level: [2, 3] },
+    outline: { label: 'On this page', level: [2, 3] },
     footer: { message: 'Released under the MIT License.' },
   },
 })

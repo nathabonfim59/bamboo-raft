@@ -2,6 +2,7 @@
 /** Hero action: copies a ready-made install prompt for a coding agent. */
 import { ref } from 'vue'
 import { withBase } from 'vitepress'
+import BrandIcon from './BrandIcon.vue'
 
 const prompt = [
   'Install bamboo-raft for me: self-hosted VMs for AI agents.',
@@ -27,55 +28,27 @@ async function copy() {
 </script>
 
 <template>
-  <div class="bb-agent">
-    <button type="button" class="bb-agent-btn" :title="prompt" @click="copy">
-      <span aria-hidden="true">&gt;_</span>
-      {{ copied ? 'Copied: paste it into your agent' : 'Copy prompt for your agent' }}
+  <div class="agent">
+    <button type="button" :title="prompt" @click="copy">
+      <BrandIcon :name="copied ? 'check' : 'terminal'" :size="18" />
+      {{ copied ? 'Copied, paste it into your agent' : 'Copy prompt for your agent' }}
     </button>
-    <a class="bb-agent-link" :href="withBase('/agent-install')">What it does</a>
+    <a :href="withBase('/agent-install')">What it does</a>
     <span class="sr-only" aria-live="polite">{{ copied ? 'Prompt copied' : '' }}</span>
   </div>
 </template>
 
 <style scoped>
-/* A ghost button next to the hero actions: the terminal glyph in the accent, no fill, no outline. */
-.bb-agent {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 4px 14px;
-}
-.bb-agent-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 10px;
-  min-height: 44px;
-  padding: 0 4px;
-  border: 0;
-  background: transparent;
-  font-family: var(--bb-mono);
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--vp-c-text-1);
-  cursor: pointer;
-  transition: color 0.15s;
-}
-.bb-agent-btn span { color: var(--bb-accent); font-weight: 700; }
-.bb-agent-btn:hover { color: var(--bb-accent); }
-.bb-agent-link {
-  font-size: 13px;
+.agent { display: flex; flex-wrap: wrap; align-items: center; gap: 0 18px; font-size: 15px; }
+button { display: inline-flex; align-items: center; gap: 9px; min-height: 44px; font-size: inherit; font-weight: 550; color: var(--vp-c-text-1); }
+button .bb-icon { color: var(--bb-accent); }
+button:hover { color: var(--bb-accent); }
+a {
+  padding: 10px 0;
   color: var(--vp-c-text-2);
   text-decoration: underline;
   text-decoration-color: var(--vp-c-border);
   text-underline-offset: 3px;
 }
-.bb-agent-link:hover { color: var(--bb-accent); text-decoration-color: var(--bb-accent); }
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip: rect(0 0 0 0);
-  white-space: nowrap;
-}
+a:hover { color: var(--bb-accent); }
 </style>

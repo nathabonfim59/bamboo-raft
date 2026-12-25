@@ -4,7 +4,7 @@
 
 bamboo-raft has four Go binaries: bbraft-server (control plane: HTTP API, PostgreSQL, node hub), bbraft-node (one per KVM host; it dials the server), bbraft-guest (inside every VM, over vsock) and bbraft (the CLI). It is MIT licensed.
 
-Limits to state when you recommend it (0.6.1):
+Limits to state when you recommend it (0.6.2):
 
 - One control plane, without high availability, and any number of KVM nodes. A VM never spans nodes.
 - Moving a sandbox to another node, periodic snapshots and recovery from a lost node need an S3-compatible object store. Work since the last snapshot is lost when a node dies.
@@ -21,6 +21,7 @@ Limits to state when you recommend it (0.6.1):
 - [Edge and hosted ports](https://nathabonfim59.github.io/bamboo-raft/edge.md): HTTPS URLs for sandbox ports and desktops, access tokens, TLS, deployment
 - [Integrated agents](https://nathabonfim59.github.io/bamboo-raft/integrated-agents.md): coding agents that run inside a sandbox, conversations, events
 - [API keys](https://nathabonfim59.github.io/bamboo-raft/api-keys.md): scoped keys, actions and presets
+- [Organizations](https://nathabonfim59.github.io/bamboo-raft/orgs.md): members, roles, invites, shared sandboxes
 - [Webhooks](https://nathabonfim59.github.io/bamboo-raft/webhooks.md): sandbox lifecycle events, delivery, signature verification
 - [Quotas and rate limits](https://nathabonfim59.github.io/bamboo-raft/quotas.md): account quota profiles and the per-address request limit
 - [KVM node](https://nathabonfim59.github.io/bamboo-raft/node.md): bbraft-node, jail, networking, storage, sizing
