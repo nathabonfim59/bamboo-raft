@@ -5,7 +5,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS := -X github.com/nathabonfim59/bamboo-raft/internal/version.Version=$(VERSION)
 CMDS    := bbraft bbraft-server bbraft-node bbraft-guest
 
-.PHONY: all configure build test race lint fmt fmt-check tidy-check proto proto-check images-check check clean
+.PHONY: all configure build test race memhelper-plain lint fmt fmt-check tidy-check proto proto-check images-check check clean
 
 all: check build
 
@@ -32,6 +32,12 @@ test:
 
 race:
 	$(GO) test -race -timeout 20m ./...
+
+# A race build without CAP_IPC_LOCK skips the real hardened round trip: after
+# mlockall(MCL_FUTURE), the race runtime's own mappings can exceed the memlock
+# limit. Keep the package's plain run in every full check so that path is covered.
+memhelper-plain:
+	$(GO) test -timeout 20m ./internal/node/memhelper
 
 lint:
 	$(GO) vet ./...
@@ -67,7 +73,7 @@ images-check:
 	$(MAKE) -C images check
 
 # What CI and every milestone review run.
-check: fmt-check tidy-check lint race images-check
+check: fmt-check tidy-check lint race memhelper-plain images-check
 
 clean:
 	rm -rf bin

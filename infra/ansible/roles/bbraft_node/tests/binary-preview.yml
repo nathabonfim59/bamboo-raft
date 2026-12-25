@@ -1,0 +1,48 @@
+# What --check says about the node binary. run.sh plays it with --check against
+# a temporary tree it made (bbraft_node_preview_root), once with another binary
+# installed, once with none and once with the wanted one, and reads the output.
+- name: Preview the binary replacement
+  hosts: localhost
+  connection: local
+  gather_facts: true
+  vars_files:
+    - vars.yml
+  vars:
+    bbraft_node_binary_src: "{{ playbook_dir }}/fixtures/bbraft-node"
+    bbraft_node_manage_service: false
+    bbraft_node_config_dir: "{{ bbraft_node_preview_root }}/etc"
+    bbraft_node_data_dir: "{{ bbraft_node_preview_root }}/var"
+    bbraft_node_image_dir: "{{ bbraft_node_preview_root }}/var/images"
+    bbraft_node_binary_path: "{{ bbraft_node_preview_root }}/bin/bbraft-node"
+    bbraft_node_unit_path: "{{ bbraft_node_preview_root }}/bbraft-node.service"
+    bbraft_node_udev_rule_path: "{{ bbraft_node_preview_root }}/60-bbraft-kvm.rules"
+    bbraft_node_modules_load_path: "{{ bbraft_node_preview_root }}/bbraft-vhost-vsock.conf"
+    bbraft_node_token_file: "{{ bbraft_node_preview_root }}/etc/node.token"
+    bbraft_node_data_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_data_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_config_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_config_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_server_tls_ca_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_server_tls_ca_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_token_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_token_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_binary_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_binary_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_unit_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_unit_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_udev_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_udev_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_modules_load_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_modules_load_group: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_image_owner: "{{ ansible_facts['user_id'] }}"
+    bbraft_node_image_group: "{{ ansible_facts['user_id'] }}"
+  tasks:
+    - name: Validate the inputs
+      ansible.builtin.include_role:
+        name: bbraft_node
+        tasks_from: validate
+
+    - name: Preview the files
+      ansible.builtin.include_role:
+        name: bbraft_node
+        tasks_from: files

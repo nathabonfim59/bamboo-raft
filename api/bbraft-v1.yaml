@@ -117,6 +117,8 @@ tags:
     description: Named sets of AI API keys and custom APIs that sandboxes can get.
   - name: AI proxy
     description: The AI credentials proxy's switch, its usage and the block of one sandbox.
+  - name: Organizations
+    description: The wallets an account can bill, an organization's settings and the active wallet.
 components:
   securitySchemes:
     BearerAuth:
@@ -172,6 +174,61 @@ components:
       name: sort
       in: query
       schema: { type: string, enum: [asc, desc], default: desc }
+    Org:
+      name: org
+      in: query
+      required: false
+      schema: { type: string }
+      description: >-
+        The wallet the request reads: an organization id (`team_...`), an
+        organization name of yours in any case, or `personal`. Without it: the
+        X-Bbraft-Org header, else the organization of an organization key, else
+        the active wallet.
+    EnvironmentOrg:
+      name: org
+      in: query
+      required: false
+      schema: { type: string }
+      description: >-
+        The organization whose environments the request reads or changes: its id
+        (`team_...`), its name in any case, or `personal`. Without it: the
+        organization of an organization key, else your own account. The
+        X-Bbraft-Org header, `teamId` and the active wallet do not apply to the
+        environment routes, so that a change meant for your own environments
+        never reaches an organization's. A name two of your organizations share
+        is a 409 `ambiguous_org`; one you are not a member of is a 403
+        `not_org_member`.
+    TeamId:
+      name: teamId
+      in: query
+      required: false
+      schema: { type: string }
+      description: Legacy alias of `org`. It wins over `org` when both are set.
+    IncludeSandbox:
+      name: include
+      in: query
+      required: false
+      schema: { type: string, examples: ['variables,madePrivate'] }
+      description: >-
+        Comma-separated members to add to the sandbox: `createdByApiKey`,
+        `environmentId`, `madePrivate` and `variables`. `awakeSince`,
+        `dataExpiresAt`, `ipv6` and `keyLocked` are accepted, and the member is
+        left out: this server has no data for it. Any other name is refused with
+        400 invalid_query.
+    IncludeSandboxes:
+      name: include
+      in: query
+      required: false
+      schema: { type: string, examples: ['variables,madePrivate'] }
+      description: >-
+        Comma-separated members to add to each sandbox: `createdByApiKey`,
+        `environmentId`, `madePrivate`, `variables`, `cost` and `deletedCost`.
+        `cost` adds each sandbox's machine time of this calendar month (UTC);
+        `deletedCost` adds, on the answer, that of the wallet's deleted sandboxes
+        (left out for a key limited to some sandboxes or environments). `counts`,
+        `awakeSince`, `dataExpiresAt`, `ipv6` and `keyLocked` are accepted, and
+        the member is left out: this server has no data for it. Any other name is
+        refused with 400 invalid_query.
     ConfirmDelete:
       name: X-Ascii-Confirm-Delete
       in: header
@@ -183,6 +240,12 @@ components:
       in: header
       required: false
       schema: { type: string, maxLength: 255 }
+    SnapshotId:
+      name: snapshotId
+      in: path
+      required: true
+      schema: { type: string }
+      description: A snapshot id as the snapshot listings report it.
   headers:
     RetryAfter:
       description: >-
@@ -218,8 +281,10 @@ components:
         (error.details.window names it and error.details.limit its size), or
         too many event streams are open (no details.window).
         limit_reached: the account is at its active sandbox cap, or at its saved
-        snapshot cap. IP_RATE_LIMIT_EXCEEDED: the per-IP request limit is
-        exhausted (any operation can return it).
+        snapshot cap. member_limit_reached: the sandbox's creator is at the
+        active sandbox cap their organization set for them.
+        IP_RATE_LIMIT_EXCEEDED: the per-IP request limit is exhausted (any
+        operation can return it).
       headers:
         Retry-After: { $ref: '#/components/headers/RetryAfter' }
         RateLimit-Policy: { $ref: '#/components/headers/RateLimitPolicy' }
@@ -230,7 +295,7 @@ components:
     MachineTypeForbidden:
       description: >-
         machine_class_plan_required: the account's quota profile does not allow
-        this machine type.
+        this machine type. Any 403 of Forbidden is possible too.
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -240,7 +305,19 @@ components:
         a sandbox may not configure the account's telemetry). The key routes
         answer api_key_action_forbidden (an action the key lacks, or an expiry
         too late), api_key_sandbox_forbidden (a sandbox or environment the key
-        does not reach) and api_key_org_forbidden (an organization key).
+        does not reach) and api_key_org_forbidden (an organization key on a
+        route of the account itself). Where a request names a wallet:
+        not_org_member (no organization with that id or name among the caller's),
+        org_suspended (the organization is suspended) and api_key_org_mismatch
+        (an organization key names another wallet than its own). Any operation
+        on a sandbox, a snapshot or an environment can answer
+        api_key_sandbox_forbidden (it is outside the key's limits;
+        error.details.scope is sandboxes or environments), and one on an
+        organization's sandbox owner_only (only its creator may do this) or
+        sandbox_private (only its creator may use it now). An organization's
+        environments answer forbidden (a member writing one), and a create,
+        resume, fork or recovery environment_forbidden (the environment's access
+        list leaves the caller out).
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -306,6 +383,25 @@ components:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
     ServiceUnavailable:
       description: The node has no capacity; error.details.retryAfterSeconds carries the retry hint.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    SnapshotReaderBusy:
+      description: >-
+        out_of_capacity: every node that could read the snapshot is full or
+        does not answer. Nothing was changed; send the same request again after
+        the Retry-After seconds, which error.details.retryAfterSeconds repeats.
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    TooManySnapshotReads:
+      description: >-
+        rate_limited: the account has too many snapshot reads open.
+        IP_RATE_LIMIT_EXCEEDED: the per-IP request limit is exhausted.
+      headers:
+        Retry-After: { $ref: '#/components/headers/RetryAfter' }
       content:
         application/json:
           schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -458,6 +554,80 @@ components:
           oneOf:
             - type: 'null'
             - $ref: '#/components/schemas/StopOperation'
+        team:
+          description: The organization whose wallet the sandbox is in, or null for a personal sandbox.
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [id, name]
+              properties:
+                id: { type: string }
+                name: { type: string }
+        createdBy:
+          type: [string, 'null']
+          description: Name of the person who created the sandbox.
+        createdById:
+          type: [string, 'null']
+          description: Account id of the person who created the sandbox.
+        access:
+          type: string
+          enum: [owner, use, view]
+          description: >-
+            What the caller may do with the sandbox. `owner`: they created it.
+            `use`: a teammate's `shared` organization sandbox, which they can run
+            commands in, prompt, resume and stop. `view`: a teammate's `private`
+            one, which they can see and stop. An API key's own limits come on top.
+        visibility:
+          type: [string, 'null']
+          enum: [shared, private, null]
+          description: >-
+            Organization sandboxes only; null for a personal one. `shared`: every
+            member can use it. `private`: only its creator can, because they made
+            it so or because it holds their logins.
+        holdsCreatorLogins:
+          type: boolean
+          description: >-
+            True while the sandbox may hold personal credentials of its creator:
+            variables, secret files, git access or model keys of their own
+            environment, or variables of the sandbox itself.
+        wipePendingUntilRestart:
+          type: boolean
+          description: >-
+            True when the sandbox was shared and its creator's logins are erased
+            at its next start.
+        createdByApiKey:
+          description: >-
+            Only with include=createdByApiKey. The API key the sandbox was created
+            with, or null when it was created without one or the key was revoked.
+            In an organization only the sandbox's creator and the organization's
+            owner and admins are told the key; every other member reads null.
+          oneOf:
+            - type: 'null'
+            - type: object
+              required: [id, name]
+              properties:
+                id: { type: string }
+                name: { type: [string, 'null'] }
+        environmentId:
+          type: [string, 'null']
+          description: Only with include=environmentId. Id of `environment`; null when that is null.
+        madePrivate:
+          type: boolean
+          description: >-
+            Only with include=madePrivate. True when the creator made the sandbox
+            private. Always false for a personal sandbox.
+        variables:
+          type: array
+          items: { type: string }
+          description: >-
+            Only with include=variables. The sorted names of the variables set on
+            the sandbox itself, never their values and never those of its
+            environment. Only a caller who may use the sandbox (access `use` or
+            `owner`) gets the names, since a name can be a secret; at access
+            `view` the list is empty.
+        cost:
+          $ref: '#/components/schemas/MachineCost'
+          description: Only with include=cost on the list.
         setupStatus:
           type: [string, 'null']
           enum: [pending, running, done, failed, null]
@@ -757,6 +927,32 @@ components:
               type: array
               items: { $ref: '#/components/schemas/Sandbox' }
             pageInfo: { $ref: '#/components/schemas/PageInfo' }
+            deletedCost:
+              $ref: '#/components/schemas/MachineCost'
+              description: Only with include=deletedCost.
+    MachineCost:
+      type: object
+      required: [since, seconds, dollars]
+      properties:
+        since: { type: string, format: date-time, description: 'The first moment of the month, UTC.' }
+        seconds: { type: integer, minimum: 0, description: 'Billable machine-seconds, size multiplier applied.' }
+        dollars: { type: number, minimum: 0, description: 'seconds / secondsPerDollar; 0 when no price is set.' }
+    SandboxUsageResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, sandboxType, billingMultiplier, since, until, seconds, dollars, secondsPerDollar, running]
+          properties:
+            type: { type: string, const: sandbox.usage }
+            sandboxId: { type: string }
+            sandboxType: { type: string, enum: [small, default, large, xlarge] }
+            billingMultiplier: { type: number }
+            since: { type: string, format: date-time }
+            until: { type: string, format: date-time }
+            seconds: { type: integer, minimum: 0, description: 'Billable machine-seconds, size multiplier applied.' }
+            dollars: { type: number, minimum: 0, description: 'seconds / secondsPerDollar; 0 when no price is set.' }
+            secondsPerDollar: { type: integer, minimum: 0, description: 'Seconds one dollar buys; 0 when no price is set.' }
+            running: { type: boolean, description: 'The meter is moving.' }
     SandboxInfoResponse:
       allOf:
         - $ref: '#/components/schemas/SuccessBase'
@@ -814,6 +1010,30 @@ components:
           properties:
             type: { type: string, const: sandbox.recovering }
             status: { type: string, enum: [recovering] }
+            message: { type: string }
+    ShareResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandbox, restartRequired, message]
+          properties:
+            type: { type: string, const: sandbox.shared }
+            sandbox: { $ref: '#/components/schemas/Sandbox' }
+            restartRequired:
+              type: boolean
+              description: >-
+                True when the sandbox runs and what runs in it still has its
+                creator's logins: the organization can only view it until it is
+                stopped and resumed.
+            message: { type: string }
+    UnshareResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandbox, message]
+          properties:
+            type: { type: string, const: sandbox.unshared }
+            sandbox: { $ref: '#/components/schemas/Sandbox' }
             message: { type: string }
     UpdateSandboxRequest:
       type: object
@@ -982,7 +1202,12 @@ components:
           description: >-
             Name of the environment, at its latest version. Omitted takes the
             account's default environment. An unknown name answers 400
-            unknown_environment.
+            unknown_environment. With a key limited to environments, omitted
+            takes the default environment if the key covers it, else the only
+            one it covers; a key that covers several answers 400
+            environment_required with their names in
+            error.details.environments. A name outside the key's limits, and
+            noEnv, answer 403 api_key_sandbox_forbidden.
         noEnv:
           type: boolean
           default: false
@@ -1011,7 +1236,13 @@ components:
             Checked and stored with the sandbox; this server does not run it yet.
             Not a string, or more than 64 KiB, answers 400 invalid_setup_script.
         name: { type: string, maxLength: 120 }
-        visibility: { type: string, enum: [private, shared] }
+        visibility:
+          type: string
+          enum: [private, shared]
+          description: >-
+            Whether the members of the organization can use the sandbox. Omitted
+            takes the organization's default. `shared` in a personal wallet
+            answers 400 not_org_sandbox.
         hostedPorts:
           type: array
           maxItems: 50
@@ -1030,7 +1261,13 @@ components:
             Checked and stored with the sandbox; this server does not write them
             yet. At most 32 files with 256 KiB together, each under /home/user
             or /tmp and none twice; anything else answers 400 invalid_files.
-        org: { type: string }
+        org:
+          type: string
+          description: >-
+            The wallet that owns and pays for the sandbox: an organization id
+            (`team_...`), an organization name of yours in any case, or
+            `personal`. Without it: the X-Bbraft-Org header, else the
+            organization of an organization key, else the active wallet.
         from:
           type: string
           description: >-
@@ -1047,7 +1284,9 @@ components:
             secret files and git access), which code on that disk can read:
             send noEnv, or an environment that is safe for third parties, for
             a code that is not trusted.
-        teamId: { type: string }
+        teamId:
+          type: string
+          description: Legacy alias of `org`. In a body `org` wins when both are set.
     HostedPortRequest:
       type: object
       required: [port]
@@ -1299,6 +1538,13 @@ components:
             maxSnapshots:
               type: [integer, 'null']
               description: The most saved snapshots the account may keep; null when the quota profile does not cap it.
+            teamId:
+              type: string
+              description: The id (`team_...`) of the organization whose limits these are. Absent when the personal wallet was read.
+            teamRole:
+              type: string
+              enum: [owner, admin, member]
+              description: The caller's role in that organization. Present with `teamId`.
     CurrentLimits:
       type: object
       required: [activeSandboxes, creationRatePerMinute, creationRequestsPerHour, creationRequestsPerDay]
@@ -1325,10 +1571,10 @@ components:
             user:
               type: object
               properties:
-                id: { type: string }
-                login: { type: string }
+                id: { type: string, description: The account id. }
+                login: { type: string, description: The account's name. }
                 email: { type: [string, 'null'] }
-                displayName: { type: string }
+                displayName: { type: string, description: The account's name too; an account has no other display name. }
                 connectionMethod: { type: string, enum: [github, google, email, agentid, service] }
                 connectionMethods:
                   type: array
@@ -1345,6 +1591,91 @@ components:
                 purgedAt: { type: [string, 'null'], format: date-time }
                 zeroDataRetention: { type: boolean }
                 zeroDataRetentionEnabledAt: { type: [string, 'null'], format: date-time }
+    Org:
+      type: object
+      required: [id, name, type, role, memberCount, active]
+      properties:
+        id:
+          type: string
+          description: The account id for the personal row, `team_` and the organization's uuid for an organization.
+        name:
+          type: string
+          description: Accepted wherever an organization is passed, like the id.
+        type:
+          type: string
+          enum: [personal, org]
+        role:
+          type: string
+          enum: [owner, admin, member]
+        memberCount:
+          type: integer
+          minimum: 1
+        active:
+          type: boolean
+          description: The wallet that a request which names none bills.
+    OrgListResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [orgs, activeWalletChosen]
+          properties:
+            type: { type: string, const: org.list }
+            activeWalletChosen:
+              type: boolean
+              description: Whether this account ever set its active wallet. `false` means personal by default, never a choice. An organization key always reads `true`.
+            orgs:
+              type: array
+              description: The personal row first, then each organization by name. An organization key gets only its own organization.
+              items: { $ref: '#/components/schemas/Org' }
+    OrgUpdateRequest:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          description: New name. Owner only. Leading and trailing spaces are removed; the result must not be empty, `personal` in any case or the form of an organization id.
+        newSandboxesPrivate:
+          type: boolean
+          description: True = new sandboxes of the organization start private. False = they start shared. Owner or admin.
+    OrgUpdatedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [success]
+          properties:
+            type: { type: string, const: org.updated }
+            success: { type: boolean }
+            name:
+              type: string
+              description: The new name. Present when the request changed it.
+            newSandboxesPrivate:
+              type: boolean
+              description: The new setting. Present when the request changed it.
+    ActiveOrgUpdateRequest:
+      type: object
+      required: [org]
+      additionalProperties: false
+      properties:
+        org:
+          type: [string, 'null']
+          description: An organization id or name that you belong to; `personal`, your own account id or `null` for your own account.
+    ActiveOrgResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [active]
+          properties:
+            type: { type: string, const: org.active_updated }
+            active:
+              type: object
+              required: [id, name, type]
+              properties:
+                id: { type: string }
+                name: { type: string }
+                type: { type: string, enum: [personal, org] }
     CommandRequest:
       type: object
       required: [command]
@@ -1802,6 +2133,109 @@ components:
               oneOf:
                 - $ref: '#/components/schemas/SnapshotSummary'
                 - type: 'null'
+    SnapshotTreeEntry:
+      type: object
+      required: [path, kind]
+      properties:
+        path:
+          type: string
+          description: >-
+            Relative to /home/user for what is under it, absolute for everything
+            else. `GET /snapshots/{snapshotId}/files` takes it as it is.
+        kind:
+          type: string
+          enum: [file, dir, symlink]
+        size:
+          type: integer
+          minimum: 0
+          description: Bytes of a file, length of a symlink's target. Absent for a directory.
+    SnapshotTreeResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [snapshotId, sandboxId, generation, treeAvailable, truncated, fileCount, totalSizeBytes, entries]
+          properties:
+            type: { type: string, const: snapshot.tree }
+            snapshotId: { type: string, format: uuid }
+            sandboxId: { type: string }
+            generation: { type: integer, minimum: 0 }
+            treeAvailable:
+              type: boolean
+              description: False when no node of this server can read the snapshot; `reason` says why.
+            truncated:
+              type: boolean
+              description: The snapshot holds more than the list; the counts cover the listed entries.
+            fileCount:
+              type: integer
+              minimum: 0
+              description: Files and symlinks listed; directories are not counted.
+            totalSizeBytes:
+              type: integer
+              minimum: 0
+              description: Bytes of the regular files listed.
+            entries:
+              type: array
+              items: { $ref: '#/components/schemas/SnapshotTreeEntry' }
+            reason:
+              type: string
+              description: >-
+                Only with treeAvailable false. `inspector_unavailable`: no node
+                can open snapshots. `image_unavailable`: no node has the base
+                image the snapshot was taken over.
+    SnapshotChunk:
+      type: object
+      required: [snapshotId, generation, chunkIndex, r2Key, sizeBytes, sha256, signedUrl]
+      properties:
+        snapshotId: { type: string, format: uuid }
+        generation: { type: integer, minimum: 0 }
+        chunkIndex:
+          type: integer
+          minimum: 0
+          description: Position on the disk, in units of 4 MiB. Positions can be missing.
+        r2Key:
+          type: string
+          description: Key of the object in the object store.
+        sizeBytes:
+          type: [integer, 'null']
+          description: Stored (compressed) size; this server always answers null.
+        sha256:
+          type: [string, 'null']
+          description: SHA-256 of the chunk's decompressed bytes, in lowercase hex.
+        signedUrl:
+          type: string
+          format: uri
+          description: Signed GET of the chunk. A secret until it expires.
+    SnapshotDownloadResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [snapshotId, sandboxId, kind, generation, expiresInSeconds, reconstruct, chunks]
+          properties:
+            type: { type: string, const: snapshot.download }
+            snapshotId: { type: string, format: uuid }
+            sandboxId: { type: string }
+            kind: { type: string, enum: [base, incremental] }
+            generation: { type: integer, minimum: 0 }
+            expiresInSeconds:
+              type: integer
+              minimum: 1
+              description: How long the signed URLs work.
+            reconstruct:
+              type: string
+              description: How to put the chunks together, for a person to read.
+            inventory:
+              description: The snapshot's manifest, zstd-compressed JSON.
+              oneOf:
+                - type: object
+                  required: [r2Key, signedUrl]
+                  properties:
+                    r2Key: { type: string }
+                    signedUrl: { type: string, format: uri }
+                - type: 'null'
+            chunks:
+              type: array
+              description: Ordered by generation, then chunkIndex.
+              items: { $ref: '#/components/schemas/SnapshotChunk' }
     FileEncoding:
       type: string
       enum: [utf8, base64]
@@ -2155,7 +2589,7 @@ components:
         running:
           type: integer
           minimum: 0
-          description: Only with `include=running`. Always 0 for now.
+          description: Only with `include=running`. The key's sandboxes that are up now.
         cost:
           $ref: '#/components/schemas/ApiKeyCost'
         resources: { $ref: '#/components/schemas/ApiKeyResourceTotals' }
@@ -2203,7 +2637,7 @@ components:
     ApiKeyCost:
       type: object
       required: [since, seconds, dollars]
-      description: Only with `include=cost`. Always zero for now.
+      description: Only with `include=cost`. The machine time of the sandboxes the key created, this month.
       properties:
         since: { type: string, format: date-time, description: 'The first moment of the month, UTC.' }
         seconds: { type: integer, minimum: 0 }
@@ -2345,12 +2779,15 @@ components:
         createdAt: { type: string, format: date-time }
     SandboxEnvironment:
       type: object
-      required: [id, name, isDefault, latestVersionId, latestVersionNumber, safetyAnsweredAt, safeForThirdParties, passGithub, passSecrets, passSandboxCredentials, passAgentsCredentials, credentialProfileId, proxyAiCredentials, envContents, secretFiles, selectedRepositories, versions]
+      required: [id, name, isDefault, latestVersionId, latestVersionNumber, safetyAnsweredAt, safeForThirdParties, passGithub, passSecrets, passSandboxCredentials, passAgentsCredentials, credentialProfileId, proxyAiCredentials, envContents, secretFiles, selectedRepositories, versions, access]
       description: >-
         A named environment; flags and contents are those of the latest version.
         `envContents`, the secret files and the setup scripts are secrets that
-        the owner reads back in plain text: every answer is `Cache-Control:
-        no-store`. There are no organizations yet: `access` is left out.
+        whoever may write the environment reads back in plain text: every answer
+        is `Cache-Control: no-store`. A member of an organization who is not its
+        owner or an admin gets `envContents`, the contents of the secret files and
+        the setup scripts as empty strings, with every member and every path
+        present; sandboxes started with the environment still get the real values.
       properties:
         id: { type: string, format: uuid }
         name: { type: string }
@@ -2389,6 +2826,37 @@ components:
           type: array
           description: Newest first, at most the latest 100.
           items: { $ref: '#/components/schemas/EnvironmentVersionSummary' }
+        access: { $ref: '#/components/schemas/ResourceAccess' }
+    ResourceAccess:
+      type: object
+      required: [restricted, members]
+      description: >-
+        Who in an organization may use the resource: every member, or with
+        `restricted` its owner, its admins and the listed members. A personal
+        resource answers `restricted` false and no members.
+      properties:
+        restricted: { type: boolean }
+        members:
+          type: array
+          items: { type: string, format: uuid }
+          description: Account ids of the listed members.
+    ResourceAccessUpdate:
+      type: object
+      additionalProperties: false
+      required: [restricted]
+      description: >-
+        A change of who may use an organization's resource. A 400 `invalid_access`
+        for a personal resource, for null, without `restricted`, for members that
+        are not the organization's or repeat, and for members with `restricted`
+        false.
+      properties:
+        restricted:
+          type: boolean
+          description: False opens the resource to every member and drops the list.
+        members:
+          type: array
+          items: { type: string, format: uuid }
+          description: Replaces the list; left out, the list stays as it is.
     SandboxEnvironmentListResponse:
       allOf:
         - $ref: '#/components/schemas/SuccessBase'
@@ -2416,7 +2884,8 @@ components:
           maxItems: 1000
           items: { type: string }
           description: >-
-            Restrict the upgrade to these sandboxes. Omitted or null: every sandbox
+            Restrict the upgrade to these sandboxes (in an organization, only those
+            the caller created are moved). Omitted or null: every sandbox
             of the caller on an older version of the environment. An empty list
             selects nothing. An id that is unknown, deleted or another account's is
             a 404 for the whole request, before anything changes; one that is
@@ -2461,6 +2930,7 @@ components:
           maxLength: 64
           pattern: '^[a-zA-Z0-9._-]+$'
           description: Unique among the account's environments. Letters, digits, dot, hyphen, underscore.
+        access: { $ref: '#/components/schemas/ResourceAccessUpdate' }
     UpdateSandboxEnvironmentRequest:
       type: object
       description: >-
@@ -2490,13 +2960,13 @@ components:
           description: >-
             The id or name of one of the account's credential profiles, or null for
             the owner's default. An unknown one is a 404 `credential_profile_not_found`.
+            An organization has no credential profiles: on its environments any
+            value but null is that 404.
         proxyAiCredentials:
           type: boolean
           description: True is a 400 `ai_proxy_off` while the server's proxy mode is off (no guest URL or no placeholder key file configured).
         access:
-          type: object
-          description: Not supported yet; any value is a 400 `invalid_access`.
-          additionalProperties: true
+          $ref: '#/components/schemas/ResourceAccessUpdate'
         envContents: { type: string }
         secretFiles:
           type: array
@@ -3034,13 +3504,13 @@ components:
           required: [day, credential, model]
           properties:
             day: { type: string, format: date, description: UTC day. }
-            credential: { type: string, description: 'The credential used: a `CredentialId`, or `custom:<NAME>` for a custom API.' }
+            credential: { type: string, description: 'The credential used: a `CredentialId`, or `custom:<NAME>` for a custom API. `creator` for a line paid by a member''s own key, shown to anyone but that member and the organization''s owner and admins; such lines are summed by day and model.' }
             model: { type: string, description: 'The model the provider reported or the request named, or empty.' }
         - $ref: '#/components/schemas/AiUsageTotals'
     SandboxAiUsage:
       type: object
       required: [sandboxId, name, blocked, usage, totals, dollars]
-      description: One sandbox's usage. The entry whose `sandboxId` and `name` are null sums the sandboxes that were deleted; their usage stays in the account's days.
+      description: One sandbox's usage. The entry whose `sandboxId` and `name` are null sums the sandboxes that were deleted; their usage stays in the account's days. A sandbox of an organization the caller has left keeps its `sandboxId`, deleted or not, with `name` null and `blocked` false.
       properties:
         sandboxId: { type: [string, 'null'] }
         name: { type: [string, 'null'] }
@@ -3077,7 +3547,7 @@ components:
             sandboxId: { type: string }
             blocked: { type: boolean, description: True when the proxy refuses this sandbox's placeholders. }
             proxied: { type: boolean, description: 'True when the sandbox holds placeholders for its current boot, not real keys.' }
-            credentialProfileId: { type: [string, 'null'], description: The profile its environment names. Null means its owner's default. }
+            credentialProfileId: { type: [string, 'null'], description: The profile its environment names. Null means its owner's default. Also null for a caller who is neither the profile's owner nor the organization's owner or an admin. }
             since: { type: string, format: date }
             usage:
               type: array
@@ -3135,7 +3605,31 @@ paths:
         The limits of the account's quota profile and what is used of them: active
         sandboxes, starts left in each sliding window and the machine types it may
         start.
+        The limits are those of the wallet a create would bill: the `teamId` or
+        `org` query parameter (`teamId` wins), else the `X-Bbraft-Org` header (and
+        the names an operator configures), else the organization an organization
+        key is bound to, else the active wallet (`PATCH /orgs/active`), else the
+        personal account. `teamId` and `teamRole` of the answer name an
+        organization wallet.
       operationId: limits
+      parameters:
+        - name: org
+          in: query
+          required: false
+          schema: { type: string }
+          description: >-
+            The wallet to read: an organization id (`team_...`), an organization
+            name of yours in any case, or `personal`.
+        - name: teamId
+          in: query
+          required: false
+          schema: { type: string }
+          description: Legacy alias of `org`. It wins over `org` and the header when both are set.
+        - name: X-Bbraft-Org
+          in: header
+          required: false
+          schema: { type: string }
+          description: Same as the `org` query parameter. The query wins when both are set.
       responses:
         '200':
           description: Current limits.
@@ -3143,6 +3637,118 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/LimitsResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+  /orgs:
+    get:
+      tags: [Organizations]
+      summary: List organizations
+      description: >-
+        The wallets this account can bill: the personal account first, then every
+        organization the account belongs to, each with its id and name. Either
+        spelling works wherever an organization is passed. `active` marks the wallet
+        a request that names none bills; change it with `PATCH /orgs/active`.
+        An organization key lists only its own organization. Needs account.read.
+      operationId: listOrganizations
+      responses:
+        '200':
+          description: The personal account and the organizations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgListResponse' }
+              examples:
+                orgs:
+                  value:
+                    ok: true
+                    type: org.list
+                    activeWalletChosen: true
+                    orgs:
+                      - id: 0199a000-0000-7000-8000-00000000a001
+                        name: alice
+                        type: personal
+                        role: owner
+                        memberCount: 1
+                        active: false
+                      - id: team_0199a000-0000-7000-8000-00000000b001
+                        name: acme
+                        type: org
+                        role: owner
+                        memberCount: 3
+                        active: true
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+  /orgs/{org}:
+    patch:
+      tags: [Organizations]
+      summary: Update organization settings
+      description: >-
+        The owner renames the organization with `name`; requests that name it by
+        its old name stop resolving, and its id does not change. Owners and admins
+        set whether new sandboxes of the organization start private or shared.
+        Needs account.admin; an organization key may not use it, nor a key limited
+        to some sandboxes or environments (403 api_key_sandbox_forbidden).
+      operationId: updateOrganization
+      parameters:
+        - name: org
+          in: path
+          required: true
+          schema: { type: string }
+          description: The organization's id (`team_...`) or name in any case.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrgUpdateRequest' }
+            examples:
+              rename:
+                value: { name: Acme Robotics }
+              private:
+                value: { newSandboxesPrivate: true }
+      responses:
+        '200':
+          description: The settings are saved. The answer holds each field the request changed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgUpdatedResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+  /orgs/active:
+    patch:
+      tags: [Organizations]
+      summary: Set the active organization
+      description: >-
+        Sets the wallet a request that names none bills, for this account on every
+        client. Pass an organization id or name you belong to, or `personal` (or
+        `null`) for your own account. `GET /limits` follows it. Sandboxes already
+        running keep the wallet they were created with. Needs account.admin; an
+        organization key may not use it, nor a key limited to some sandboxes or
+        environments (403 api_key_sandbox_forbidden).
+      operationId: setActiveOrganization
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ActiveOrgUpdateRequest' }
+            examples:
+              byName:
+                value: { org: acme }
+              personal:
+                value: { org: personal }
+      responses:
+        '200':
+          description: The wallet now active.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ActiveOrgResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /caller-address:
     get:
@@ -3173,7 +3779,9 @@ paths:
     get:
       tags: [Sandboxes]
       summary: List sandboxes
-      description: Supports limit, cursor, sort, state, name, namePrefix and label. Other query parameters are refused with 400 invalid_query.
+      description: >-
+        Supports limit, cursor, sort, state, name, namePrefix, label, include,
+        org and teamId. Other query parameters are refused with 400 invalid_query.
       operationId: sandboxes
       parameters:
         - $ref: '#/components/parameters/Limit'
@@ -3188,14 +3796,21 @@ paths:
           explode: true
           schema: { type: array, items: { type: string } }
           description: 'key=value, repeated to require several labels.'
+        - $ref: '#/components/parameters/IncludeSandboxes'
+        - $ref: '#/components/parameters/Org'
+        - $ref: '#/components/parameters/TeamId'
       responses:
         '200':
-          description: Sandboxes owned by the authenticated account.
+          description: >-
+            Sandboxes of the wallet, every member's in an organization. A limited
+            key sees only the sandboxes in its limits.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SandboxListResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
     post:
       tags: [Sandboxes]
@@ -3239,12 +3854,15 @@ paths:
       tags: [Sandboxes]
       summary: Get sandbox
       operationId: get
+      parameters:
+        - $ref: '#/components/parameters/IncludeSandbox'
       responses:
         '200':
           description: Sandbox details.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SandboxInfoResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalServerError' }
@@ -3298,7 +3916,12 @@ paths:
       description: >-
         A new or pending stop answers 202 with the canonical operation and its
         statusUrl; an already archived sandbox answers 200 with its last
-        completed stop. force escalates a pending stop.
+        completed stop. force escalates a pending stop. In an organization every
+        member may stop a sandbox, with two exceptions: a stop that deletes data
+        (`force`, any stop of a sandbox with snapshots off, or any stop while its
+        creator, still a member, has zero data retention on) is its creator's or the organization
+        owner's, else 403 owner_only; and a sandbox its creator made private is stopped by the creator, an owner or an admin, else 403
+        sandbox_private.
       operationId: stop
       requestBody:
         required: false
@@ -3429,6 +4052,63 @@ paths:
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/InternalServerError' }
         '503': { $ref: '#/components/responses/NoReadyMachine' }
+  /sandboxes/{sandboxId}/share:
+    parameters:
+      - $ref: '#/components/parameters/SandboxId'
+    post:
+      tags: [Lifecycle]
+      summary: Share a sandbox with the organization
+      description: >-
+        Lets every member of the organization use the sandbox. One that holds no
+        logins of its creator is shared at once. One that does loses its
+        environment and its variables for good, as with noEnv, and its next start
+        wipes the logins from its disk before anyone gets in; until then the
+        organization can only view it, and a running one answers restartRequired
+        true. Files stay. The sandbox's memory snapshot is erased. Commands run
+        while it was private stay readable to its creator alone. Only the creator
+        shares a sandbox (403 owner_only), and a personal one answers 400
+        not_org_sandbox. Sharing a shared sandbox changes nothing. The server
+        knows only the logins it delivered: when nothing is wiped, message warns
+        that the organization can read the ones typed in by hand.
+      operationId: share
+      responses:
+        '200':
+          description: The sandbox is shared.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShareResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+        '503': { $ref: '#/components/responses/SandboxBusy' }
+  /sandboxes/{sandboxId}/unshare:
+    parameters:
+      - $ref: '#/components/parameters/SandboxId'
+    post:
+      tags: [Lifecycle]
+      summary: Make an organization's sandbox private
+      description: >-
+        Makes the sandbox its creator's alone again, at once. The other members
+        still see it in their lists, and their SSH keys leave it; a session that
+        is already open lasts until it closes or the sandbox stops. The sandbox's
+        files and environment stay, and its memory snapshot is erased. Only the
+        creator makes a sandbox private (403 owner_only), and a personal one
+        answers 400 not_org_sandbox. Unsharing a private sandbox changes nothing.
+      operationId: unshare
+      responses:
+        '200':
+          description: The sandbox is private.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UnshareResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+        '503': { $ref: '#/components/responses/SandboxBusy' }
   /sandboxes/{sandboxId}/recover:
     parameters:
       - $ref: '#/components/parameters/SandboxId'
@@ -3450,6 +4130,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/RecoverResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
@@ -4232,6 +4913,40 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
         '502': { $ref: '#/components/responses/BadGateway' }
+  /sandboxes/{sandboxId}/artifacts:
+    parameters:
+      - $ref: '#/components/parameters/SandboxId'
+    get:
+      tags: [Files]
+      summary: Download a file as raw bytes
+      description: >-
+        Streams one file of up to 50 MiB, under /home/user or /tmp, from a
+        running sandbox. A relative path is taken from /home/user. A starting
+        sandbox is waited for up to 60 seconds. For a larger file use
+        `POST /sandboxes/{sandboxId}/files/download-url`. Needs `file.read`.
+      operationId: artifact
+      parameters:
+        - name: path
+          in: query
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The file's bytes.
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '413':
+          description: 'file_too_large: the file is over 50 MiB; use a signed URL.'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+        '502': { $ref: '#/components/responses/BadGateway' }
   /sandboxes/{sandboxId}/files/download-url:
     post:
       tags: [Files]
@@ -4268,14 +4983,18 @@ paths:
       parameters:
         - { name: name, in: query, schema: { type: string } }
         - { name: namePrefix, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Org'
+        - $ref: '#/components/parameters/TeamId'
       responses:
         '200':
-          description: Named snapshots owned by the authenticated account.
+          description: Named snapshots you saved in the wallet.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/NamedSnapshotListResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
     post:
       tags: ['Saved snapshots']
@@ -4349,18 +5068,28 @@ paths:
       parameters:
         - { name: name, in: query, schema: { type: string } }
         - { name: namePrefix, in: query, schema: { type: string } }
+        - $ref: '#/components/parameters/Org'
+        - $ref: '#/components/parameters/TeamId'
       responses:
         '200':
-          description: Saved snapshots owned by the authenticated account.
+          description: >-
+            Saved snapshots you saved in the wallet: another member's are not
+            shown. A limited key sees only those of the sandboxes in its limits.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SavedSnapshotListResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
     post:
       tags: ['Saved snapshots']
       summary: Save a saved snapshot
+      description: >-
+        Saves a sandbox you created, in the sandbox's wallet. Saving under a name
+        of yours replaces that snapshot. A name another member of the
+        organization holds answers 409 name_taken.
       operationId: saveSavedSnapshot
       requestBody:
         required: true
@@ -4474,14 +5203,18 @@ paths:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Sort'
+        - $ref: '#/components/parameters/Org'
+        - $ref: '#/components/parameters/TeamId'
       responses:
         '200':
-          description: Completed snapshot generations owned by the authenticated account.
+          description: Completed snapshot generations of the sandboxes you created in the wallet.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/SnapshotListResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
   /snapshots/{snapshotId}:
     parameters:
       - name: snapshotId
@@ -4514,6 +5247,146 @@ paths:
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
         '503': { $ref: '#/components/responses/SandboxBusy' }
+  /snapshots/{snapshotId}/tree:
+    parameters:
+      - $ref: '#/components/parameters/SnapshotId'
+    get:
+      tags: [Snapshots]
+      summary: List the files of a snapshot
+      description: >-
+        A flat list of the files, symlinks and folders a snapshot holds, with
+        sizes. The sandbox may be stopped and is never contacted. Files that are
+        unchanged from the base image are left out, and so is a folder that
+        holds nothing else. At most 100,000 entries, then `truncated`. An
+        unknown, foreign or deleted snapshot answers `404`. Needs
+        `snapshot.read`.
+      operationId: getSnapshotTree
+      responses:
+        '200':
+          description: The snapshot's entries, or treeAvailable false with a reason.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotTreeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/TooManySnapshotReads' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/SnapshotReaderBusy' }
+  /snapshots/{snapshotId}/files:
+    parameters:
+      - $ref: '#/components/parameters/SnapshotId'
+    get:
+      tags: [Snapshots]
+      summary: Download a file or folder of a snapshot
+      description: >-
+        Streams one file's bytes, or a folder as a tar archive. The sandbox may
+        be stopped and is never contacted. A relative path is taken from
+        /home/user, an absolute one from the root of the disk; an empty path or
+        `/` is the whole snapshot. A folder's archive holds what the tree lists
+        under it, with symlinks as symlinks; files unchanged from the base image
+        are left out and counted in X-Snapshot-Skipped-Base-Image-Files. For a
+        file, a single `Range: bytes=` answers 206; any other Range is ignored.
+        An answer that breaks off is cut (short of its Content-Length, or without
+        the end of its chunked body): read a file on with Range, ask for a folder
+        again. Needs `snapshot.read`.
+      operationId: getSnapshotFile
+      parameters:
+        - name: path
+          in: query
+          required: false
+          schema: { type: string }
+          description: File or folder in the snapshot. Empty for the whole snapshot.
+        - name: Range
+          in: header
+          required: false
+          schema: { type: string, examples: ['bytes=0-1048575'] }
+      responses:
+        '200':
+          description: The file's bytes, or the folder as a tar archive.
+          headers:
+            X-Snapshot-Entry-Kind: { schema: { type: string, enum: [file, dir] } }
+            X-Snapshot-File-Count: { description: Folder only., schema: { type: integer } }
+            X-Snapshot-Total-Size-Bytes: { description: Folder only., schema: { type: integer } }
+            X-Snapshot-Skipped-Base-Image-Files: { description: Folder only., schema: { type: integer } }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+            application/x-tar:
+              schema: { type: string, format: binary }
+        '206':
+          description: The part of the file that Range asked for.
+          headers:
+            Content-Range: { schema: { type: string } }
+            X-Snapshot-Entry-Kind: { schema: { type: string, enum: [file] } }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            base_image_file: the file is unchanged from the base image, which a
+            snapshot does not hold. is_symlink: the path is a symlink or goes
+            through one; ask for its target. snapshot_unreadable: no node of
+            this server can read the snapshot (error.details.reason, as the
+            tree's reason).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '413':
+          description: >-
+            file_too_large: the folder holds more than 20 GiB
+            (error.details.maxBytes and sizeBytes). Ask for its parts. A single
+            file has no limit.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '416':
+          description: 'range_not_satisfiable: the range starts past the end of the file.'
+          headers:
+            Content-Range: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429': { $ref: '#/components/responses/TooManySnapshotReads' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+        '502': { $ref: '#/components/responses/BadGateway' }
+        '503': { $ref: '#/components/responses/SnapshotReaderBusy' }
+  /snapshots/{snapshotId}/download:
+    parameters:
+      - $ref: '#/components/parameters/SnapshotId'
+    get:
+      tags: [Snapshots]
+      summary: Get signed URLs for a snapshot's data
+      description: >-
+        Signed, time-limited URLs for every stored chunk of the snapshot, and for
+        its manifest. The chunks are 4 MiB blocks of the disk, not archives, and
+        the disk also needs the base image it was taken over: `reconstruct` says
+        how they fit. To get files, use `GET /snapshots/{snapshotId}/files`. The
+        URLs point at the server's object store, which you must be able to reach.
+        Needs `snapshot.read`.
+      operationId: getSnapshotDownload
+      responses:
+        '200':
+          description: Signed URLs of the snapshot's chunks and manifest.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SnapshotDownloadResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: >-
+            download_unavailable: the server has no object store, one that cannot
+            sign URLs, or snapshot download is turned off. Read the files instead.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429': { $ref: '#/components/responses/TooManySnapshotReads' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
   /sandboxes/{sandboxId}/snapshots:
     parameters:
       - $ref: '#/components/parameters/SandboxId'
@@ -4748,9 +5621,12 @@ paths:
       description: |
         For each harness its prompts in the last 30 days, the sandboxes it ran
         in, when it was last used, and the prompts running now, over the
-        sandboxes `GET /sandboxes` lists. Steers and internal continuations do
-        not count.
+        sandboxes `GET /sandboxes` lists that you created. Steers and internal
+        continuations do not count.
       operationId: agentActivity
+      parameters:
+        - $ref: '#/components/parameters/Org'
+        - $ref: '#/components/parameters/TeamId'
       responses:
         '200':
           description: Agent activity.
@@ -4759,6 +5635,8 @@ paths:
               schema: { $ref: '#/components/schemas/AgentActivityResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /sandboxes/{sandboxId}/conversations:
     parameters:
@@ -4766,7 +5644,10 @@ paths:
     get:
       tags: [Agents]
       summary: List conversations
-      description: Every conversation of the sandbox, most recently prompted first.
+      description: >-
+        Every conversation of the sandbox, most recently prompted first. Only the
+        sandbox's creator reads them; any other member of its organization gets
+        404.
       operationId: conversations
       responses:
         '200':
@@ -4869,7 +5750,11 @@ paths:
         `base` (the default, every pass flag on, `safeForThirdParties` off). The
         answer is written one environment at a time; a failure after it began
         closes the connection instead of ending the list. `Cache-Control: no-store`.
+        Of an organization, a member sees those its access list lets them use,
+        their secret contents empty.
       operationId: environments
+      parameters:
+        - $ref: '#/components/parameters/EnvironmentOrg'
       responses:
         '200':
           description: The account's environments.
@@ -4877,6 +5762,8 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SandboxEnvironmentListResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
     post:
       tags: [Environments]
@@ -4884,8 +5771,11 @@ paths:
       description: >-
         Creates a named environment at version 1 with every pass flag on and
         `safeForThirdParties` off, and returns the full list (200, not 201).
-        A name another environment has is a 409 `conflict`.
+        A name another environment has is a 409 `conflict`. In an organization
+        only its owner and admins may (403 `forbidden`).
       operationId: createEnvironment
+      parameters:
+        - $ref: '#/components/parameters/EnvironmentOrg'
       requestBody:
         required: true
         content:
@@ -4899,6 +5789,7 @@ paths:
               schema: { $ref: '#/components/schemas/SandboxEnvironmentListResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /environments/{environmentId}:
@@ -4907,6 +5798,7 @@ paths:
         in: path
         required: true
         schema: { type: string, format: uuid }
+      - $ref: '#/components/parameters/EnvironmentOrg'
     put:
       tags: [Environments]
       summary: Update an environment
@@ -4927,7 +5819,9 @@ paths:
               schema: { $ref: '#/components/schemas/SandboxEnvironmentResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
     delete:
       tags: [Environments]
@@ -4943,6 +5837,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/SandboxEnvironmentResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
@@ -4952,6 +5847,7 @@ paths:
         in: path
         required: true
         schema: { type: string, format: uuid }
+      - $ref: '#/components/parameters/EnvironmentOrg'
     post:
       tags: [Environments]
       summary: Upgrade sandboxes to an environment's latest version
@@ -4966,7 +5862,10 @@ paths:
         sandboxes move at once and apply the new version when they next resume.
         Sandboxes with `noEnv`, on another environment, or already on the latest
         version are not selected and not counted. The request waits for the running
-        ones, at most about two minutes; repeating it is safe.
+        ones, at most about two minutes; repeating it is safe. In an organization
+        anyone who may use the environment may call it, and it moves the sandboxes
+        they created. A sandbox whose creator may no longer use the environment is
+        skipped and keeps its old values until it is stopped.
       operationId: upgradeEnvironment
       requestBody:
         required: false
@@ -4981,7 +5880,9 @@ paths:
               schema: { $ref: '#/components/schemas/UpgradeSandboxEnvironmentResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
         '503': { $ref: '#/components/responses/SandboxBusy' }
   /environments/{environmentId}/vars/{key}:
@@ -4990,6 +5891,7 @@ paths:
         in: path
         required: true
         schema: { type: string, format: uuid }
+      - $ref: '#/components/parameters/EnvironmentOrg'
       - name: key
         in: path
         required: true
@@ -5016,7 +5918,9 @@ paths:
               schema: { $ref: '#/components/schemas/EnvironmentItemChangeResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
     delete:
       tags: [Environments]
@@ -5030,7 +5934,9 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/EnvironmentItemChangeResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /environments/{environmentId}/secret-files:
     parameters:
@@ -5038,6 +5944,7 @@ paths:
         in: path
         required: true
         schema: { type: string, format: uuid }
+      - $ref: '#/components/parameters/EnvironmentOrg'
     put:
       tags: [Environments]
       summary: Write one secret file
@@ -5063,7 +5970,9 @@ paths:
               schema: { $ref: '#/components/schemas/EnvironmentItemChangeResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
     delete:
       tags: [Environments]
@@ -5083,9 +5992,13 @@ paths:
               schema: { $ref: '#/components/schemas/EnvironmentItemChangeResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /environments/{environmentId}/repos:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentOrg'
     post:
       tags: [Environments]
       summary: Select a repository
@@ -5112,9 +6025,13 @@ paths:
               schema: { $ref: '#/components/schemas/EnvironmentItemChangeResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /environments/{environmentId}/repos/{repositoryId}:
+    parameters:
+      - $ref: '#/components/parameters/EnvironmentOrg'
     delete:
       tags: [Environments]
       summary: Remove a repository from an environment
@@ -5137,7 +6054,9 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/EnvironmentItemChangeResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /telemetry:
     get:
@@ -5207,8 +6126,9 @@ paths:
       description: >-
         Returns the account's zero-data-retention policy and its snapshots-off and
         monitoring-off settings. With zero data retention on, a sandbox that stops is deleted
-        (the stop's status then answers 404). Answers are never cached. A call from inside a
-        sandbox is refused.
+        (the stop's status then answers 404). The settings cover the sandboxes the person
+        creates, in their own wallet and in an organization's while they are a member of it.
+        Answers are never cached. A call from inside a sandbox is refused.
       operationId: getDataRetention
       responses:
         '200':
@@ -5225,8 +6145,9 @@ paths:
       description: >-
         Changes one setting. Enabling zero data retention needs the exact confirmation phrase
         `delete archived sandbox data` (a wrong or missing phrase answers 409 `conflict`) and
-        queues the deletion of every archived sandbox and saved snapshot of the account.
-        Disabling affects future stops only and cannot cancel deletion operations already
+        queues the deletion of every archived sandbox the person created and every snapshot
+        they saved, in their own wallet and in the organizations they are a member of now.
+        What they made in an organization they have left stays the organization's. Disabling affects future stops only and cannot cancel deletion operations already
         accepted. Any API key of the account may change it; a call from inside a sandbox is
         refused.
       operationId: updateDataRetention
@@ -5501,8 +6422,8 @@ paths:
         - name: include
           in: query
           description: >-
-            Comma-separated. `running` adds a `running` count to each key and `cost` a `cost` object. Both are
-            accepted now and answer zero until usage periods exist. Any other value is 400 `invalid_query`.
+            Comma-separated. `running` adds a `running` count to each key and `cost` a `cost` object. Any other value
+            is 400 `invalid_query`.
           schema: { type: string, examples: ['running,cost'] }
       responses:
         '200':
@@ -5693,7 +6614,8 @@ paths:
         model. Without `profile`, the usage charged to the account's wallet,
         sandboxes that were deleted included (one entry with a null `sandboxId`).
         With `profile`, the requests made with that profile's credentials; an
-        unknown profile is a 404 `credential_profile_not_found`. Usage is kept for
+        unknown profile is a 404 `credential_profile_not_found`. A key limited to
+        sandboxes or environments counts only those sandboxes. Usage is kept for
         365 days. Needs `account.read`.
       operationId: getAiUsage
       parameters:
@@ -5713,6 +6635,38 @@ paths:
               schema: { $ref: '#/components/schemas/AccountAiUsageResponse' }
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '500': { $ref: '#/components/responses/InternalServerError' }
+  /sandboxes/{sandboxId}/usage:
+    parameters:
+      - $ref: '#/components/parameters/SandboxId'
+    get:
+      tags: [Sandboxes]
+      summary: Get sandbox usage
+      description: >-
+        Machine time one sandbox used inside a window, running or stopped. Needs `sandbox.read`.
+        A closed stretch of machine time is kept for a limited time, 365 days by default. A since (given
+        or defaulted) older than that is raised to the oldest kept moment, and the since of the answer says
+        so; a window that ends before it answers 0 seconds with since equal to until.
+      operationId: usage
+      parameters:
+        - name: since
+          in: query
+          schema: { type: string }
+          description: 'ISO 8601 or Unix epoch seconds. Default: the sandbox''s creation.'
+        - name: until
+          in: query
+          schema: { type: string }
+          description: 'ISO 8601 or Unix epoch seconds. Default and at most: now.'
+      responses:
+        '200':
+          description: The usage.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SandboxUsageResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalServerError' }
   /sandboxes/{sandboxId}/ai-usage:

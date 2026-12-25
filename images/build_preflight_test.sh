@@ -123,10 +123,69 @@ else
 	fail "preflight created output/cache before failing"
 fi
 
+# 2b. python3 is a version manager's shim: a link to the manager's binary. The
+# manager is not an interpreter, so the message must say that and name the knob,
+# not send people to install python3-pefile.
+reset_sentinels
+mkdir -p "$tmp/shims" "$tmp/manager"
+printf '#!/bin/sh\nexit 1\n' >"$tmp/manager/mise"
+chmod 0755 "$tmp/manager/mise"
+ln -s "$tmp/manager/mise" "$tmp/shims/python3"
+if PATH="$tmp/shims:$PATH" MKOSI_INTERPRETER='' BBRAFT_IMAGE_OUT="$tmp/out-s" BBRAFT_IMAGE_CACHE="$tmp/cache-s" \
+	"$script_dir/build.sh" >"$tmp/build.log" 2>&1; then
+	fail "build.sh accepted a version manager's shim as Python"
+else
+	pass "build.sh rejects a version manager's shim as Python"
+fi
+if grep -q 'is a shim' "$tmp/build.log" && grep -q 'MKOSI_INTERPRETER=/usr/bin/python3' "$tmp/build.log"; then
+	pass "the shim failure names the shim and MKOSI_INTERPRETER"
+else
+	fail "the shim failure is not explained: $(cat "$tmp/build.log")"
+fi
+if grep -q 'python3-pefile' "$tmp/build.log"; then
+	fail "the shim failure sends people to install python3-pefile"
+else
+	pass "the shim failure does not blame python3-pefile"
+fi
+
 if grep -q 'preserve-env=.*MKOSI_INTERPRETER' "$script_dir/build.sh"; then
 	pass "validated MKOSI_INTERPRETER is preserved across sudo"
 else
 	fail "MKOSI_INTERPRETER is not preserved across sudo"
+fi
+
+# 2c. The guest agent in the image reports a version: build.sh reads it before
+# sudo, keeps it across sudo and links it in. A value that could end the linker
+# flag is refused.
+sed -n '/^# BEGIN GUEST VERSION$/,/^# END GUEST VERSION$/p' "$script_dir/build.sh" >"$tmp/version-block"
+guest_version() { # <BBRAFT_BUILD_VERSION or empty> <repo root>
+	BBRAFT_BUILD_VERSION=$1 bash -c 'set -euo pipefail
+die() { printf "%s\n" "$*" >&2; exit 1; }
+repo_root=$1
+. "$2"
+printf "%s\n" "$BBRAFT_BUILD_VERSION"' _ "$2" "$tmp/version-block" 2>/dev/null
+}
+if [ -s "$tmp/version-block" ] && [ "$(guest_version v1.2.3-4-gabc "$tmp")" = v1.2.3-4-gabc ]; then
+	pass "a given BBRAFT_BUILD_VERSION is used"
+else
+	fail "BBRAFT_BUILD_VERSION is not used"
+fi
+mkdir -p "$tmp/norepo"
+if [ "$(GIT_CEILING_DIRECTORIES=$tmp guest_version '' "$tmp/norepo")" = dev ]; then
+	pass "a tree without git builds version dev"
+else
+	fail "a tree without git does not build version dev"
+fi
+if guest_version 'v1 -X other=1' "$tmp" >/dev/null; then
+	fail "a version with spaces was accepted"
+else
+	pass "a version with spaces is refused"
+fi
+if grep -q 'preserve-env=.*BBRAFT_BUILD_VERSION' "$script_dir/build.sh" &&
+	grep -q 'version\.Version=\$BBRAFT_BUILD_VERSION' "$script_dir/build.sh"; then
+	pass "the version is preserved across sudo and linked into the guest agent"
+else
+	fail "the guest agent is built without its version"
 fi
 
 # 3. Failing-before: remove the marked preflight block. The same fake sudo is

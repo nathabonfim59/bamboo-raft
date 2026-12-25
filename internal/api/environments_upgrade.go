@@ -1,7 +1,7 @@
 package api
 
 // POST /api/v1/environments/{environmentId}/upgrade: moves the caller's sandboxes
-// of this environment to its latest version. The running ones get it at once, the
+// of this environment (in an org, those they made) to its latest version. The running ones get it at once, the
 // stopped ones when they next resume. The answer has numbers only (what became of
 // one sandbox is an event of it) and takes up to about two minutes: the request
 // waits for the jobs that put the new version in force (internal/envupgrade).
@@ -113,9 +113,12 @@ func (h *EnvironmentHandlers) upgrade(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithoutCancel(r.Context())
 	// The record of the change is written when the work is accepted: it exists
 	// whatever becomes of the wait.
-	res, err := h.upgrader.Run(ctx, db.UpgradeRequest{
-		Owner: owner, Environment: id, AgentIDs: agentIDs, AgentIDsGiven: given,
-	}, func(acc db.UpgradeAccepted) {
+	req := db.UpgradeRequest{Owner: owner, Environment: id, AgentIDs: agentIDs, AgentIDsGiven: given}
+	// In an org, whatever their role, a caller upgrades their own sandboxes.
+	if user := requestEnvUser(r); user != nil {
+		req.CreatedBy = user.person
+	}
+	res, err := h.upgrader.Run(ctx, req, func(acc db.UpgradeAccepted) {
 		h.audit(ctx, owner, id, acc.Target.Number, "environment.upgrade", "")
 	})
 	switch {

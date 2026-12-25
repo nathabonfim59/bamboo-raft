@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
+	"net/url"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
 	"github.com/nathabonfim59/bamboo-raft/internal/authz"
@@ -53,6 +54,11 @@ type LimitsResponse struct {
 	// MaxSnapshots is the most saved snapshots the account may keep; null
 	// when it is not capped.
 	MaxSnapshots *int `json:"maxSnapshots"`
+	// TeamID is the wire id of the org whose limits these are; absent for the
+	// personal wallet.
+	TeamID string `json:"teamId,omitzero"`
+	// TeamRole is the caller's role in that org; present with TeamID.
+	TeamRole string `json:"teamRole,omitzero"`
 }
 
 // CurrentLimits are the limits that apply to the account.
@@ -159,6 +165,8 @@ func NewLimitsResponse(usage quota.Usage) LimitsResponse {
 // LimitsOptions configures [NewLimits].
 type LimitsOptions struct {
 	Store QuotaReader
+	// Wallets picks the wallet a request reads the limits of. Required.
+	Wallets *WalletResolver
 	// Logger receives failures; nil discards them.
 	Logger *slog.Logger
 }
@@ -166,8 +174,9 @@ type LimitsOptions struct {
 // Limits serves the account's limits and describes them on the routes that
 // start sandboxes.
 type Limits struct {
-	store  QuotaReader
-	logger *slog.Logger
+	store   QuotaReader
+	wallets *WalletResolver
+	logger  *slog.Logger
 }
 
 // NewLimits returns the limits handlers.
@@ -175,11 +184,14 @@ func NewLimits(options LimitsOptions) (*Limits, error) {
 	if options.Store == nil {
 		return nil, errors.New("api: limits handlers need a store")
 	}
+	if options.Wallets == nil {
+		return nil, errors.New("api: limits handlers need a wallet resolver")
+	}
 	logger := options.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	return &Limits{store: options.Store, logger: logger}, nil
+	return &Limits{store: options.Store, wallets: options.Wallets, logger: logger}, nil
 }
 
 // RegisterLimits adds GET /api/v1/limits to mux.
@@ -187,14 +199,23 @@ func RegisterLimits(mux authz.Mux, l *Limits) {
 	mux.HandleFunc("GET "+PathLimits, l.get)
 }
 
-// get serves GET /api/v1/limits.
+// get serves GET /api/v1/limits: the limits of the wallet a create would bill.
+// The wallet is the org or teamId query parameter (teamId wins), else the org
+// header, else the key's org, else the active wallet, else personal.
 func (l *Limits) get(w http.ResponseWriter, r *http.Request) {
-	owner, apiErr := coreOwner(r)
+	values, apiErr := coreParseQuery(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	usage, err := l.store.QuotaUsage(r.Context(), owner)
+	wallet, apiErr := l.wallets.Resolve(r, WalletNames{
+		QueryOrg: queryValue(values, "org"), QueryTeamID: queryValue(values, "teamId"),
+	})
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	usage, err := l.store.QuotaUsage(r.Context(), wallet.ID)
 	if err != nil {
 		if r.Context().Err() != nil {
 			return
@@ -203,5 +224,17 @@ func (l *Limits) get(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, coreInternal())
 		return
 	}
-	apierr.Write(w, http.StatusOK, TypeLimitsInfo, NewLimitsResponse(usage))
+	response := NewLimitsResponse(usage)
+	if wallet.Org != nil {
+		response.TeamID, response.TeamRole = wallet.TeamID(), string(wallet.Org.Role)
+	}
+	apierr.Write(w, http.StatusOK, TypeLimitsInfo, response)
+}
+
+// queryValue is the first value of a query parameter, nil when it is absent.
+func queryValue(values url.Values, name string) *string {
+	if v, ok := values[name]; ok && len(v) > 0 {
+		return &v[0]
+	}
+	return nil
 }

@@ -246,7 +246,7 @@ func (s *scriptStore) NodeHasFeature(ctx context.Context, _, _ string) (bool, er
 	return false, nil
 }
 
-func (s *scriptStore) RepositoriesPresent(_ context.Context, _ uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]db.Repository, error) {
+func (s *scriptStore) SandboxRepositories(_ context.Context, _ uuid.UUID, _ string, ids []uuid.UUID) (map[uuid.UUID]db.Repository, error) {
 	out := map[uuid.UUID]db.Repository{}
 	s.mu.Lock()
 	defer s.mu.Unlock()

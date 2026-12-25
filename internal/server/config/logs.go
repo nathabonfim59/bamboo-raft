@@ -26,6 +26,13 @@ const (
 	// deleted from the server's events.
 	DefaultLogsAgentResultRetentionDays = 7
 
+	// DefaultLogsUsageRetentionDays is how long a closed usage period (a stretch
+	// of a sandbox's machine time) is kept.
+	DefaultLogsUsageRetentionDays = 365
+	// MinLogsUsageRetentionDays is the shortest accepted: a month's figures are
+	// read from these periods.
+	MinLogsUsageRetentionDays = 31
+
 	// logsMaxMiB bounds the MiB flags so that their value in bytes fits an
 	// int64 with room to spare (one PiB).
 	logsMaxMiB = 1 << 30
@@ -40,7 +47,7 @@ const (
 const LogsNoLimit = -1
 
 // Logs holds the settings of the logs role: the output collector, its spool
-// and the retention of command records.
+// and the retention of command records, agent results and usage periods.
 type Logs struct {
 	// HourlyBudgetMiB is the most encoded output one account may store per hour
 	// (-logs.hourly-budget-mib, env BBRAFT_LOGS_HOURLY_BUDGET_MIB). 0 is the
@@ -60,6 +67,9 @@ type Logs struct {
 	// event before its tool results over 1 KB are replaced
 	// (-logs.agent-result-retention-days).
 	AgentResultRetentionDays int
+	// UsageRetentionDays is how long a closed usage period is kept
+	// (-logs.usage-retention-days).
+	UsageRetentionDays int
 }
 
 // logsFlags registers the -logs.* flags through Load's helpers and returns the
@@ -70,6 +80,7 @@ func logsFlags(num func(name string, def int) *int) func() Logs {
 	days := num("logs.command-retention-days", DefaultLogsCommandRetentionDays)
 	hours := num("logs.process-retention-hours", DefaultLogsProcessRetentionHours)
 	agentDays := num("logs.agent-result-retention-days", DefaultLogsAgentResultRetentionDays)
+	usageDays := num("logs.usage-retention-days", DefaultLogsUsageRetentionDays)
 	return func() Logs {
 		return Logs{
 			HourlyBudgetMiB:       *budget,
@@ -78,6 +89,7 @@ func logsFlags(num func(name string, def int) *int) func() Logs {
 			ProcessRetentionHours: *hours,
 
 			AgentResultRetentionDays: *agentDays,
+			UsageRetentionDays:       *usageDays,
 		}
 	}
 }
@@ -108,6 +120,12 @@ func (l Logs) validate() error {
 	}
 	if l.AgentResultRetentionDays > logsMaxRetentionDays {
 		return errors.New("config: logs.agent-result-retention-days is too large")
+	}
+	if l.UsageRetentionDays < MinLogsUsageRetentionDays {
+		return fmt.Errorf("config: logs.usage-retention-days must be at least %d", MinLogsUsageRetentionDays)
+	}
+	if l.UsageRetentionDays > logsMaxRetentionDays {
+		return errors.New("config: logs.usage-retention-days is too large")
 	}
 	return nil
 }

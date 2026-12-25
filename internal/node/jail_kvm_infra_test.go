@@ -31,6 +31,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/nathabonfim59/bamboo-raft/internal/node/storage"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodelink"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
@@ -322,7 +323,11 @@ func (a *jailKVMAttempt) stage(t *testing.T) {
 	if err != nil || json.Unmarshal(raw, &m) != nil {
 		t.Fatalf("image manifest: %v", err)
 	}
-	for _, name := range []string{"kernel", "initrd", "root.qcow2", "packages.json", "manifest.json"} {
+	names := []string{"kernel", "initrd", "root.qcow2", "packages.json", "manifest.json"}
+	if _, ok := m.Artifacts[storage.InspectorArtifact]; ok {
+		names = append(names, storage.InspectorArtifact)
+	}
+	for _, name := range names {
 		sum := jailKVMCopyExcl(t, filepath.Join(a.env.imageDir, name), filepath.Join(version, name), 0o444)
 		if want, ok := m.Artifacts[name]; ok && sum != want.SHA256 {
 			t.Fatalf("staged image %s sha256 %s, manifest %s", name, sum, want.SHA256)

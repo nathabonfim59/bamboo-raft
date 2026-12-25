@@ -81,6 +81,12 @@ func memhelperIsHardenFailure(t *testing.T, err error) bool {
 	return ok && he.Code == CodeHarden
 }
 
+// memhelperCanLock applies the node's own capability rule to this process.
+func memhelperCanLock() bool {
+	raw, err := os.ReadFile("/proc/self/status")
+	return err == nil && HelperCanLock(string(raw))
+}
+
 // memhelperSkipUnprivileged skips when the helper of step could not harden
 // and this process can't give it CAP_IPC_LOCK: without the capability
 // mlockall weighs the helper's whole address space against RLIMIT_MEMLOCK,
@@ -93,8 +99,7 @@ func memhelperSkipUnprivileged(t *testing.T, step string, err error) {
 	if !memhelperIsHardenFailure(t, err) {
 		return
 	}
-	raw, rerr := os.ReadFile("/proc/self/status")
-	if rerr == nil && HelperCanLock(string(raw)) {
+	if memhelperCanLock() {
 		return
 	}
 	t.Skipf("the %s helper could not harden without CAP_IPC_LOCK (%v); %s", step, err, memhelperPrivilegedNote)
@@ -187,8 +192,13 @@ func TestRunEmptyEnvironmentAndArgs(t *testing.T) {
 
 // TestRunHardenOrRoundTrip runs keygen, save and load through real helpers.
 // Unprivileged, mlockall fails: the helper must refuse with exactly
-// CodeHarden and do nothing.
+// CodeHarden and do nothing. A race build without CAP_IPC_LOCK skips instead:
+// after mlockall(MCL_FUTURE), the race runtime's own mappings can exceed
+// RLIMIT_MEMLOCK. The full check's non-race pass keeps that round-trip coverage.
 func TestRunHardenOrRoundTrip(t *testing.T) {
+	if memhelperRaceEnabled && !memhelperCanLock() {
+		t.Skip("without CAP_IPC_LOCK, race-runtime mappings after mlockall(MCL_FUTURE) can exceed RLIMIT_MEMLOCK; the non-race memhelper run covers this round trip")
+	}
 	dir := t.TempDir()
 	res, err := Run(t.Context(), Spec{Executable: memhelperChildExe(t), Mode: ModeKeygen, DataDir: dir})
 	if err != nil {
@@ -314,6 +324,81 @@ func TestRunChildDiesMidStream(t *testing.T) {
 	}
 	if ctx.Err() != nil {
 		t.Fatal("Run waited until the timeout")
+	}
+}
+
+// TestRunNoStatusReportsFatalStderr: a helper that dies without a status
+// reports one runtime or sanitizer fatal line, never any other stderr. The
+// flood case also proves that draining and discarding stderr cannot block the
+// child or make Run wait for its timeout.
+func TestRunNoStatusReportsFatalStderr(t *testing.T) {
+	const secret = "key-like-bytes=00112233445566778899aabbccddeeff"
+	long := "fatal error: " + strings.Repeat("x", 180) + "\t" + strings.Repeat("y", 40)
+	tests := []struct {
+		name  string
+		line  string
+		after string
+		flood bool
+		want  string
+		not   []string
+	}{
+		{name: "Go fatal", line: "fatal error: concurrent map writes", want: "fatal error: concurrent map writes"},
+		{name: "Go runtime", line: "runtime: out of memory", want: "runtime: out of memory"},
+		{name: "runtime panic", line: "panic: runtime error: index out of range [3] with length 1", want: "panic: runtime error: index out of range [3] with length 1"},
+		{name: "ThreadSanitizer", line: "==2120==ERROR: ThreadSanitizer failed to allocate 0x1ff000 bytes", want: "==2120==ERROR: ThreadSanitizer failed to allocate 0x1ff000 bytes"},
+		{name: "panic value is not reported", line: "panic: " + secret},
+		{name: "ordinary stderr is not reported", line: "helper diagnostic: request refused"},
+		{name: "sanitizer warning is not reported", line: "==2120==WARNING: ThreadSanitizer: data race"},
+		{name: "only the first fatal line", line: "fatal error: first failure", after: "fatal error: " + secret, want: "fatal error: first failure"},
+		{
+			name: "bounded printable ASCII",
+			line: long,
+			want: "fatal error: " + strings.Repeat("x", 180) + "?" + strings.Repeat("y", 6),
+			not:  []string{strings.Repeat("y", 7)},
+		},
+		{name: "output past the cap is discarded", line: "==99==ERROR: AddressSanitizer: heap-use-after-free", flood: true, want: "==99==ERROR: AddressSanitizer: heap-use-after-free"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := fmt.Sprintf("printf '%%s\\n' '%s' >&2\n", tt.line)
+			if tt.after != "" {
+				body += fmt.Sprintf("printf '%%s\\n' '%s' >&2\n", tt.after)
+			}
+			if tt.flood {
+				body += "i=0\nwhile [ \"$i\" -lt 2000 ]; do\nprintf '%s\\n' 'ordinary diagnostic output that must be discarded' >&2\ni=$((i+1))\ndone\n"
+			}
+			body += fmt.Sprintf("printf '%%s\\n' '%s' >&2\nexit 2", secret)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			_, err := Run(ctx, Spec{Mode: ModeKeygen, Executable: memhelperScript(t, body), DataDir: t.TempDir()})
+			if ctx.Err() != nil {
+				t.Fatalf("Run waited for the timeout while draining stderr: %v", err)
+			}
+			he, ok := errors.AsType[*HelperError](err)
+			if !ok || he.Code != CodeInternal {
+				t.Fatalf("Run: %v, want an internal HelperError", err)
+			}
+			if !strings.Contains(he.Message, "exit status 2") {
+				t.Errorf("the exit cause is missing: %q", he.Message)
+			}
+			if tt.want == "" {
+				if strings.Contains(he.Message, tt.line) {
+					t.Errorf("a non-fatal stderr line was reported: %q", he.Message)
+				}
+			} else if !strings.Contains(he.Message, tt.want) {
+				t.Errorf("the fatal line is missing: %q; want it to contain %q", he.Message, tt.want)
+			}
+			for _, unwanted := range append(tt.not, secret, "ordinary diagnostic output") {
+				if strings.Contains(he.Message, unwanted) {
+					t.Errorf("stderr that must be discarded was reported (%q): %q", unwanted, he.Message)
+				}
+			}
+			for i := range len(he.Message) {
+				if he.Message[i] < 0x20 || he.Message[i] > 0x7e {
+					t.Fatalf("the error holds a non-printable-ASCII byte at %d: %q", i, he.Message)
+				}
+			}
+		})
 	}
 }
 

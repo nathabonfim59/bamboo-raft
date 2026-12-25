@@ -75,6 +75,8 @@ type ResumeRequest struct {
 	FailFast bool
 	// Environment re-pins the sandbox; its zero value keeps what it has.
 	Environment db.EnvironmentChoice
+	// Person is who asks: a member of the organization that is Owner, or Owner.
+	Person uuid.UUID
 }
 
 // ResumeResult is one accepted resume. Superseded is set when the resume

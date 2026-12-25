@@ -82,6 +82,7 @@ Default listeners are the accepted Phase 0.5 values:
 | `-lifecycle.data-retention-seconds` | `1209600` (fourteen days; `0` never expires) |
 | `-lifecycle.disk-low-percent` | `10` (`0` disables, else `1`-`90`) |
 | `-lifecycle.rebalance` (`bbraft_server_lifecycle_rebalance`) | `false`: rendered only when `true` (opt in; needs an object store) |
+| `-api.snapshot-download` (`bbraft_server_api_snapshot_download`) | `false`: rendered only when `true` (opt in; shows tenants the object store's endpoint, bucket, access key id and object keys) |
 | `-auth.key-prefix` | `bmb_` |
 
 Credential flags point at the files above: `-database.url-file`,
@@ -122,6 +123,7 @@ keeps; the two telemetry ones only when they are set:
 | `bbraft_server_logs_command_retention_days` | `-logs.command-retention-days` | `90` (at least 1) |
 | `bbraft_server_logs_process_retention_hours` | `-logs.process-retention-hours` | `72` (at least 1) |
 | `bbraft_server_logs_agent_result_retention_days` | `-logs.agent-result-retention-days` | `7` (at least 1) |
+| `bbraft_server_logs_usage_retention_days` | `-logs.usage-retention-days` | `365` (at least 31) |
 | `bbraft_server_pool_size` | `-pool.size` | empty (no warm pool; e.g. `default=2`) |
 | `bbraft_server_pool_max_age` | `-pool.max-age` | `24h` (at least 1m) |
 | `bbraft_server_pool_interval` | `-pool.interval` | `10s` (at least 1s) |
@@ -188,15 +190,13 @@ above `GOMEMLIMIT`, which must be at least 128 MiB.
 
 Before the role touches the host it adds up what the roles of `bbraft_server_roles`
 can open at once (every pool, and every connection outside a pool: listeners,
-guards and locks, from the constants of the Go code named in
-`filter_plugins/bbraft_server_budget_filters.py`) and compares it with what
+guards and locks, listed in `files/connections.json`, which a test of
+`internal/server` holds to the server's code) and compares it with what
 PostgreSQL allows: `max_connections` minus `superuser_reserved_connections` minus
 `bbraft_server_connections_other`. A role count that does not fit fails the play
 with the counts of every role and the numbers to compare. The table and the
 formula are in [docs/server.md](../../../../docs/server.md#database-connections);
-with the default roles on an 8-CPU host the total is 124 (133 with the edge). **The check
-undercounts:** the real number is about 30 higher (the pools and `LISTEN` connections of the agent
-dispatcher and the event streams are not in it); set `postgres_max_connections` to 300 or more.
+with the default roles on an 8-CPU host the total is 153 (162 with the edge).
 
 - The numbers are read with `psql service=bbraft` on the target host. The database
   URL goes to a libpq service file of mode 0600 in a private directory that is
@@ -213,9 +213,14 @@ dispatcher and the event streams are not in it); set `postgres_max_connections` 
 - One connection is not counted: with `-lifecycle.rebalance`, each create that
   evicts disks holds one guard connection per eviction in the API process.
   Leave headroom with `bbraft_server_connections_other`.
-- The `postgres` role sets `max_connections` to 200 (`postgres_max_connections`),
+- The `postgres` role sets `max_connections` to 300 (`postgres_max_connections`),
   since PostgreSQL's 100 does not hold the default roles; a change needs a restart
-  of PostgreSQL, which the role does not do for you.
+  of PostgreSQL, which this role does not do for you.
+- **Upgrading from a build that counted 124** (the `postgres` role at 200): the
+  next run of the `postgres` role raises the limit to 300 and restarts
+  PostgreSQL, a short planned interruption. Run it before or with this role
+  (`--tags bbraft` runs both, in order). A database you size by hand is not
+  changed: compare its `max_connections` with the counts this check prints.
 
 ## Public URL and gateway client settings
 
@@ -454,7 +459,7 @@ contents at start and refuses to start if the default profile is not defined.
 
 ```yaml
 # host_vars/control1.yml, values from a vault or an ignored file
-bbraft_server_binary_src: "{{ playbook_dir }}/../../bin/bbraft-server"
+bbraft_server_binary_src: "{{ (playbook_dir ~ '/../../bin/bbraft-server') | realpath }}"
 bbraft_server_database_url: "postgresql://bbraft:<url-encoded-password>@127.0.0.1:5432/bbraft?sslmode=disable"
 bbraft_server_gateway_token: "<token from the vault>"
 bbraft_server_master_key_source: "{{ vault_dir }}/bbraft-master-key"   # 32 raw bytes
@@ -527,12 +532,13 @@ deliberate change of the default output, with
 
 `tests/phase4.sh`, sourced by `run.sh`, covers this section: the budget and memory
 filter unit tests (`tests/test_filters_budget.py`, with the measured table and a
-mutation control by hand: the old constants fail it); `render-phase4.yml` (the
+mutation control by hand: the old constants fail it, and
+`tests/test_filters_budget_code.py`, the connection totals); `render-phase4.yml` (the
 flags, `GOMEMLIMIT` and `MemoryMax` at their defaults and set, the telemetry CA
 file), with the golden units regenerated for the new default lines; and
 `connections.yml` against a
-stand-in `psql` in `tests/fixtures/psql-bin/` that records how it was called: 124
-connections of the default roles at 8 CPUs, 133 with the edge, 39 for `logs`
+stand-in `psql` in `tests/fixtures/psql-bin/` that records how it was called: 153
+connections of the default roles at 8 CPUs, 162 with the edge, 40 for `logs`
 alone, `pool_max_conns` honoured, a refusal at PostgreSQL's 100 that names every
 role, a `psql` that fails without leaking the URL, no `psql` at all (fails naming the
 override and the switch), the override without `psql`, the switch, `nproc`, and a

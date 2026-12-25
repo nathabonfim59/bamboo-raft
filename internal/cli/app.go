@@ -197,6 +197,7 @@ func NewApp(opts Options) *App {
 		newNewCommand(a),
 		newListCommand(a),
 		newInfoCommand(a),
+		newUsageCommand(a),
 		newExecCommand(a),
 		newRunCommand(a),
 		newPushCommand(a),
@@ -204,6 +205,8 @@ func NewApp(opts Options) *App {
 		newResumeCommand(a),
 		newForkCommand(a),
 		newRecoverCommand(a),
+		newShareCommand(a),
+		newUnshareCommand(a),
 		newExtendCommand(a),
 		newRenameCommand(a),
 		newSSHCommand(a),
@@ -223,6 +226,7 @@ func NewApp(opts Options) *App {
 	root.AddCommand(newDataRetentionCommand(a), newDeletionCommand(a))
 	root.AddCommand(newPromptCommand(a), newConversationsCommand(a), newSteerCommand(a), newInterruptCommand(a))
 	root.AddCommand(newModelsCommand(a), newAgentsCommand(a), newShellInitCommand(a), newAICommand(a))
+	root.AddCommand(newOrgCommand(a))
 	for _, factory := range opts.Commands {
 		if factory != nil {
 			root.AddCommand(factory(a))

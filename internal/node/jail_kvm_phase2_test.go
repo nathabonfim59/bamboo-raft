@@ -18,8 +18,8 @@ package node
 // inspected (see inspectMaintenance).
 //
 // How the node gets its S3 settings. kvm-harness-render.yml renders the
-// attempts listed in kt_s3_attempts (link, direct, lazy) with bbraft_node_s3, so the
-// ROLE's unit template emits EnvironmentFile=, LoadCredential= and
+// attempts listed in kt_s3_attempts (link, direct, lazy, inspector) with
+// bbraft_node_s3, so the ROLE's unit template emits EnvironmentFile=, LoadCredential= and
 // BBRAFT_S3_SECRET_ACCESS_KEY_FILE=. The harness writes the two files the
 // rendered unit names (s3.env and the secret, both 0600, the role's own
 // formats) before the unit starts; the production main and the Direct helper

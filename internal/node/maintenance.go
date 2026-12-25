@@ -185,21 +185,31 @@ func (s *maintSession) closeClients() {
 
 // unixPeerPID is the SO_PEERCRED pid of a connected unix socket.
 func unixPeerPID(c *net.UnixConn) (int, error) {
+	cred, err := unixPeerCred(c)
+	if err != nil {
+		return 0, err
+	}
+	return int(cred.Pid), nil
+}
+
+// unixPeerCred is the SO_PEERCRED identity of a connected unix socket: of the
+// process that listens on it, when this end dialed.
+func unixPeerCred(c *net.UnixConn) (*unix.Ucred, error) {
 	raw, err := c.SyscallConn()
 	if err != nil {
-		return 0, fmt.Errorf("peer credential: %w", err)
+		return nil, fmt.Errorf("peer credential: %w", err)
 	}
 	var cred *unix.Ucred
 	var credErr error
 	if err := raw.Control(func(fd uintptr) {
 		cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
 	}); err != nil {
-		return 0, fmt.Errorf("peer credential: %w", err)
+		return nil, fmt.Errorf("peer credential: %w", err)
 	}
 	if credErr != nil {
-		return 0, fmt.Errorf("peer credential: %w", credErr)
+		return nil, fmt.Errorf("peer credential: %w", credErr)
 	}
-	return int(cred.Pid), nil
+	return cred, nil
 }
 
 // maintClaim is what a session claimed on its VM.

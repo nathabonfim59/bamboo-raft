@@ -12,10 +12,11 @@ import (
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
+	"github.com/nathabonfim59/bamboo-raft/internal/ids"
 	"github.com/nathabonfim59/bamboo-raft/internal/lifecycle"
 )
 
-// zdrStaleStore is the worker's store with an account retention read it can be
+// zdrStaleStore is the worker's store with a sandbox retention read it can be
 // told to get wrong: the setting the worker sees, which may differ from the
 // database's by the time the stop finalizes.
 type zdrStaleStore struct {
@@ -23,8 +24,8 @@ type zdrStaleStore struct {
 	seen atomic.Bool
 }
 
-func (s *zdrStaleStore) AccountRetention(ctx context.Context, owner uuid.UUID) (db.AccountRetention, error) {
-	r, err := s.Store.AccountRetention(ctx, owner)
+func (s *zdrStaleStore) SandboxRetention(ctx context.Context, owner uuid.UUID, sandboxID string) (db.AccountRetention, error) {
+	r, err := s.Store.SandboxRetention(ctx, owner, sandboxID)
 	if err != nil {
 		return r, err
 	}
@@ -66,6 +67,72 @@ func TestZDRStopCutsNoGenerationAndDeletes(t *testing.T) {
 	}
 	if mem.Len() != before {
 		t.Fatalf("object store grew from %d to %d objects", before, mem.Len())
+	}
+}
+
+// zdrOrgSandbox makes an org and a ready sandbox in it, and turns zero data
+// retention on for the person who made both.
+func zdrOrgSandbox(t *testing.T, e *lifecycleEnv, w *lifecycle.Worker) (org, person uuid.UUID, sandboxID string) {
+	t.Helper()
+	person = e.owner(t)
+	created, err := e.store.CreateOrg(t.Context(), person, "zdr-org")
+	if err != nil {
+		t.Fatal(err)
+	}
+	org = created.ID
+	res, err := e.store.CreateSandbox(t.Context(), db.CreateSandboxParams{
+		ID: ids.Sandbox(), Owner: org, CreatedBy: person, MachineType: "small", Name: "gen", NodeID: "node-a",
+		Reserve: db.Resources{VCPUs: 1, MemoryMiB: 512, DiskGiB: 1}, MaxAttempts: 3,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !mustProcess(t, w) {
+		t.Fatal("provision job not claimed")
+	}
+	if _, err := e.store.SetRetention(t.Context(), person, db.RetentionZDR, true); err != nil {
+		t.Fatal(err)
+	}
+	return org, person, res.Sandbox.ID
+}
+
+// TestZDROrgStopCutsNoGeneration: the worker reads the setting of the sandbox's
+// creator, not of the org whose wallet it is in: a stop saves nothing.
+func TestZDROrgStopCutsNoGeneration(t *testing.T) {
+	e, n, mem := genSetup(t, true)
+	w := genWorker(t, e, e.store, mem, lifecycle.Options{})
+	org, _, id := zdrOrgSandbox(t, e, w)
+	e.acceptStop(t, org, id, false)
+	if !mustProcess(t, w) {
+		t.Fatal("stop job not claimed")
+	}
+	if got := e.sandbox(t, org, id); got.DeletedAt == nil {
+		t.Errorf("sandbox after the stop: %s, not deleted", got.State)
+	}
+	if n.snapshotCalls() != 0 || mem.Len() != 0 {
+		t.Errorf("%d SnapshotVM calls, %d objects under the creator's zero data retention", n.snapshotCalls(), mem.Len())
+	}
+}
+
+// TestZDROrgStopAfterTheCreatorLeft: the setting of a former member does not
+// apply to the org's sandbox any more: a stop saves its disk and keeps it.
+func TestZDROrgStopAfterTheCreatorLeft(t *testing.T) {
+	e, n, mem := genSetup(t, true)
+	w := genWorker(t, e, e.store, mem, lifecycle.Options{})
+	org, person, id := zdrOrgSandbox(t, e, w)
+	if _, err := e.store.Pool().Exec(t.Context(),
+		`DELETE FROM org_members WHERE org_id = $1 AND account_id = $2`, org, person); err != nil {
+		t.Fatal(err)
+	}
+	e.acceptStop(t, org, id, false)
+	if !mustProcess(t, w) {
+		t.Fatal("stop job not claimed")
+	}
+	if got := e.sandbox(t, org, id); got.State != db.StateArchived || got.DeletedAt != nil {
+		t.Errorf("a former member's org sandbox after the stop: %s deleted %v, want archived and kept", got.State, got.DeletedAt)
+	}
+	if n.snapshotCalls() == 0 || mem.Len() == 0 {
+		t.Errorf("%d SnapshotVM calls, %d objects: the stop saved nothing", n.snapshotCalls(), mem.Len())
 	}
 }
 

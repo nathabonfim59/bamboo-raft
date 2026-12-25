@@ -60,7 +60,8 @@ func memAPIHandlers(t *testing.T, store api.LifecycleStore, mem db.MemorySetting
 
 // TestMemAPISuspendIsTheStop: the same store answers for stop and suspend; the
 // two bodies are byte for byte the same, the suspend passes the install's
-// memory settings and force through, and a v1 stop never reaches the suspend.
+// memory settings, the person and force through, and a v1 stop never reaches the
+// suspend.
 func TestMemAPISuspendIsTheStop(t *testing.T) {
 	ext, validators := memAPIExt(t), coreCompatValidators(t)
 	archived := lifecycleCompatSandbox()
@@ -70,6 +71,10 @@ func TestMemAPISuspendIsTheStop(t *testing.T) {
 	archiving := archived
 	archiving.State = db.StateArchiving
 	set := db.MemorySettings{Enabled: true, Expiry: 72 * time.Hour, Retention: time.Hour}
+	// The handler adds who suspends. No access step runs here, so that is the
+	// wallet of the request, as on a personal sandbox.
+	want := set
+	want.Person = uuid.MustParse(coreCompatOwner)
 
 	for _, tc := range []struct {
 		name   string
@@ -114,8 +119,8 @@ func TestMemAPISuspendIsTheStop(t *testing.T) {
 			if stops != 1 || suspends != 1 {
 				t.Errorf("store calls: stop %d, suspend %d, want 1 and 1", stops, suspends)
 			}
-			if gotForce != tc.force || gotSet != set {
-				t.Errorf("suspend got force %v settings %+v, want %v %+v", gotForce, gotSet, tc.force, set)
+			if gotForce != tc.force || gotSet != want {
+				t.Errorf("suspend got force %v settings %+v, want %v %+v", gotForce, gotSet, tc.force, want)
 			}
 		})
 	}

@@ -98,18 +98,20 @@ class Connections(unittest.TestCase):
         self.assertEqual(
             self.totals(b),
             {
-                "api": 8 + 1,
-                "lifecycle": 8 + 2 + 48,
+                "api": 8 + 8 + 2,
+                "lifecycle": 8 + 18 + 3 + 48,
                 "nodehub": 8,
                 "edge": 8 + 1,
                 "webhooks": 8 + 2,
-                "logs": 32 + 4 + 3,
+                "logs": 32 + 4 + 4,
             },
         )
-        self.assertEqual(b["total"], 9 + 58 + 8 + 9 + 10 + 39)
+        self.assertEqual(b["total"], 18 + 77 + 8 + 9 + 10 + 40)
 
     def test_lifecycle_guards_are_forty_eight(self):
-        self.assertEqual(f.LIFECYCLE_GUARDS, 2 + 32 + 8 + 4 + 1 + 1)
+        self.assertEqual(
+            f.ROLES["lifecycle"]["dedicated"]["sandbox guards"], 2 + 32 + 8 + 4 + 1 + 1
+        )
 
     def test_acme_adds_two_to_the_edge(self):
         plain = f.bbraft_connection_budget(["edge"], 4)
@@ -121,20 +123,20 @@ class Connections(unittest.TestCase):
         self.assertEqual(f.bbraft_connection_budget(["nodehub"], 4)["total"], 4)
         self.assertEqual(f.bbraft_connection_budget(["nodehub"], 64)["total"], 64)
 
-    def test_logs_alone_is_thirty_nine_at_any_cpu_count(self):
+    def test_logs_alone_is_forty_at_any_cpu_count(self):
         for cpus in (1, 8, 64):
-            self.assertEqual(f.bbraft_connection_budget(["logs"], cpus)["total"], 39)
+            self.assertEqual(f.bbraft_connection_budget(["logs"], cpus)["total"], 40)
 
     def test_pool_max_conns_wins_for_every_pool_logs_included(self):
         b = f.bbraft_connection_budget(ALL, 64, pool_max_conns=6)
         self.assertEqual(
             self.totals(b),
             {
-                "api": 6 + 1,
-                "lifecycle": 6 + 50,
+                "api": 6 + 6 + 2,
+                "lifecycle": 6 + 6 + 51,
                 "nodehub": 6,
                 "webhooks": 6 + 2,
-                "logs": 6 + 6 + 3,
+                "logs": 6 + 6 + 4,
             },
         )
 
@@ -161,10 +163,10 @@ class Connections(unittest.TestCase):
                     f.bbraft_connection_budget(ALL, cpus)
 
     def test_fits_uses_usable_connections_and_other_clients(self):
-        b = f.bbraft_connection_budget(["logs"], 8)  # 39
-        self.assertTrue(f.bbraft_connection_fits(b, 42, 3, 0))
-        self.assertFalse(f.bbraft_connection_fits(b, 41, 3, 0))
-        self.assertFalse(f.bbraft_connection_fits(b, 42, 3, 1))
+        b = f.bbraft_connection_budget(["logs"], 8)  # 40
+        self.assertTrue(f.bbraft_connection_fits(b, 43, 3, 0))
+        self.assertFalse(f.bbraft_connection_fits(b, 42, 3, 0))
+        self.assertFalse(f.bbraft_connection_fits(b, 43, 3, 1))
         self.assertTrue(f.bbraft_connection_fits(b, 100, 3, 10))
 
     def test_default_postgresql_does_not_fit_every_role(self):

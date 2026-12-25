@@ -67,6 +67,13 @@ type Allocation struct {
 	// ports in Published are not held. It is omitted when false, so a state
 	// file written before the field existed reads as open.
 	IngressHeld bool `json:"ingressHeld,omitzero"`
+	// IngressClosed marks a sandbox whose SSH ingress is closed on request
+	// (SetIngressClosed): the ruleset keeps its DNAT and resets every packet
+	// of it instead of forwarding, whatever IngressHeld says, until the
+	// ingress is opened again. The node's record of the VM is the master
+	// copy; this one is what the ruleset is rendered from. Omitted when
+	// false, so a state file written before the field existed reads as open.
+	IngressClosed bool `json:"ingressClosed,omitzero"`
 	// CreatedAt is diagnostic only and never used for policy.
 	CreatedAt time.Time `json:"createdAt"`
 }

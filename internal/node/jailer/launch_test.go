@@ -115,8 +115,12 @@ func TestStartLifecycle(t *testing.T) {
 	if stagedInfo.Mode().Perm() != 0o555 {
 		t.Fatalf("staged binary mode %v, want 0555", stagedInfo.Mode().Perm())
 	}
-	if !slices.Contains(env.chowned, "control:50000") || !slices.Contains(env.chowned, "serial.log:50000") || !slices.Contains(env.chowned, "disk0:50000") {
-		t.Fatalf("control/log/overlay not owned by the VM uid: %v", env.chowned)
+	if !slices.Contains(env.chowned, "control:50000") || !slices.Contains(env.chowned, "disk0:50000") {
+		t.Fatalf("control/overlay not owned by the VM uid: %v", env.chowned)
+	}
+	// The node writes the console log; the VM's uid must not be able to.
+	if slices.ContainsFunc(env.chowned, func(s string) bool { return strings.HasPrefix(s, "serial.log:") }) {
+		t.Fatalf("the console log was given away: %v", env.chowned)
 	}
 	// Still alive after the cancelled startup context, so Release retains.
 	if err := child.Release(t.Context()); !errors.Is(err, ErrAlive) {

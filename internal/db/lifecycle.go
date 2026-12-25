@@ -160,7 +160,7 @@ func (s *Store) TransitionSandboxJob(ctx context.Context, jobID uuid.UUID, worke
 	err := s.runTx(ctx, "transition sandbox for job", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
 		if p.To == StateArchived {
-			if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 				return err
 			}
 		}
@@ -177,6 +177,11 @@ func (s *Store) TransitionSandboxJob(ctx context.Context, jobID uuid.UUID, worke
 		}
 		if p.DiskScrubbed {
 			if err := scrubbedDiskTx(ctx, tx, p.SandboxID); err != nil {
+				return err
+			}
+		}
+		if p.LoginsWiped {
+			if err := wipedLoginsTx(ctx, tx, p.SandboxID); err != nil {
 				return err
 			}
 		}

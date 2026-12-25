@@ -469,6 +469,9 @@ type fakeGuestDialer struct {
 	servers  []*grpc.Server
 	// started has the id of every detached process that a guest was asked for.
 	started map[uint32]bool
+	// gate, if set, holds the answer of each unary call until it returns, and
+	// replaces it with its error.
+	gate func(ctx context.Context, method string) error
 }
 
 func newFakeGuestDialer(*testing.T) *fakeGuestDialer {
@@ -522,14 +525,22 @@ func (d *fakeGuestDialer) addService(s *guest.Service) {
 	d.mu.Unlock()
 }
 
-// noteStart remembers the detached processes, for stop.
-func (d *fakeGuestDialer) noteStart(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+// noteStart remembers the detached processes, for stop, and sends each answer
+// through gate.
+func (d *fakeGuestDialer) noteStart(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	d.mu.Lock()
+	gate := d.gate
 	if r, ok := req.(*guestv1.StartProcessRequest); ok {
-		d.mu.Lock()
 		d.started[r.GetProcessId()] = true
-		d.mu.Unlock()
 	}
-	return handler(ctx, req)
+	d.mu.Unlock()
+	res, err := handler(ctx, req)
+	if gate != nil {
+		if gerr := gate(ctx, info.FullMethod); gerr != nil {
+			return nil, gerr
+		}
+	}
+	return res, err
 }
 
 // stop ends the guests and, as the power-off of a VM does, every process they
@@ -707,6 +718,7 @@ func newHarness(t *testing.T, opts harnessOptions) *harness {
 		verifyProc:          opts.verifyProc,
 		diskFree:            diskFree,
 		qemuExe:             opts.qemuExe,
+		consoleConnect:      consoleIdle,
 	}
 	if opts.configure != nil {
 		opts.configure(&cfg)

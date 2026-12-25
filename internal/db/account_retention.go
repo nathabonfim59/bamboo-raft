@@ -5,6 +5,12 @@ package db
 // when it stops and refuses saved snapshots; snapshots off and monitoring off
 // are the defaults of every sandbox created from then on.
 //
+// The settings are a person's and follow what the person makes: a sandbox and
+// a saved snapshot obey the settings of their creator (created_by), in the
+// person's own wallet and in an org's, as long as the person is a member of that
+// org. The sandboxes of a former member follow the org's own row
+// ([retentionAccount]), which every account has and nothing sets yet.
+//
 // Only the stop's outcome needs the setting to be stable: every transaction
 // that ends a stop takes the account's row FOR SHARE as its first lock
 // ([lockRetentionTx]); a change takes the row for update. A change therefore
@@ -82,12 +88,41 @@ func (s *Store) AccountRetention(ctx context.Context, owner uuid.UUID) (AccountR
 	return r, nil
 }
 
-// lockRetentionTx reads the settings of owner with the row locked FOR SHARE
-// until the transaction ends, and bounds every later lock wait of the
-// transaction. A change of a setting waits for the transaction; the
-// transaction waits for a change that is under way. An account without a row
-// cannot happen (a trigger makes it); it is an error and not a default, so that
-// a missing row never reads as "everything off".
+// SandboxRetention reads the settings that apply to a sandbox of the wallet
+// owner, deleted ones included: its creator's, or the org's own when the creator
+// is not a member of the org any more. A sandbox that is not there answers
+// [ErrNotFound].
+func (s *Store) SandboxRetention(ctx context.Context, owner uuid.UUID, sandboxID string) (AccountRetention, error) {
+	if owner == uuid.Nil() {
+		return AccountRetention{}, ErrNoOwner
+	}
+	r, err := scanRetention(s.pool.QueryRow(ctx, `
+		SELECT `+retentionCols+` FROM account_retention
+		WHERE owner_id = (
+			SELECT `+retentionAccount("s")+` FROM sandboxes s WHERE s.id = $2 AND s.owner_id = $1)`,
+		owner, sandboxID))
+	if err != nil {
+		return AccountRetention{}, errNoRows("read sandbox retention", err)
+	}
+	return r, nil
+}
+
+// retentionAccount is the account whose settings apply to the sandbox of alias:
+// its creator, while [zdrCovered] holds, and otherwise the org.
+func retentionAccount(alias string) string {
+	return `(CASE WHEN ` + zdrCovered(alias) + ` THEN ` + alias + `.created_by ELSE ` + alias + `.owner_id END)`
+}
+
+// lockRetentionTx reads the settings that apply to owner's sandbox
+// ([retentionAccount]), with the row locked FOR SHARE until the transaction ends,
+// and bounds every later lock wait of the transaction. The creator never changes;
+// the membership is read without a lock, so a creator who leaves the org
+// meanwhile makes the later read find the org's row. For a sandbox that is not
+// there it takes owner's own row, and the caller finds the sandbox missing. A
+// change of a setting waits for the transaction; the transaction waits for a
+// change that is under way. An account without a row cannot happen (a trigger
+// makes it); it is an error and not a default, so that a missing row never reads
+// as "everything off".
 //
 // LOCK ORDER: it is the FIRST lock of every transaction that takes it (the
 // writers of a stop's outcome and [Store.AcceptZDRDeletion]); the change
@@ -101,12 +136,15 @@ func (s *Store) AccountRetention(ctx context.Context, owner uuid.UUID) (AccountR
 // nothing, and may be sent again. Creates, forks and saves never lock the row:
 // they read it plainly ([readRetentionTx]), which orders them before or after a
 // change, as they would be anyway.
-func lockRetentionTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID) (AccountRetention, error) {
+func lockRetentionTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID string) (AccountRetention, error) {
 	if err := setLockTimeoutTx(ctx, tx); err != nil {
 		return AccountRetention{}, err
 	}
-	r, err := scanRetention(tx.QueryRow(ctx,
-		`SELECT `+retentionCols+` FROM account_retention WHERE owner_id = $1 FOR SHARE`, owner))
+	r, err := scanRetention(tx.QueryRow(ctx, `
+		SELECT `+retentionCols+` FROM account_retention
+		WHERE owner_id = COALESCE(
+			(SELECT `+retentionAccount("s")+` FROM sandboxes s WHERE s.id = $2 AND s.owner_id = $1::uuid), $1::uuid)
+		FOR SHARE`, owner, sandboxID))
 	if err != nil {
 		return AccountRetention{}, errNoRows("lock account retention", err)
 	}
@@ -114,18 +152,31 @@ func lockRetentionTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID) (AccountRe
 }
 
 // holdRetentionTx takes the row as [lockRetentionTx] does, for a transaction
-// that reads it later with [readRetentionTx].
-func holdRetentionTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID) error {
-	_, err := lockRetentionTx(ctx, tx, owner)
+// that reads it later with [readSandboxRetentionTx].
+func holdRetentionTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID string) error {
+	_, err := lockRetentionTx(ctx, tx, owner, sandboxID)
 	return err
 }
 
-// readRetentionTx reads the settings without a lock: the committed state at the
-// time of the statement. Under [holdRetentionTx] it cannot change; elsewhere it
-// orders the reader before or after a change.
-func readRetentionTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID) (AccountRetention, error) {
+// readSandboxRetentionTx reads the settings that apply to a sandbox
+// ([retentionAccount]) without a lock. Under [holdRetentionTx] the settings
+// cannot change.
+func readSandboxRetentionTx(ctx context.Context, tx pgx.Tx, sandboxID string) (AccountRetention, error) {
+	r, err := scanRetention(tx.QueryRow(ctx, `
+		SELECT `+retentionCols+` FROM account_retention
+		WHERE owner_id = (SELECT `+retentionAccount("s")+` FROM sandboxes s WHERE s.id = $1)`, sandboxID))
+	if err != nil {
+		return AccountRetention{}, errNoRows("read sandbox retention", err)
+	}
+	return r, nil
+}
+
+// readRetentionTx reads the settings of person, who makes the sandbox or the
+// saved snapshot now, without a lock: the committed state at the time of the
+// statement, which orders the reader before or after a change.
+func readRetentionTx(ctx context.Context, tx pgx.Tx, person uuid.UUID) (AccountRetention, error) {
 	r, err := scanRetention(tx.QueryRow(ctx,
-		`SELECT `+retentionCols+` FROM account_retention WHERE owner_id = $1`, owner))
+		`SELECT `+retentionCols+` FROM account_retention WHERE owner_id = $1`, person))
 	if err != nil {
 		return AccountRetention{}, errNoRows("read account retention", err)
 	}
@@ -178,8 +229,9 @@ func (s *Store) SetRetention(ctx context.Context, owner uuid.UUID, setting Reten
 		}
 		out = r
 		if setting == RetentionZDR && on {
-			// Zero data retention keeps no memory snapshot of the account.
-			_, err = s.eraseMemoryTx(ctx, tx, MemoryOfOwner(owner), MemoryRefusedNotAllowed)
+			// Zero data retention keeps no memory snapshot of what the person
+			// made, in the wallets zdrCovered names.
+			_, err = s.eraseMemoryTx(ctx, tx, MemoryOfCreator(owner), MemoryRefusedNotAllowed)
 			return err
 		}
 		return nil
@@ -190,17 +242,17 @@ func (s *Store) SetRetention(ctx context.Context, owner uuid.UUID, setting Reten
 	return out, nil
 }
 
-// accountDefaultsTx applies the account's snapshots-off and monitoring-off
-// settings to the snapshots and monitoring members of a create or a fork, in the
-// transaction that inserts the sandbox. While the account's snapshots-off
+// accountDefaultsTx applies the snapshots-off and monitoring-off settings of
+// person, who makes the sandbox, to the snapshots and monitoring members of a
+// create or a fork, in the transaction that inserts the sandbox. While the account's snapshots-off
 // setting is ON, a nil snapshots member becomes false and an explicit true is
 // refused with [ErrSnapshotsOffForAccount]; likewise monitoring with
 // [ErrMonitoringOffForAccount]. An explicit false stays false, and while a
 // setting is OFF its member stays as it is. The read takes no lock: a change that
 // commits during the create orders the create before it, and existing
 // sandboxes keep their settings.
-func accountDefaultsTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, snapshots, monitoring *bool) (*bool, *bool, error) {
-	r, err := readRetentionTx(ctx, tx, owner)
+func accountDefaultsTx(ctx context.Context, tx pgx.Tx, person uuid.UUID, snapshots, monitoring *bool) (*bool, *bool, error) {
+	r, err := readRetentionTx(ctx, tx, person)
 	if err != nil {
 		return nil, nil, err
 	}

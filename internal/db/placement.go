@@ -90,6 +90,9 @@ func (s *Store) CreateSandboxes(ctx context.Context, ps []CreateSandboxParams) (
 		if p.Owner != ps[0].Owner {
 			return nil, errors.New("db: a create batch belongs to one owner")
 		}
+		if p.CreatedBy != ps[0].CreatedBy {
+			return nil, errors.New("db: a create batch has one creator")
+		}
 		if i > 0 && p.IdempotencyKey != "" {
 			return nil, errors.New("db: only the first sandbox of a create batch carries the idempotency key")
 		}
@@ -124,6 +127,13 @@ func (s *Store) CreateSandboxes(ctx context.Context, ps []CreateSandboxParams) (
 		if err != nil {
 			return err
 		}
+		member, err := lockMemberCapTx(ctx, tx, first.Owner, first.CreatedBy)
+		if err != nil {
+			return err
+		}
+		if err := member.requireMember(); err != nil {
+			return err
+		}
 		out = make([]CreateSandboxResult, 0, len(preps))
 		ids := make([]string, 0, len(preps))
 		created := make([]Sandbox, 0, len(preps))
@@ -138,6 +148,9 @@ func (s *Store) CreateSandboxes(ctx context.Context, ps []CreateSandboxParams) (
 		}
 		// The batch is admitted or refused as a whole.
 		if err := admitStartsTx(ctx, tx, account, startCreate, created...); err != nil {
+			return err
+		}
+		if err := member.admitTx(ctx, tx, created...); err != nil {
 			return err
 		}
 		if first.IdempotencyKey != "" {

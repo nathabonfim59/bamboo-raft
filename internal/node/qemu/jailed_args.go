@@ -24,12 +24,15 @@ const (
 )
 
 // Jailed control paths. ControlDirName is the per-VM directory under
-// Config.WorkDir that holds only QMP's socket; it is attached at /control in
-// the chroot. The serial log stays Config.SerialPath() on the host and is
-// attached at JailSerialPath.
+// Config.WorkDir that holds only sockets: QMP's, the console's and, when they
+// are in use, the NBD ones; it is attached at /control in the chroot. The
+// node's console log is attached at JailSerialPath, which QEMU neither opens
+// nor may open.
 const (
 	ControlDirName = "control"
 	JailQMPPath    = "/control/qmp.sock"
+	// JailSerialSocketPath is the guest console's socket.
+	JailSerialSocketPath = "/control/" + SerialSocketFilename
 	// JailLazyPath is the node's NBD export socket a lazy launch connects to;
 	// the jailer's GuestLazyPath must be this value.
 	JailLazyPath   = "/control/lazy.sock"
@@ -99,8 +102,8 @@ func (c Config) JailedArgs() ([]string, error) {
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path="+JailSerialPath+",append=on",
-		"-serial", "chardev:serial0",
+		"-chardev", serialSocketArg(JailSerialSocketPath),
+		"-serial", "chardev:"+SerialID,
 		"-qmp", "unix:"+JailQMPPath+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,

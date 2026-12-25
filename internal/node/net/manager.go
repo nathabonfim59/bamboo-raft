@@ -185,6 +185,25 @@ func (m *Manager) Close() error {
 // Close the lease once QEMU has them: a second TUNSETIFF on a TAP that another
 // descriptor still holds fails with EBUSY by design.
 func (m *Manager) Setup(ctx context.Context, sandboxID string, holdIngress bool) (*Lease, error) {
+	return m.SetupIngress(ctx, sandboxID, IngressState{Held: holdIngress})
+}
+
+// IngressState is what a start decides about the sandbox's SSH ingress.
+type IngressState struct {
+	// Held is the start's hold (hold_ingress): no SSH rule until OpenIngress.
+	Held bool
+	// Closed is the closed state the node keeps for the VM
+	// (SetIngressClosed): the DNAT and the reset rules from the first
+	// ruleset that names the sandbox.
+	Closed bool
+}
+
+// SetupIngress is Setup with the whole ingress state of the start. An adopted
+// allocation takes Held as it is; it takes Closed only to close: a closed
+// allocation is opened by SetIngressClosed alone, which deletes the flows of
+// the closed ingress first.
+func (m *Manager) SetupIngress(ctx context.Context, sandboxID string, ingress IngressState) (*Lease, error) {
+	holdIngress := ingress.Held
 	if !ids.ValidSandbox(sandboxID) {
 		return nil, fmt.Errorf("nodenet: invalid sandbox id %q", sandboxID)
 	}
@@ -200,10 +219,11 @@ func (m *Manager) Setup(ctx context.Context, sandboxID string, holdIngress bool)
 	if existing, ok := m.allocs[sandboxID]; ok {
 		adopted := existing.clone()
 		adopted.IngressHeld = holdIngress
+		adopted.IngressClosed = existing.IngressClosed || ingress.Closed
 		m.allocs[sandboxID] = adopted
 		lease, err := m.activate(ctx, adopted, true)
 		if err != nil {
-			if existing.IngressHeld != holdIngress {
+			if existing.IngressHeld != adopted.IngressHeld || existing.IngressClosed != adopted.IngressClosed {
 				// Back to what the record on disk says, in memory and in
 				// the rules, so the three never disagree for long.
 				m.allocs[sandboxID] = existing
@@ -228,6 +248,7 @@ func (m *Manager) Setup(ctx context.Context, sandboxID string, holdIngress bool)
 		return nil, err
 	}
 	alloc.IngressHeld = holdIngress
+	alloc.IngressClosed = ingress.Closed
 	lease, err := m.activate(ctx, alloc, false)
 	if err != nil {
 		return nil, fmt.Errorf("nodenet: setup %s: %w", sandboxID, err)
@@ -642,6 +663,100 @@ func (m *Manager) OpenIngress(ctx context.Context, sandboxID string) error {
 		return errors.Join(errs...)
 	}
 	m.log.Info("nodenet: ingress opened", "sandbox", sandboxID)
+	return nil
+}
+
+// IngressClosed reports whether the sandbox's allocation has its SSH ingress
+// closed. A sandbox without an allocation is not closed.
+func (m *Manager) IngressClosed(sandboxID string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.allocs[sandboxID].IngressClosed
+}
+
+// SetIngressClosed closes the sandbox's SSH ingress (closed true) or opens it
+// again (false). It is apart from the hold (OpenIngress): a closed ingress
+// stays closed when its hold ends, and an open here leaves a hold as it is. A
+// sandbox without an allocation is success and changes nothing: the caller
+// passes its state to the next SetupIngress.
+//
+// A close marks the allocation closed in memory, writes the record and
+// renders, every time it is called, so a repeat finishes what a failed call
+// left. Whatever fails, the allocation stays closed in memory, so every later
+// ruleset is closed too, and the error is returned for the caller to repeat.
+//
+// An open deletes the conntrack entries of the forwarded port first, while
+// the closed ruleset still resets each of their packets, then renders the
+// open ruleset and writes the record last: a failed delete or ruleset changes
+// nothing, and a failed record closes the ruleset again. An open of a sandbox
+// that is not closed changes nothing and renders nothing.
+func (m *Manager) SetIngressClosed(ctx context.Context, sandboxID string, closed bool) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.root == nil {
+		return ErrClosed
+	}
+	cur, ok := m.allocs[sandboxID]
+	if !ok || (!closed && !cur.IngressClosed) {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if closed {
+		return m.closeIngressLocked(ctx, cur)
+	}
+	return m.reopenIngressLocked(ctx, cur)
+}
+
+// closeIngressLocked is the close of SetIngressClosed. The caller holds m.mu.
+func (m *Manager) closeIngressLocked(ctx context.Context, cur Allocation) error {
+	next := cur.clone()
+	next.IngressClosed = true
+	m.allocs[cur.SandboxID] = next
+	if err := m.state.Write(m.root, next); err != nil {
+		return fmt.Errorf("nodenet: record the closed ingress of %s: %w", cur.SandboxID, err)
+	}
+	if err := m.applyRules(ctx); err != nil {
+		return fmt.Errorf("nodenet: close the ingress of %s: %w", cur.SandboxID, err)
+	}
+	m.log.Info("nodenet: ingress closed", "sandbox", cur.SandboxID)
+	return nil
+}
+
+// reopenIngressLocked is the open of SetIngressClosed. The caller holds m.mu.
+func (m *Manager) reopenIngressLocked(ctx context.Context, closed Allocation) error {
+	deleted := 0
+	if closed.SSHPort != 0 {
+		n, err := m.deps.flows().DeleteTCPFlows(ctx, netip.AddrPortFrom(closed.IngressAddr, closed.SSHPort))
+		if err != nil {
+			return fmt.Errorf("nodenet: open the ingress of %s: %w", closed.SandboxID, err)
+		}
+		deleted = n
+	}
+	open := closed.clone()
+	open.IngressClosed = false
+	m.allocs[closed.SandboxID] = open
+	if err := m.applyRules(ctx); err != nil {
+		m.allocs[closed.SandboxID] = closed
+		return fmt.Errorf("nodenet: open the ingress of %s: %w", closed.SandboxID, err)
+	}
+	if err := m.state.Write(m.root, open); err != nil {
+		m.allocs[closed.SandboxID] = closed
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
+		defer cancel()
+		errs := []error{fmt.Errorf("nodenet: record the opened ingress of %s: %w", closed.SandboxID, err)}
+		if rerr := m.applyRules(cleanupCtx); rerr != nil {
+			errs = append(errs, fmt.Errorf("close the ruleset again: %w", rerr))
+		}
+		// The rename may have committed before the error: write the closed
+		// record again so the disk and the ruleset agree on closed.
+		if werr := m.state.Write(m.root, closed); werr != nil {
+			errs = append(errs, fmt.Errorf("restore the closed record: %w", werr))
+		}
+		return errors.Join(errs...)
+	}
+	m.log.Info("nodenet: ingress reopened", "sandbox", closed.SandboxID, "flowsDeleted", deleted)
 	return nil
 }
 

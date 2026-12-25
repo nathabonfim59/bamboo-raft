@@ -114,6 +114,7 @@ func TestNamedSnapshotTwins(t *testing.T) {
 		{"save 404", &snapshotCompatStore{accept: acceptErr(db.ErrNotFound)}, http.MethodPost, "", saveBody, coreCompatOwner, http.StatusNotFound, "saveNamedSnapshot", ""},
 		{"save 409 in progress", &snapshotCompatStore{accept: acceptErr(db.ErrSnapshotSaveInProgress)}, http.MethodPost, "", saveBody, coreCompatOwner, http.StatusConflict, "saveNamedSnapshot", ""},
 		{"save 409 not ready", &snapshotCompatStore{accept: acceptErr(db.ErrSnapshotSourceNotReady)}, http.MethodPost, "", saveBody, coreCompatOwner, http.StatusConflict, "saveNamedSnapshot", ""},
+		{"save 409 name of a teammate", &snapshotCompatStore{accept: acceptErr(db.ErrNameTaken)}, http.MethodPost, "", saveBody, coreCompatOwner, http.StatusConflict, "saveNamedSnapshot", ""},
 		{"save 500", &snapshotCompatStore{accept: acceptErr(driver)}, http.MethodPost, "", saveBody, coreCompatOwner, http.StatusInternalServerError, "saveNamedSnapshot", ""},
 		{"save 401", &snapshotCompatStore{}, http.MethodPost, "", saveBody, "", http.StatusUnauthorized, "saveNamedSnapshot", ""},
 

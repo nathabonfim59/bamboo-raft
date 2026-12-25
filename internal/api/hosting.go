@@ -65,9 +65,11 @@ type HostedPortStore interface {
 	EnsureSubdomain(ctx context.Context, owner uuid.UUID, sandboxID string) (string, error)
 	// HostPort hosts, updates or un-hides one port.
 	HostPort(ctx context.Context, owner uuid.UUID, sandboxID string, spec db.HostedPortSpec) (db.HostedPort, error)
-	// HostedPorts returns every port of a sandbox, hidden ones included,
-	// ascending by port.
-	HostedPorts(ctx context.Context, owner uuid.UUID, sandboxID string) ([]db.HostedPort, error)
+	// RenewHostedPortTokens returns every port of a sandbox, hidden ones
+	// included, ascending by port, after storing the hash of each token that a
+	// loss of access retired, at its port's current epoch: the URLs written
+	// from the rows work.
+	RenewHostedPortTokens(ctx context.Context, owner uuid.UUID, sandboxID string, tokenSHA256 func(port int, epoch uint) []byte) ([]db.HostedPort, error)
 	// HideHostedPort stops routing one port.
 	HideHostedPort(ctx context.Context, owner uuid.UUID, sandboxID string, port int) error
 }
@@ -352,7 +354,7 @@ func (h *Hosting) createdPorts(ctx context.Context, owner uuid.UUID, sandbox db.
 	subdomain, err := h.subdomain(ctx, owner, sandbox)
 	var rows []db.HostedPort
 	if err == nil {
-		rows, err = h.store.HostedPorts(ctx, owner, sandbox.ID)
+		rows, err = h.store.RenewHostedPortTokens(ctx, owner, sandbox.ID, h.tokenHash(owner, sandbox.ID))
 	}
 	if err != nil && ctx.Err() == nil {
 		h.logger.ErrorContext(ctx, "api: create hosted ports failed", "sandbox", sandbox.ID, "error", coreErrorName(err))
@@ -393,6 +395,13 @@ func (h *Hosting) subdomain(ctx context.Context, owner uuid.UUID, sandbox db.San
 
 func (h *Hosting) token(owner uuid.UUID, sandboxID string, port int, epoch uint) string {
 	return PortToken(h.key, owner, sandboxID, strconv.Itoa(port), epoch)
+}
+
+// tokenHash is the stored form of the tokens of a sandbox's ports: what
+// [HostedPortStore.RenewHostedPortTokens] stores for a token that a loss of
+// access retired.
+func (h *Hosting) tokenHash(owner uuid.UUID, sandboxID string) func(port int, epoch uint) []byte {
+	return func(port int, epoch uint) []byte { return portTokenHash(h.token(owner, sandboxID, port, epoch)) }
 }
 
 // hostedOrigin is the scheme and host of a hosted address

@@ -272,7 +272,8 @@ func (h *historyHandler) fail(w http.ResponseWriter, r *http.Request, step strin
 }
 
 // record reads one history record: a command that never left the starting
-// state is not history.
+// state is not history, and a private one is history for the sandbox's creator
+// alone.
 func (h *historyHandler) record(w http.ResponseWriter, r *http.Request, owner uuid.UUID, sandboxID, commandID string) (db.CommandRecord, bool) {
 	rec, err := h.store.CommandByID(r.Context(), owner, sandboxID, commandID)
 	switch {
@@ -282,7 +283,7 @@ func (h *historyHandler) record(w http.ResponseWriter, r *http.Request, owner uu
 	case err != nil:
 		h.fail(w, r, "command", err)
 		return db.CommandRecord{}, false
-	case rec.Status == db.CommandStarting:
+	case rec.Status == db.CommandStarting, rec.Private && !readsPrivate(r.Context()):
 		apierr.WriteError(w, r, commandNotFound())
 		return db.CommandRecord{}, false
 	}
@@ -306,6 +307,7 @@ func (h *historyHandler) list(w http.ResponseWriter, r *http.Request) {
 	}
 	recs, next, err := h.store.CommandHistory(r.Context(), owner, db.CommandHistoryParams{
 		SandboxID: sandboxID, Modes: q.modes, Q: q.q, Limit: q.limit, After: q.after,
+		HidePrivate: !readsPrivate(r.Context()),
 	})
 	if errors.Is(err, db.ErrNotFound) {
 		apierr.WriteError(w, r, commandNotFound())

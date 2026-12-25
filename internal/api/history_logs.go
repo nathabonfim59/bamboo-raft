@@ -98,6 +98,12 @@ func (h *historyHandler) logs(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, "logs", err)
 		return
 	}
+	if !readsPrivate(r.Context()) {
+		// The sandbox may have been made private during the read.
+		if _, ok := h.record(w, r, owner, sandboxID, commandID); !ok {
+			return
+		}
+	}
 	encoding := "utf8"
 	if q.base64 {
 		encoding = "base64"

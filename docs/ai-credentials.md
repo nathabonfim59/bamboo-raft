@@ -347,6 +347,11 @@ bbraft ai unblock bx_23456789
 - **Usage belongs to the account.** A deleted sandbox's days stay in
   `GET /ai-usage` (one entry with no sandbox id), for 365 days and then they are
   dropped by age. `days` is 1 to 365 and counts today.
+- **After you leave an organization**, `GET /ai-usage` still shows what your own
+  keys were used for in its sandboxes, and nothing else of the organization: each
+  such sandbox has its id, `name` null and `blocked` false, whether it was
+  renamed, blocked or deleted since. It is not folded into the entry of deleted
+  sandboxes. If you join again, you read it as a member does.
 - **Counts reach the table every 5 seconds** and at shutdown. A crash of the
   proxy loses at most the last 5 seconds of counts; while the database is down the
   proxy keeps them in memory, up to a bound, and drops the keys that do not fit

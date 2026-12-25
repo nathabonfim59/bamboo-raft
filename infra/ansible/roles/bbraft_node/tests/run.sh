@@ -71,10 +71,27 @@ else
     play "$here/render.yml"
 fi
 
-echo "== Phase 3 inventory: the unit differs from the Phase 3 render by the journal flags only =="
+# An image with the inspector's initramfs, the fifth artifact. The placeholder
+# artifact and its manifest entry are made here from the four-artifact fixture;
+# the id stays image-fixture, which render.yml names as the default image.
+echo "== render with a five-artifact image =="
+mkdir -p "$tmp/five"
+cp -a "$fixtures/image-fixture" "$tmp/five/image-fixture"
+python3 -c 'import hashlib, json, pathlib, sys
+image = pathlib.Path(sys.argv[1])
+data = b"placeholder inspector\n"
+(image / "inspector.cpio.zst").write_bytes(data)
+manifest = json.loads((image / "manifest.json").read_text())
+manifest["artifacts"]["inspector.cpio.zst"] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+(image / "manifest.json").write_text(json.dumps(manifest))' "$tmp/five/image-fixture"
+five_entries='{"bbraft_node_expect_image_files":["initrd","inspector.cpio.zst","kernel","packages.json","root.qcow2"],"bbraft_node_expect_image_entries":["initrd","inspector.cpio.zst","kernel","manifest.json","packages.json","root.qcow2"]}'
+play "$here/render.yml" -e "$(images_json "$tmp/five/image-fixture")" -e "$five_entries"
+echo "ok: a five-artifact image is published and re-verified"
+
+echo "== Phase 3 inventory: the unit differs from the Phase 3 render by the later always-rendered flags only =="
 play "$here/journal-render.yml" --syntax-check
 play "$here/journal-render.yml"
-# The comparison must fail on a third difference: a copy of today's template
+# The comparison must fail on any other difference: a copy of today's template
 # with one other flag changed.
 sed 's/-node.health-interval /-node.health-intervals /' "$here/../templates/bbraft-node.service.j2" >"$tmp/third-difference.j2"
 if play "$here/journal-render.yml" -e "bbraft_node_journal_template=$tmp/third-difference.j2" >"$tmp/third-difference.log" 2>&1; then
@@ -86,6 +103,38 @@ echo "ok: a third difference is rejected"
 
 echo "== immutable images and failed sources =="
 play "$here/immutable.yml"
+
+echo "== check mode names the binary replacement =="
+play "$here/binary-preview.yml" --syntax-check
+preview_binary() { # DESCRIPTION EXPECTED (empty: no preview); the tree is $tmp/preview
+    if ! play "$here/binary-preview.yml" --check -e "bbraft_node_preview_root=$tmp/preview" >"$tmp/preview.log" 2>&1; then
+        echo "FAIL: $1: the check-mode play failed" >&2
+        sed -n '1,160p' "$tmp/preview.log" >&2
+        exit 1
+    fi
+    if [ -n "$2" ] && ! tr -s '\n ' '  ' <"$tmp/preview.log" | grep -F -q -- "$2"; then
+        echo "FAIL: $1: the output lacks: $2" >&2
+        sed -n '1,160p' "$tmp/preview.log" >&2
+        exit 1
+    fi
+    if [ -z "$2" ] && grep -E -q 'would be (replaced|installed)' "$tmp/preview.log"; then
+        echo "FAIL: $1: a replacement was announced" >&2
+        exit 1
+    fi
+    echo "ok: $1"
+}
+mkdir -p "$tmp/preview/bin" "$tmp/preview/etc" "$tmp/preview/var/images"
+wanted_sha=$(sha256sum "$fixtures/bbraft-node" | cut -d' ' -f1)
+preview_binary "a first install is announced" "bin/bbraft-node would be installed (wanted sha256 $wanted_sha)"
+echo "an older node" >"$tmp/preview/bin/bbraft-node"
+old_sha=$(sha256sum "$tmp/preview/bin/bbraft-node" | cut -d' ' -f1)
+preview_binary "a replacement names both checksums" "bin/bbraft-node would be replaced (installed sha256 $old_sha, wanted sha256 $wanted_sha)"
+if [ "$(cat "$tmp/preview/bin/bbraft-node")" != "an older node" ]; then
+    echo "FAIL: check mode changed the installed binary" >&2
+    exit 1
+fi
+cp "$fixtures/bbraft-node" "$tmp/preview/bin/bbraft-node"
+preview_binary "an unchanged binary is not announced" ""
 
 echo "== target staged-image corruption =="
 play "$here/staged-corruption.yml"
@@ -140,6 +189,10 @@ play "$here/validate.yml" -e 'bbraft_node_ssh_ingress_addr=100.100.1.1' >/dev/nu
 echo "ok: management networks, a single resolver and a CGNAT ingress address accepted"
 
 expect_fail "no binary source" "Required caller inputs are present" "$here/validate.yml" -e 'bbraft_node_binary_src='
+expect_fail "binary source with '..'" "| realpath }}" "$here/validate.yml" -e "bbraft_node_binary_src=$here/../tests/fixtures/bbraft-node"
+expect_fail "image with '..'" "| realpath }}" "$here/validate.yml" -e "$(images_json "$here/../tests/fixtures/image-fixture")"
+play "$here/validate.yml" -e "{\"bbraft_node_binary_src\":\"{{ ('$here/../tests/fixtures/bbraft-node') | realpath }}\"}" >/dev/null
+echo "ok: the documented realpath form is accepted"
 expect_fail "both binary sources" "set bbraft_node_binary_src or bbraft_node_binary_url, not both" "$here/validate.yml" -e 'bbraft_node_binary_url=https://example.invalid/bbraft-node'
 expect_fail "short binary checksum" "bbraft_node_binary_sha256 must be 64 lowercase hex characters" "$here/validate.yml" -e 'bbraft_node_binary_sha256=deadbeef'
 expect_fail "mismatched binary checksum" "does not match bbraft_node_binary_sha256" "$here/validate.yml" \
@@ -373,6 +426,38 @@ expect_fail "fractional output journal per-sandbox bound" "expected a non-negati
 expect_fail "negative output journal total" "expected a non-negative decimal integer" "$here/validate.yml" \
     -e 'bbraft_node_output_journal_max=-1'
 
+# The console log bound mirrors node.ValidateConsoleLogMax.
+play "$here/validate.yml" -e 'bbraft_node_console_log_max=65536' >/dev/null
+play "$here/validate.yml" -e 'bbraft_node_console_log_max=1073741824' >/dev/null
+echo "ok: console log bound accepted at its limits"
+expect_fail "console log bound below 64 KiB" "The console log bound is within the node's rules" "$here/validate.yml" \
+    -e 'bbraft_node_console_log_max=65535'
+expect_fail "console log bound over 1 GiB" "The console log bound is within the node's rules" "$here/validate.yml" \
+    -e 'bbraft_node_console_log_max=1073741825'
+expect_fail "fractional console log bound" "expected a non-negative decimal integer" "$here/validate.yml" \
+    -e 'bbraft_node_console_log_max=1.5'
+expect_fail "boolean console log bound" "got boolean" "$here/validate.yml" \
+    -e @"$here/invalid/console-log-max-bool.yml"
+
+# Phase 7: the inspector limit mirrors node.MaxInspectors.
+play "$here/validate.yml" -e 'bbraft_node_inspectors_max=0' >/dev/null
+play "$here/validate.yml" -e 'bbraft_node_inspectors_max=64' >/dev/null
+echo "ok: inspector limit accepted at its bounds"
+expect_fail "inspector limit above the maximum" "bbraft_node_inspectors_max must be 0 (off) to 64" "$here/validate.yml" \
+    -e 'bbraft_node_inspectors_max=65'
+expect_fail "negative inspector limit" "expected a non-negative decimal integer" "$here/validate.yml" \
+    -e 'bbraft_node_inspectors_max=-1'
+
+# Phase 7: the vsock kick fix setting mirrors node.ValidateVsockKickFix.
+for value in auto present absent; do
+    play "$here/validate.yml" -e "bbraft_node_vsock_kick_fix=$value" >/dev/null
+done
+echo "ok: vsock kick fix accepted as auto, present and absent"
+for value in yes Auto 7.4 ""; do
+    expect_fail "vsock kick fix '$value'" "bbraft_node_vsock_kick_fix must be auto, present or absent" "$here/validate.yml" \
+        -e "bbraft_node_vsock_kick_fix=$value"
+done
+
 # Phase 2 object store: the five remote values and the colocated env file are
 # each accepted alone; the secret is required in remote mode and refused in
 # colocated mode.
@@ -481,6 +566,21 @@ expect_fail "numeric-string artifact size" "genuine positive integer" "$here/val
 expect_fail "boolean virtualSizeBytes" "genuine positive integer" "$here/validate.yml" -e "$(images_json "$fixtures/image-bool-root")"
 expect_fail "image artifacts that do not match the manifest" "does not match its manifest; nothing was published" "$here/render.yml" \
     -e "$(images_json "$fixtures/image-bad-hash")"
+# The fifth artifact is held to the same: a same-size change of its bytes, and
+# a manifest that has it in place of one of the four.
+mkdir -p "$tmp/five-corrupt" "$tmp/five-short"
+cp -a "$tmp/five/image-fixture" "$tmp/five-corrupt/image-fixture"
+printf 'placeholder inspectoR\n' >"$tmp/five-corrupt/image-fixture/inspector.cpio.zst"
+expect_fail "an inspector initramfs that does not match the manifest" "inspector.cpio.zst does not match its manifest; nothing was published" "$here/render.yml" \
+    -e "$(images_json "$tmp/five-corrupt/image-fixture")" -e "$five_entries"
+cp -a "$tmp/five/image-fixture" "$tmp/five-short/image-fixture"
+python3 -c 'import json, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+manifest = json.loads(path.read_text())
+del manifest["artifacts"]["kernel"]
+path.write_text(json.dumps(manifest))' "$tmp/five-short/image-fixture/manifest.json"
+expect_fail "the inspector initramfs in place of the kernel" "in newer images also inspector.cpio.zst" "$here/validate.yml" \
+    -e "$(images_json "$tmp/five-short/image-fixture")"
 
 mkdir -p "$tmp/dup"
 cp -a "$fixtures/image-fixture" "$tmp/dup/image-fixture"

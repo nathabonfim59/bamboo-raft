@@ -61,6 +61,8 @@ type ForkAdmitParams struct {
 	Environment EnvironmentChoice
 	// Monitoring is the fork's monitoring setting; nil keeps the source's.
 	Monitoring *bool
+	// CreatedBy is the person making the fork; its zero value means Owner.
+	CreatedBy uuid.UUID
 	// CreatedByKeyID is the api_keys row of the key that made the request; nil
 	// for no key.
 	CreatedByKeyID *uuid.UUID
@@ -83,6 +85,9 @@ type ForkAdmitParams struct {
 // fork, because env ciphertext is bound to its sandbox id; the plaintext never
 // leaves this package.
 func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandboxResult, error) {
+	if p.CreatedBy == uuid.Nil() {
+		p.CreatedBy = p.Owner
+	}
 	if p.Owner == uuid.Nil() {
 		return CreateSandboxResult{}, ErrNoOwner
 	}
@@ -143,9 +148,16 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 		if err != nil {
 			return err
 		}
-		// A fork is a new sandbox: the account's defaults apply to it. It has
+		member, err := lockMemberCapTx(ctx, tx, p.Owner, p.CreatedBy)
+		if err != nil {
+			return err
+		}
+		if err := member.requireMember(); err != nil {
+			return err
+		}
+		// A fork is a new sandbox: its creator's defaults apply to it. It has
 		// no snapshots member, so only an account with snapshots off changes it.
-		snapshots, monitoring, err := accountDefaultsTx(ctx, tx, p.Owner, nil, p.Monitoring)
+		snapshots, monitoring, err := accountDefaultsTx(ctx, tx, p.CreatedBy, nil, p.Monitoring)
 		if err != nil {
 			return err
 		}
@@ -153,7 +165,13 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 		if err != nil {
 			return err
 		}
-		pin, err := pinChangeTx(ctx, tx, p.Owner, p.Environment, source.version, source.noEnv)
+		// A fork stays in the source's wallet with the source's visibility: a
+		// copy of a private sandbox is private.
+		var visibility any
+		if source.visibility != "" {
+			visibility = source.visibility
+		}
+		pin, err := pinChangeTx(ctx, tx, pinFor{wallet: p.Owner, creator: p.CreatedBy}, p.Environment, source.version, source.noEnv)
 		if err != nil {
 			return err
 		}
@@ -166,6 +184,11 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 		}); err != nil {
 			return err
 		}
+		pinLogins, err := pin.holdsLoginsTx(ctx, tx, p.CreatedBy)
+		if err != nil {
+			return err
+		}
+		holdsLogins := source.holdsLogins || pinLogins || !p.InheritEnv && len(p.Env) > 0
 		forkEnv := requestEnv
 		if inherit {
 			if forkEnv, err = s.forkEnv(source.envSealed, p.Owner, p.SourceID, p.ID); err != nil {
@@ -193,25 +216,30 @@ func (s *Store) AdmitFork(ctx context.Context, p ForkAdmitParams) (CreateSandbox
 					expires_at, ttl_seconds,
 					chain_id, snapshots_enabled, disk_node_id,
 					hydration_pending, restore_source_generation_id, subdomain, created_at,
-					environment_version_id, no_env, monitoring, machine_id, created_by_key_id)
+					environment_version_id, no_env, monitoring, machine_id,
+					created_by, visibility, holds_creator_logins, created_by_key_id)
 				VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::bytea,
 					$8, $9, $10, $11, $9, $10, $11,
 					CASE WHEN $12::integer IS NULL THEN NULL
 					     ELSE now() + make_interval(secs => $12::integer) END,
 					$12, $13, COALESCE($20::boolean, true), $8, true, $14, $15, now(), $16::uuid, $17,
 					-- omitted: the source's setting
-					COALESCE($18::boolean, $19), $21, $22)
+					COALESCE($18::boolean, $19), $21, $22, $23, $24, $25)
 				RETURNING `+sandboxCols,
 				p.ID, p.Owner, StateProvisioning, p.MachineType, p.Name, labels, forkEnv,
 				p.NodeID, p.Reserve.VCPUs, p.Reserve.MemoryMiB, p.Reserve.DiskGiB,
 				p.TTLSeconds, uuid.NewV7(), p.SourceGenerationID, subdomain,
-				pin.versionID(), pin.noEnv, monitoring, source.monitoring, snapshots, machineID, p.CreatedByKeyID)
+				pin.versionID(), pin.noEnv, monitoring, source.monitoring, snapshots, machineID,
+				p.CreatedBy, visibility, holdsLogins, p.CreatedByKeyID)
 			return scanSandbox(row)
 		})
 		if err != nil {
 			return err
 		}
 		if err := admitStartsTx(ctx, tx, account, startFork, out.Sandbox); err != nil {
+			return err
+		}
+		if err := member.admitTx(ctx, tx, out.Sandbox); err != nil {
 			return err
 		}
 		if err := insertEventTx(ctx, tx, out.Sandbox, EventInput{
@@ -255,6 +283,10 @@ type forkSource struct {
 	version    *uuid.UUID
 	noEnv      bool
 	monitoring bool
+	// visibility is empty for a personal source. holdsLogins says the source's
+	// disk may hold its creator's logins, so a copy of it does too.
+	visibility  SandboxVisibility
+	holdsLogins bool
 }
 
 // forkEnv re-seals the source's env for the fork sandbox. Env ciphertext is
@@ -292,10 +324,12 @@ func forkSourceTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sourceID stri
 		sealed  *[]byte
 	)
 	err := tx.QueryRow(ctx, `
-		SELECT snapshots_enabled, data_expired_at, env_sealed, environment_version_id, no_env, monitoring
+		SELECT snapshots_enabled, data_expired_at, env_sealed, environment_version_id, no_env, monitoring,
+			COALESCE(visibility, ''), holds_creator_logins
 		FROM sandboxes
 		WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL
-		FOR SHARE`, sourceID, owner).Scan(&enabled, &expired, &sealed, &source.version, &source.noEnv, &source.monitoring)
+		FOR SHARE`, sourceID, owner).Scan(&enabled, &expired, &sealed, &source.version, &source.noEnv, &source.monitoring,
+		&source.visibility, &source.holdsLogins)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return forkSource{}, ErrNotFound
 	}

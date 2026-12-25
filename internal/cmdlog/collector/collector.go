@@ -8,11 +8,12 @@
 // Run follows every node that Options.Nodes lists. For each it takes the
 // node's lease, opens one CollectOutput stream and renews the lease while the
 // stream is open. Everything the stream causes (PUTs, appends, reads) runs
-// under a context that ends with the lease. The lease also ends locally,
-// a little before its TTL has passed since the last successful renewal, so a
-// collector that can't reach Postgres stops before another one may start. The
-// store refuses bytes that do not continue at its stored offset, so even two
-// collectors at once can't repeat or mix output.
+// under a context that ends with the lease; only what follows a PUT at the
+// deletion fence (fence.go) may outlive it, by a second. The lease also ends
+// locally, a little before its TTL has passed since the last successful
+// renewal, so a collector that can't reach Postgres stops before another one
+// may start. The store refuses bytes that do not continue at its stored
+// offset, so even two collectors at once can't repeat or mix output.
 //
 // # One command
 //
@@ -116,7 +117,7 @@ const (
 	DefaultAppends              = 4
 	DefaultTransfers            = 4
 	window                      = 8 << 20         // node.proto: CollectOutput, "Window"
-	closeTimeout                = time.Second     // each of: flushing acks, the node's OK, the release
+	closeTimeout                = time.Second     // each of: flushing acks, the node's OK, the release, a late object's delete
 	logEvery                    = time.Minute     // one line per condition and node
 	firstSweep                  = 5 * time.Minute // a server that restarts often still sweeps
 	maxNotices, maxSpoolNotices = 4096, 4096
@@ -219,7 +220,7 @@ type Options struct {
 	// repeated that Postgres or a full spool refused, 500 ms and 5 s.
 	RetryDelay, MaxRetryDelay time.Duration
 	// DrainTimeout is how long running steps may finish once their stream ended
-	// or Run was told to stop, 6 s. Run returns at most 4 s after that.
+	// or Run was told to stop, 6 s. Run returns at most 5 s after that.
 	DrainTimeout time.Duration
 
 	// MoveInterval is how often the mover looks at the spool, 5 s.

@@ -62,6 +62,7 @@
         ((bbraft_server_disk_low_percent | bbraft_nonnegative_int) >= 1 and
         (bbraft_server_disk_low_percent | bbraft_nonnegative_int) <= 90)
       - (bbraft_server_lifecycle_rebalance | string | lower) in ['true', 'false']
+      - (bbraft_server_api_snapshot_download | string | lower) in ['true', 'false']
       - (bbraft_server_lifecycle_memory_snapshots | string | lower) in ['true', 'false']
       - bbraft_server_lifecycle_memory_expiry | string is match('^(?=.)([0-9]+h)?([0-9]+m)?([0-9]+s)?$')
       - bbraft_server_lifecycle_memory_expiry | string is not match('^(0+[hms])+$')
@@ -72,6 +73,7 @@
       every interval must be at least 1; node loss is 0 or at least 60
       seconds; data retention is 0 or more; disk pressure is 0 or 1-90 percent;
       bbraft_server_lifecycle_rebalance is true or false;
+      bbraft_server_api_snapshot_download is true or false;
       bbraft_server_lifecycle_memory_snapshots is true or false;
       bbraft_server_lifecycle_memory_expiry is a duration longer than zero
       such as 72h or 1h30m

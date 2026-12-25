@@ -79,10 +79,11 @@ type Store interface {
 	RetrySandboxDeletion(ctx context.Context, owner uuid.UUID, opID, sandboxID string, in db.JobInput) (db.DeletionOperation, bool, error)
 
 	SandboxAny(ctx context.Context, owner uuid.UUID, id string) (db.Sandbox, error)
-	// AccountRetention reads the account's retention settings: a stop under
-	// zero data retention saves nothing, and its finalization deletes the
-	// sandbox. The sweep of retention_zdr.go lists with the others below.
-	AccountRetention(ctx context.Context, owner uuid.UUID) (db.AccountRetention, error)
+	// SandboxRetention reads the retention settings that apply to the sandbox:
+	// a stop under zero data retention saves nothing, and its finalization
+	// deletes the sandbox. The sweep of retention_zdr.go lists with the others
+	// below.
+	SandboxRetention(ctx context.Context, owner uuid.UUID, sandboxID string) (db.AccountRetention, error)
 	QueueZDR(ctx context.Context, owner uuid.UUID, budget int) (db.ZDRQueue, error)
 	TransitionSandboxJob(ctx context.Context, jobID uuid.UUID, worker string, token uuid.UUID, p db.TransitionParams) (db.Sandbox, error)
 	TransitionSandbox(ctx context.Context, p db.TransitionParams) (db.Sandbox, error)
@@ -289,6 +290,9 @@ type Store interface {
 
 	// Raw ports are published again after every boot.
 	rawPortStore
+
+	// SSH keys and raw ports follow who may use the sandbox (access.go).
+	accessStore
 
 	// Health: the watcher records what each node's probes report.
 	healthStore
@@ -640,6 +644,7 @@ func New(opts Options) (*Worker, error) {
 	w.handlers[db.JobFork] = w.forkSandbox
 	w.handlers[db.JobEnvironment] = w.repairEnvironment
 	w.handlers[db.JobMemoryDrop] = w.dropMemory
+	w.handlers[db.JobAccess] = w.enforceAccess
 	for kind, h := range opts.Handlers {
 		w.handlers[kind] = h
 	}

@@ -67,10 +67,10 @@ func TestOpenTickets(t *testing.T) {
 	sbx, name := hostingSandbox(t, s)
 	ctx := t.Context()
 
-	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.ID, db.ViewDesktop, viewTicketHash(1)); err != nil {
+	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.OwnerID, sbx.ID, db.ViewDesktop, viewTicketHash(1)); err != nil {
 		t.Fatalf("issue desktop ticket: %v", err)
 	}
-	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.ID, db.ViewBrowser, viewTicketHash(2)); err != nil {
+	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.OwnerID, sbx.ID, db.ViewBrowser, viewTicketHash(2)); err != nil {
 		t.Fatalf("issue browser ticket: %v", err)
 	}
 	for n, kind := range map[int]db.ViewKind{1: db.ViewDesktop, 2: db.ViewBrowser} {
@@ -97,7 +97,7 @@ func TestOpenTickets(t *testing.T) {
 	if got, err := s.EdgeOpenTicket(ctx, name, viewTicketHash(1)); err != nil || !got.Current {
 		t.Errorf("a desktop ticket after the browser epoch moved: %+v, %v, want current", got, err)
 	}
-	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.ID, db.ViewBrowser, viewTicketHash(3)); err != nil {
+	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.OwnerID, sbx.ID, db.ViewBrowser, viewTicketHash(3)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.EdgeOpenTicket(ctx, name, viewTicketHash(2)); !errors.Is(err, db.ErrNotFound) {
@@ -113,16 +113,16 @@ func TestOpenTicketsRefusals(t *testing.T) {
 	sbx, _ := hostingSandbox(t, s)
 	ctx := t.Context()
 	stranger := uuid.MustParse("018f4b1c-7e2d-7a3b-9c4d-0000000000ff")
-	if err := s.IssueOpenTicket(ctx, stranger, sbx.ID, db.ViewDesktop, viewTicketHash(1)); !errors.Is(err, db.ErrNotFound) {
+	if err := s.IssueOpenTicket(ctx, stranger, stranger, sbx.ID, db.ViewDesktop, viewTicketHash(1)); !errors.Is(err, db.ErrNotFound) {
 		t.Errorf("foreign owner: %v, want ErrNotFound", err)
 	}
-	if err := s.IssueOpenTicket(ctx, uuid.Nil(), sbx.ID, db.ViewDesktop, viewTicketHash(1)); !errors.Is(err, db.ErrNoOwner) {
+	if err := s.IssueOpenTicket(ctx, uuid.Nil(), sbx.OwnerID, sbx.ID, db.ViewDesktop, viewTicketHash(1)); !errors.Is(err, db.ErrNoOwner) {
 		t.Errorf("no owner: %v, want ErrNoOwner", err)
 	}
-	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.ID, "files", viewTicketHash(1)); err == nil {
+	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.OwnerID, sbx.ID, "files", viewTicketHash(1)); err == nil {
 		t.Error("an unknown view was accepted")
 	}
-	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.ID, db.ViewDesktop, []byte("short")); err == nil {
+	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.OwnerID, sbx.ID, db.ViewDesktop, []byte("short")); err == nil {
 		t.Error("a short hash was accepted")
 	}
 }
@@ -134,7 +134,7 @@ func TestOpenTicketsBounded(t *testing.T) {
 	sbx, name := hostingSandbox(t, s)
 	ctx := t.Context()
 	for n := range 60 {
-		if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.ID, db.ViewDesktop, viewTicketHash(n)); err != nil {
+		if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.OwnerID, sbx.ID, db.ViewDesktop, viewTicketHash(n)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -153,7 +153,7 @@ func TestOpenTicketsBounded(t *testing.T) {
 		`UPDATE view_open_tickets SET issued_at = now() - interval '8 days' WHERE ticket_sha256 = $1`, viewTicketHash(59)); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.ID, db.ViewDesktop, viewTicketHash(100)); err != nil {
+	if err := s.IssueOpenTicket(ctx, sbx.OwnerID, sbx.OwnerID, sbx.ID, db.ViewDesktop, viewTicketHash(100)); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.EdgeOpenTicket(ctx, name, viewTicketHash(59)); !errors.Is(err, db.ErrNotFound) {

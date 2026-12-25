@@ -1,12 +1,14 @@
 package db_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -32,6 +34,34 @@ func requireStartError(t *testing.T, err error, reason string, hidden ...string)
 			t.Errorf("the failure prints %q", secret)
 		}
 	}
+}
+
+// TestListenJobsReportsRefusedConnection makes the database refuse new
+// connections: the job listener's failure says so by its SQLSTATE, as a
+// failure to open the store does, so a role that cannot start says why. It
+// needs BBRAFT_TEST_DATABASE_URL.
+func TestListenJobsReportsRefusedConnection(t *testing.T) {
+	s := dbtestOpen(t)
+	database := s.Pool().Config().ConnConfig.Database
+	// A session cannot refuse connections to its own database.
+	admin := s.Pool().Config().ConnConfig.Copy()
+	admin.Database = "postgres"
+	conn, err := pgx.ConnectConfig(t.Context(), admin)
+	if err != nil {
+		t.Fatal("connect to the postgres database failed")
+	}
+	defer conn.Close(context.WithoutCancel(t.Context()))
+	if _, err := conn.Exec(t.Context(),
+		"ALTER DATABASE "+pgx.Identifier{database}.Sanitize()+" WITH ALLOW_CONNECTIONS false"); err != nil {
+		t.Fatalf("refuse connections: %v", err)
+	}
+
+	l, err := s.ListenJobs(t.Context(), time.Second)
+	if err == nil {
+		l.Close()
+		t.Fatal("listening on a database that refuses connections succeeded")
+	}
+	requireStartError(t, err, "the database refused the connection (SQLSTATE 55000)", database)
 }
 
 // TestMigrateReportsSkippedVersions removes the three highest applied rows

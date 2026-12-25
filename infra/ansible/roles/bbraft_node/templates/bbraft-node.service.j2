@@ -15,8 +15,9 @@
 #
 {# Phase 4: the two output journal bounds are always stated too, with the
    binary's defaults (the journals live in <data dir>/output, which the node
-   makes itself). A Jinja comment, so the render differs from Phase 3 by the
-   two flags only. #}
+   makes itself), and so are the bound of a VM's console log and the inspector
+   limit. A Jinja comment, so the render differs from Phase 3 by these four
+   flags only. #}
 # bbraft-node is the root jail supervisor (A10): it runs as root with only the
 # capabilities below, and every QEMU and qemu-img attempt it starts runs jailed
 # on its own uid from -node.jail-uid-range with zero groups and capabilities,
@@ -124,6 +125,9 @@ ExecStart={{ bbraft_node_binary_path | bbraft_node_systemd_exec_quote }} \
 {% endif %}
     -node.output-journal-max {{ bbraft_node_output_journal_max_int | string | bbraft_node_systemd_exec_quote }} \
     -node.output-journal-max-per-sandbox {{ bbraft_node_output_journal_max_per_sandbox_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.console-log-max {{ bbraft_node_console_log_max_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.inspectors-max {{ bbraft_node_inspectors_max_int | string | bbraft_node_systemd_exec_quote }} \
+    -node.vsock-kick-fix {{ bbraft_node_vsock_kick_fix | bbraft_node_systemd_exec_quote }} \
     -node.jail-io-device {{ bbraft_node_jail_io_device | bbraft_node_systemd_exec_quote }}
 
 {% if bbraft_node_s3_configured | bool %}

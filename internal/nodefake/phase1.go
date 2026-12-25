@@ -201,7 +201,7 @@ func (n *Node) StartVM(ctx context.Context, req *nodev1.StartVMRequest) (*nodev1
 			n.mu.Lock()
 			defer n.mu.Unlock()
 			delete(n.boots, id)
-			if n.vms[id] != vm {
+			if bt.deleted || n.vms[id] != vm {
 				return
 			}
 			if fellBack != "" {

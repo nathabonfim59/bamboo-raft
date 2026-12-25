@@ -108,6 +108,7 @@ func (a apiForkAdmission) Fork(ctx context.Context, request api.ForkRequest) (ap
 		result, err := a.store.AdmitFork(ctx, db.ForkAdmitParams{
 			ID:                 request.SandboxID,
 			Owner:              request.Owner,
+			CreatedBy:          request.CreatedBy,
 			SourceID:           request.SourceID,
 			MachineType:        request.MachineType,
 			Name:               forkDisplayName(request.Source),

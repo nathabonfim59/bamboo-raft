@@ -5,9 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path"
-	"syscall"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/ids"
 	"github.com/nathabonfim59/bamboo-raft/internal/snapformat"
@@ -109,7 +107,7 @@ func checkRecentKeys(entries []RecentManifest) error {
 // returns nil, nil.
 func (s *Store) readRecentManifestsFile() ([]byte, error) {
 	rel := recentManifestsPath()
-	f, err := s.root.OpenFile(rel, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	f, err := openRewritten(s.root, rel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}

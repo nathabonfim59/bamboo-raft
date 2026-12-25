@@ -79,6 +79,10 @@ func TestValidateArgs(t *testing.T) {
 		{name: "qmp elsewhere", args: jailerArgvReplace(base, "-qmp", 0, "unix:/tmp/qmp.sock,server=on,wait=off"), reason: "unsupported -qmp value"},
 		{name: "qmp tcp", args: jailerArgvReplace(base, "-qmp", 0, "tcp:0.0.0.0:4444,server=on,wait=off"), reason: "unsupported -qmp value"},
 		{name: "serial log elsewhere", args: jailerArgvReplace(base, "-chardev", 0, "file,id=serial0,path=/control/x,append=on"), reason: "unsupported -chardev value"},
+		{name: "unbounded serial log", args: jailerArgvReplace(base, "-chardev", 0, jailerOldChardev), reason: "unsupported -chardev value"},
+		{name: "console socket elsewhere", args: jailerArgvReplace(base, "-chardev", 0, "socket,id=serial0,path=/tmp/tty.sock,server=on,wait=off"), reason: "unsupported -chardev value"},
+		{name: "console socket that dials", args: jailerArgvReplace(base, "-chardev", 0, "socket,id=serial0,path=/control/tty.sock"), reason: "unsupported -chardev value"},
+		{name: "console without a reader", args: jailerArgvReplace(base, "-chardev", 0, "null,id=serial0"), reason: "unsupported -chardev value"},
 		{name: "name mismatch", args: jailerArgvReplace(base, "-name", 0, "guest=bx_other,process=bx_other"), reason: "unsupported -name value"},
 		{name: "kernel path", args: jailerArgvReplace(base, "-kernel", 0, "/boot/vmlinuz"), reason: "unsupported -kernel value"},
 		{name: "kernel wrong fd", args: jailerArgvReplace(base, "-kernel", 0, "/proc/self/fd/8"), reason: "unsupported -kernel value"},
@@ -146,6 +150,48 @@ func TestValidateArgs(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.reason) {
 				t.Fatalf("validateArgs = %v, want %q", err, tt.reason)
+			}
+		})
+	}
+}
+
+// jailerOldChardev is the -chardev value of every launch before the node read
+// the console itself: QEMU appends to the log without a bound.
+const jailerOldChardev = "file,id=serial0,path=/serial.log,append=on"
+
+// TestOldChardevOnlyRecovered: a QEMU an older node launched is still proven by
+// its argv after an upgrade, as a VM and as a maintenance session, while no
+// launch may use that form any more.
+func TestOldChardevOnlyRecovered(t *testing.T) {
+	disks := []string{"base", "overlay"}
+	qcow := []bool{true, true}
+	vm := jailerArgs(jailerMaintFDOnly(false, disks...), qcow)
+	maint := jailerMaintArgs(jailerMaintFDOnly(true, disks...), qcow)
+	for _, tt := range []struct {
+		name        string
+		args        []string
+		validate    func(string, []string, []string) error
+		maintenance bool
+	}{
+		{name: "vm", args: vm, validate: ValidateArgv},
+		{name: "maintenance", args: maint, validate: ValidateMaintenanceArgv, maintenance: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if err := tt.validate(jailerArgvID, tt.args, disks); err != nil {
+				t.Fatalf("today's argv refused: %v", err)
+			}
+			old := jailerArgvReplace(tt.args, "-chardev", 0, jailerOldChardev)
+			if err := tt.validate(jailerArgvID, old, disks); err != nil {
+				t.Fatalf("an older node's argv refused: %v", err)
+			}
+			elsewhere := jailerArgvReplace(tt.args, "-chardev", 0, "file,id=serial0,path=/control/x,append=on")
+			if err := tt.validate(jailerArgvID, elsewhere, disks); err == nil {
+				t.Fatal("a recovered argv with its log elsewhere accepted")
+			}
+			launch := jailerMaintFDOnly(tt.maintenance, disks...)
+			launch.Args = old
+			if err := validateArgs(launch, qcow); err == nil || !strings.Contains(err.Error(), "unsupported -chardev value") {
+				t.Fatalf("a launch with the old chardev = %v, want a refusal", err)
 			}
 		})
 	}

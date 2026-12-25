@@ -39,6 +39,9 @@ type APIClient interface {
 	Limits(ctx context.Context) (api.LimitsResponse, error)
 	CreateSandbox(ctx context.Context, req api.CreateSandboxRequest) (api.CreateSandboxResponse, error)
 	GetSandbox(ctx context.Context, id string) (api.SandboxInfoResponse, error)
+	// SandboxUsage reads the machine time one sandbox used; query takes
+	// since and until.
+	SandboxUsage(ctx context.Context, id string, query url.Values) (api.SandboxUsageResponse, error)
 	ListSandboxes(ctx context.Context, query url.Values) (api.SandboxListResponse, error)
 	DeleteSandbox(ctx context.Context, id string) (api.DeletionOperationResponse, error)
 	GetDeletionOperation(ctx context.Context, id string) (api.DeletionOperationResponse, error)
@@ -60,6 +63,10 @@ type APIClient interface {
 	// ForkSnapshot forks from one named snapshot (the extension route).
 	ForkSnapshot(ctx context.Context, snapshotID string, req api.ForkSandboxRequest) (api.SandboxActionResponse, error)
 	RecoverSandbox(ctx context.Context, id string) (api.RecoverResponse, error)
+	// ShareSandbox and UnshareSandbox change who may use an organization's
+	// sandbox. With wipe the share is the extension route.
+	ShareSandbox(ctx context.Context, id string, wipe bool) (api.ShareResponse, error)
+	UnshareSandbox(ctx context.Context, id string) (api.UnshareResponse, error)
 	UpdateSandbox(ctx context.Context, id string, req api.UpdateSandboxRequest) (api.SandboxInfoResponse, error)
 	CreateSnapshotShare(ctx context.Context, name string) (api.SnapshotShareCreatedResponse, error)
 	ListSnapshotShares(ctx context.Context, name string) (api.SnapshotShareListResponse, error)
@@ -70,6 +77,7 @@ type APIClient interface {
 	HideHostedPort(ctx context.Context, id string, port int) (api.HostedPortHiddenResponse, error)
 	SandboxDesktop(ctx context.Context, id string, req api.DesktopRequest) (DesktopResponse, error)
 	SandboxBrowser(ctx context.Context, id string, req api.BrowserRequest) (BrowserResponse, error)
+	StartDesktop(ctx context.Context, id string, req api.DesktopStartRequest) (DesktopStartResponse, error)
 	OpenRawPort(ctx context.Context, id string, port int, protocol string) (api.RawPortResponse, error)
 	ListRawPorts(ctx context.Context, id string) (api.RawPortListResponse, error)
 	CloseRawPort(ctx context.Context, id, protocol string, port int) (api.RawPortClosedResponse, error)
@@ -79,6 +87,8 @@ type APIClient interface {
 	ListWebhooks(ctx context.Context) (api.WebhookListResponse, error)
 	RotateWebhookSecret(ctx context.Context, id string) (api.WebhookSecretResponse, error)
 	DeleteWebhook(ctx context.Context, id string) (api.WebhookDeleteResponse, error)
+
+	OrgClient
 
 	// API keys. The answers of CreateAPIKey and RotateAPIKey hold a secret: print
 	// it only where apikey.go says.

@@ -229,17 +229,33 @@ func TestPhase2StateCorruptIsReplaced(t *testing.T) {
 		}
 	}
 
-	// A symlink in place of the state is not followed.
-	target := filepath.Join(t.TempDir(), "elsewhere")
-	if err := os.WriteFile(target, []byte(`{"schemaVersion":1}`), 0o600); err != nil {
+	// A symlink in place of the state is not followed. The link is relative
+	// and stays inside the data directory (os.Root refuses an absolute one
+	// whatever the open does), and the state it names is valid.
+	target := filepath.Join(s.VMDir(id), "elsewhere")
+	valid := []byte(`{"schemaVersion":1}`)
+	if err := os.WriteFile(target, valid, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(path)
-	if err := os.Symlink(target, path); err != nil {
+	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.ReadPhase2(id); err == nil {
-		t.Fatal("ReadPhase2 followed a symlink")
+	if err := os.Symlink("elsewhere", path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadPhase2(id); !errors.Is(err, ErrPhase2StateCorrupt) {
+		t.Fatalf("ReadPhase2 of a symlink = %v, want ErrPhase2StateCorrupt", err)
+	}
+	// The next update replaces the link and leaves what it names alone.
+	if err := s.SetFullScanNext(id); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		t.Fatalf("the state after an update = %v, %v; want a regular file", info, err)
+	}
+	if raw, err := os.ReadFile(target); err != nil || string(raw) != string(valid) {
+		t.Fatalf("the link's target = %q, %v; want it unchanged", raw, err)
 	}
 }
 

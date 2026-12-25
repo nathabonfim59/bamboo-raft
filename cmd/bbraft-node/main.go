@@ -296,6 +296,7 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 	}
 
 	var jm *jailer.Manager
+	var reclaimer *node.JailReclaimer
 	var qemuVersion string
 	// machine is the versioned type the q35 alias means on this QEMU, resolved
 	// by the CPU probe; every guest boot uses it.
@@ -314,7 +315,7 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 		if err != nil {
 			return err
 		}
-		jm, qemuVersion = ev.jailer, ev.evidence.QEMUVersion
+		jm, reclaimer, qemuVersion = ev.jailer, ev.reclaimer, ev.evidence.QEMUVersion
 		machine = ev.evidence.Machine
 		host = ev.evidence.Host
 		phase2 = ev.evidence.Phase2
@@ -409,7 +410,10 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 
 		OutputJournalMax:           o.outputJournalMax,
 		OutputJournalMaxPerSandbox: o.outputJournalMaxPerSandbox,
+		ConsoleLogMax:              o.consoleLogMax,
 		MemorySnapshotsMax:         o.memorySnapshotsMax,
+		InspectorsMax:              uint32(o.inspectorsMax),
+		VsockKickFix:               o.vsockKickFix,
 		Phase2:                     phase2,
 
 		PortStreamsPerVM:     uint32(o.portStreamsPerVM),
@@ -425,6 +429,7 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 	if jm != nil {
 		admitted := host
 		cfg.Jailer = jm
+		cfg.JailScratch = reclaimer
 		cfg.QemuVersion = qemuVersion
 		cfg.HostCPU = &admitted
 		cfg.JailBinary = jail.Binary
@@ -503,8 +508,9 @@ func runWithDeps(ctx context.Context, args []string, stderr io.Writer, d deps) (
 
 // jailStart is what a successful jailed startup admitted.
 type jailStart struct {
-	jailer   *jailer.Manager
-	evidence node.CPUEvidence
+	jailer    *jailer.Manager
+	reclaimer *node.JailReclaimer
+	evidence  node.CPUEvidence
 }
 
 // startJail runs the jailed startup sequence and returns the closers of
@@ -590,7 +596,7 @@ func startJail(ctx context.Context, d deps, o *options, plan *jailPlan, cpu *qem
 		"pid", ev.PID,
 		"jailed", true,
 	)
-	return jailStart{jailer: jm, evidence: ev}, closeAll, nil
+	return jailStart{jailer: jm, reclaimer: rc, evidence: ev}, closeAll, nil
 }
 
 // cpuRealizeError reports a refused CPU probe, with QEMU's diagnostic and,

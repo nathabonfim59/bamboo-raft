@@ -219,6 +219,65 @@ func (s *Store) HostedPorts(ctx context.Context, owner uuid.UUID, sandboxID stri
 	return out, nil
 }
 
+// RenewHostedPortTokens is [Store.HostedPorts] for an answer that writes the
+// ports' URLs: it first stores the token hash of each protected port whose token
+// was retired (migration 00076: someone lost the use of the sandbox, the epoch
+// moved and the hash went), at the port's current epoch, so that the URL it
+// answers works. tokenSHA256 returns the hash of a port's token at an epoch; it
+// must be a pure function. The rows are read in the same transaction, under the
+// locks of the renewal, so a retirement that comes after it retires what it
+// wrote.
+func (s *Store) RenewHostedPortTokens(ctx context.Context, owner uuid.UUID, sandboxID string, tokenSHA256 func(port int, epoch uint) []byte) ([]HostedPort, error) {
+	if owner == uuid.Nil() {
+		return nil, ErrNoOwner
+	}
+	var out []HostedPort
+	err := s.runTx(ctx, "renew hosted port tokens", func(ctx context.Context, tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `
+			SELECT port, token_epoch FROM hosted_ports
+			WHERE owner_id = $1 AND sandbox_id = $2 AND NOT public AND token_sha256 IS NULL
+			ORDER BY port FOR UPDATE`, owner, sandboxID)
+		if err != nil {
+			return fmtError("read retired hosted tokens", err)
+		}
+		type retired struct {
+			Port  int
+			Epoch int64
+		}
+		due, err := pgx.CollectRows(rows, pgx.RowToStructByPos[retired])
+		if err != nil {
+			return fmtError("read retired hosted tokens", err)
+		}
+		for _, r := range due {
+			hash := tokenSHA256(r.Port, uint(r.Epoch))
+			if len(hash) != sha256.Size {
+				return fmt.Errorf("%w: token hash length", errInvalidHostedPort)
+			}
+			if _, err := tx.Exec(ctx, `
+				UPDATE hosted_ports SET token_sha256 = $4
+				WHERE sandbox_id = $1 AND port = $2 AND token_epoch = $3 AND token_sha256 IS NULL AND NOT public`,
+				sandboxID, r.Port, r.Epoch, hash); err != nil {
+				return fmtError("renew hosted token", err)
+			}
+		}
+		rows, err = tx.Query(ctx,
+			`SELECT `+hostedPortCols+` FROM hosted_ports WHERE owner_id = $1 AND sandbox_id = $2 ORDER BY port`,
+			owner, sandboxID)
+		if err != nil {
+			return fmtError("list hosted ports", err)
+		}
+		out, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (HostedPort, error) { return scanHostedPort(row) })
+		if err != nil {
+			return fmtError("list hosted ports", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // HideHostedPort stops routing a port of a live sandbox, keeping its token
 // epoch and hash. Hiding a hidden port changes nothing and succeeds. A
 // missing, foreign or deleted sandbox answers [ErrNotFound]; a port that was
@@ -246,26 +305,31 @@ func (s *Store) HideHostedPort(ctx context.Context, owner uuid.UUID, sandboxID s
 	})
 }
 
+// walletOpenSQL says that the wallet of a sandbox s, a person or an
+// organization, is not suspended. Every read of the edge has it: a suspended
+// account's sandboxes have no address on the network.
+const walletOpenSQL = `NOT EXISTS (SELECT 1 FROM accounts w WHERE w.id = s.owner_id AND w.suspended_at IS NOT NULL)`
+
 // EdgeRoute resolves the route of one hosted port by the sandbox's current
 // subdomain. It is not owner-scoped: the edge only knows the host name. An
-// unknown subdomain, a deleted sandbox and a port never hosted answer
-// [ErrNotFound]; a hidden port is returned with Hidden set.
+// unknown subdomain, a deleted sandbox, one of a suspended account and a port
+// never hosted answer [ErrNotFound]; a hidden port is returned with Hidden set.
 func (s *Store) EdgeRoute(ctx context.Context, subdomain string, port int) (EdgeRoute, error) {
 	return scanEdgeRoute(s.pool.QueryRow(ctx, `
 		SELECT s.id, s.owner_id, s.node_id, s.state, h.public, h.localhost, h.token_sha256, h.hidden_at IS NOT NULL
 		FROM sandboxes s JOIN hosted_ports h ON h.sandbox_id = s.id AND h.port = $2
-		WHERE s.subdomain = $1 AND s.deleted_at IS NULL`, subdomain, port))
+		WHERE s.subdomain = $1 AND s.deleted_at IS NULL AND `+walletOpenSQL, subdomain, port))
 }
 
 // EdgeDesktopRoute resolves the desktop route of a sandbox by its current
 // subdomain. The desktop is always relayed to the sandbox's loopback and is
-// never hidden. An unknown subdomain and a deleted sandbox answer
-// [ErrNotFound].
+// never hidden. An unknown subdomain, a deleted sandbox and one of a suspended
+// account answer [ErrNotFound].
 func (s *Store) EdgeDesktopRoute(ctx context.Context, subdomain string) (EdgeRoute, error) {
 	return scanEdgeRoute(s.pool.QueryRow(ctx, `
-		SELECT id, owner_id, node_id, state, desktop_public, true, desktop_token_sha256, false
-		FROM sandboxes
-		WHERE subdomain = $1 AND deleted_at IS NULL`, subdomain))
+		SELECT s.id, s.owner_id, s.node_id, s.state, s.desktop_public, true, s.desktop_token_sha256, false
+		FROM sandboxes s
+		WHERE s.subdomain = $1 AND s.deleted_at IS NULL AND `+walletOpenSQL, subdomain))
 }
 
 func scanEdgeRoute(row scanner) (EdgeRoute, error) {

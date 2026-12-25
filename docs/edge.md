@@ -51,7 +51,8 @@ has to listen on all interfaces. `localhost` makes it connect to the sandbox's
 loopback instead.
 
 The server needs `-edge.domain` for any of this. Without it, asking to host a
-port or to open a desktop answers `409 hosting_disabled`.
+port or to open a desktop answers `409 hosting_disabled`. The desktop still opens
+through SSH: see [Without an edge domain](#without-an-edge-domain).
 
 ## Private and public access
 
@@ -67,6 +68,40 @@ is specific to one sandbox and one port. Hosting the same port again returns
 the same URL, also after it was hidden. Making a port public retires its token;
 making it private again issues a new one. The server stores only a hash of the
 token.
+
+**A loss of access retires the tokens.** Every member who may use a sandbox can
+read its private URLs, so when somebody who could read them loses that use, the
+tokens of every private port of the sandbox retire at once, hidden ports
+included:
+
+| What happens | Whose tokens retire |
+|---|---|
+| a member leaves or is removed | every private port of every sandbox of the organization |
+| a person's account is suspended | every private port of every organization they are in |
+| the sandbox is unshared, shared with the wipe, or gets its creator's logins | every private port of that sandbox |
+
+An old URL and its cookie then answer `401`, and an open connection admitted by
+the old token (a WebSocket, a long response) is closed within 10 seconds. The
+members who still may use the sandbox get the new URL from `GET
+/api/v1/sandboxes/{sandboxId}/ports` or `POST /api/v1/sandboxes/{sandboxId}/host`.
+A role change retires nothing, because no role takes the use of a sandbox away,
+and neither does an organization's own suspension, during which its ports answer
+nothing anyway. A connection that a public port let in, without a token, ends
+within 10 seconds of the port being made private again.
+
+### What ends when
+
+The edge checks every open connection every 5 seconds, so each of these closes
+what it ends within 10 seconds; new requests are refused at once.
+
+| Change | Desktop and browser views | Private hosted ports | Public views and ports |
+|---|---|---|---|
+| a member leaves or is removed | their links and open views | every token of the organization's sandboxes | nothing |
+| a person's account is suspended | their links and open views, in every organization | every token of every organization they are in | nothing |
+| a sandbox is unshared, shared with the wipe, or gets its creator's logins | the links and open views of everyone but its creator | every token of that sandbox | nothing |
+| a view or port is made private again | nothing else | nothing | every connection it let in |
+| a port's token is retired (any row above) | nothing | every connection of that token | nothing |
+| a view is made public | every link and session of it (its epoch moves) | nothing | nothing |
 
 What the edge does with a valid `?_token=` depends on the request:
 
@@ -122,6 +157,33 @@ The strongest setup is a separate registrable domain, for example the API at
 the same site as your API host. A subdomain such as `on.example.com` works, but
 then every sandbox shares a site with `api.example.com`.
 
+## Without an edge domain
+
+The desktop and the browser-only view need no domain when you open them through
+SSH:
+
+```sh
+bbraft desktop bx_23456789 --forward --open    # http://127.0.0.1:6080/vnc.html?...
+bbraft browser bx_23456789 --forward --local 7000
+```
+
+The command starts the view (`POST
+/api/bbraft/sandboxes/{sandboxId}/desktop/start`), forwards its port to this
+machine with the SSH client, like [`bbraft forward`](cli.md#port-forwarding), and
+runs until you interrupt it. Nothing is hosted and no ticket is made: the address
+answers only on the machine that runs the command, to every user of that
+machine, and SSH decides who gets that far. It needs the `desktop` and the `ssh`
+key actions, and a server that has the call; an older one answers `404`.
+
+On an older server, start the desktop by hand:
+
+```sh
+bbraft exec bx_23456789 -- sudo systemctl start bbraft-desktop.service
+bbraft forward bx_23456789 --remote 6080
+```
+
+Then open `http://127.0.0.1:6080/vnc.html?autoconnect=1&resize=remote`.
+
 ## Desktop and browser-only view
 
 `bbraft desktop ID` (or `POST /api/v1/sandboxes/{sandboxId}/desktop`) starts the
@@ -158,12 +220,25 @@ Both need a node and a guest image with the feature; see
 - The cookie admits every later request, WebSockets included, with no time
   window: an open session and its reconnects continue. It stops working when
   the view's epoch moves (making the view public, then protecting it again),
-  or when its ticket row is swept (a week after issue, or when the sandbox is
-  deleted). The Origin rule applies to its upgrades and writes.
+  when its ticket row is swept (a week after issue, or when the sandbox is
+  deleted), or when **the person the ticket was issued to may no longer use the
+  sandbox**: they left the organization or were removed, their account was
+  suspended, or the sandbox was unshared, shared with the wipe or got its
+  creator's logins. The Origin rule applies to its upgrades and writes.
+- **An open view ends with the access.** While a desktop or browser-view
+  connection is open the edge checks every 5 seconds that the ticket's person
+  still may use the view at its epoch, and closes the connection once not:
+  within 10 seconds of the change. A check that fails (the database is out of
+  reach) is logged and tried again; it closes nothing. All the connections of
+  one person to one view share one check.
+- A ticket from before migration 00076 names no person and opens nothing:
+  request a new URL.
 - A request with a `?_token=` query on these hosts is refused with `410` and a
   page saying the link is an old form: request a new URL. It is never relayed.
   Hosted ports keep `?_token=`.
-- A `public` view has no gate: no ticket, no cookie.
+- A `public` view has no gate: no ticket, no cookie. Its open connections end
+  within 10 seconds of the view being protected again; whoever may still use it
+  reconnects through a new link.
 
 The sandbox never sees the cookie: the edge removes it before forwarding.
 

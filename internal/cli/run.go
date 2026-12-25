@@ -34,6 +34,9 @@ const (
 	runKeepPatchAttempts             = 2
 	runDefaultCwd                    = "/home/user"
 	runExitCancelled                 = 130
+
+	// runUsageTimeout bounds the read of the cost, which delays the delete.
+	runUsageTimeout = 5 * time.Second
 )
 
 // errRunSetupTimeout and errRunCleanupTimeout let the command tell its own
@@ -101,6 +104,9 @@ type runCommandOptions struct {
 }
 
 // runSummaryEvent is the single terminal JSON Lines object of `run --json`.
+// It has exactly the reference members. Dollars is always a number: 0 also when
+// the server has no price or did not say what the sandbox cost, which only the
+// human line tells apart.
 type runSummaryEvent struct {
 	Event          string  `json:"event"`
 	ExitCode       int     `json:"exitCode"`
@@ -108,6 +114,43 @@ type runSummaryEvent struct {
 	Dollars        float64 `json:"dollars"`
 	SandboxType    string  `json:"sandboxType"`
 	Deleted        bool    `json:"deleted"`
+}
+
+// runCost is what the server said the run's sandbox cost. The zero value is a
+// cost that could not be read.
+type runCost struct {
+	read    bool
+	priced  bool
+	dollars float64
+}
+
+// String is the cost as the human summary line writes it.
+func (c runCost) String() string {
+	switch {
+	case !c.read:
+		return "cost unknown"
+	case !c.priced:
+		return "$0 (no price set)"
+	default:
+		return fmt.Sprintf("$%.4f", c.dollars)
+	}
+}
+
+// runReadCost reads what the sandbox cost so far. It is called before the
+// delete, because a deleted sandbox has no usage route. A server that does not
+// answer within runUsageTimeout, or not for this sandbox, leaves the cost
+// unread: the run's outcome and its cleanup do not depend on it.
+func (a *App) runReadCost(ctx context.Context, client APIClient, id string) runCost {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), runUsageTimeout)
+	defer cancel()
+	usage, err := client.SandboxUsage(ctx, id, nil)
+	if err != nil || usage.SandboxID != id {
+		return runCost{}
+	}
+	if usage.SecondsPerDollar <= 0 {
+		return runCost{read: true}
+	}
+	return runCost{read: true, priced: true, dollars: usage.Dollars}
 }
 
 // runErrorEvent is the safe JSON error line of `run --json`.
@@ -554,6 +597,7 @@ func (a *App) runFinish(ctx context.Context, client APIClient, id, sandboxType s
 	deleted := false
 	kept := false
 	var cleanupErr error
+	cost := a.runReadCost(ctx, client, id)
 
 	if keep {
 		keepCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), runCleanupTimeout, errRunCleanupTimeout)
@@ -605,7 +649,7 @@ func (a *App) runFinish(ctx context.Context, client APIClient, id, sandboxType s
 	case kept:
 		disposition = runKept
 	}
-	if a.runWriteSummary(code, elapsed, sandboxType, id, disposition) {
+	if a.runWriteSummary(code, elapsed, sandboxType, id, disposition, cost) {
 		writeFailed = true
 	}
 	if code == 0 && writeFailed {
@@ -716,7 +760,7 @@ func (a *App) runReportError(err error) bool {
 
 // runWriteSummary writes the one terminal reference line: JSON on stdout in
 // explicit JSON mode, otherwise the human line on stderr.
-func (a *App) runWriteSummary(code int, elapsed time.Duration, sandboxType, id string, disposition runDisposition) (failed bool) {
+func (a *App) runWriteSummary(code int, elapsed time.Duration, sandboxType, id string, disposition runDisposition, cost runCost) (failed bool) {
 	seconds := max(int64(elapsed/time.Second), 0)
 	deleted := disposition == runDeleted
 	if a.out.ExplicitJSON {
@@ -724,7 +768,7 @@ func (a *App) runWriteSummary(code int, elapsed time.Duration, sandboxType, id s
 			Event:          "summary",
 			ExitCode:       code,
 			ElapsedSeconds: seconds,
-			Dollars:        0,
+			Dollars:        cost.dollars,
 			SandboxType:    sandboxType,
 			Deleted:        deleted,
 		})
@@ -742,7 +786,7 @@ func (a *App) runWriteSummary(code int, elapsed time.Duration, sandboxType, id s
 	case runKept:
 		status = id + " kept"
 	}
-	line := fmt.Sprintf("exit %d · %dm %ds · %s · $0 · %s\n", code, seconds/60, seconds%60, sandboxType, status)
+	line := fmt.Sprintf("exit %d · %dm %ds · %s · %s · %s\n", code, seconds/60, seconds%60, sandboxType, cost, status)
 	n, writeErr := io.WriteString(a.opts.Stderr, line)
 	return writeErr != nil || n != len(line)
 }

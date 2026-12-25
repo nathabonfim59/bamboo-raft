@@ -174,6 +174,37 @@ func TestFailedProvisionReconciliationRecordsErrorAndReleases(t *testing.T) {
 	}
 }
 
+// TestProvisionOutOfAttemptsIsLogged spends a provision's only attempt: the
+// reaper fails the sandbox and says why, once, though every round reads the
+// failed job again. It needs BBRAFT_TEST_DATABASE_URL.
+func TestProvisionOutOfAttemptsIsLogged(t *testing.T) {
+	e := newLifecycleEnv(t)
+	e.registerNode(t, "node-a", db.Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: 20})
+	e.startNode(t, "node-a")
+	own := e.owner(t)
+	res := e.createSandbox(t, own, "node-a", 1)
+	job, err := e.store.ClaimJob(t.Context(), "busy-worker", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.store.RetryJob(t.Context(), job.ID, "busy-worker", job.LeaseToken, 0, "sandbox guard unavailable"); err != nil {
+		t.Fatal(err)
+	}
+
+	var logs bytes.Buffer
+	w := e.worker(t, lifecycle.Options{Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+	w.ReapOnce(t.Context())
+	w.ReapOnce(t.Context())
+
+	if sbx := e.sandbox(t, own, res.Sandbox.ID); sbx.State != db.StateError || sbx.ErrorReason != "provision_failed" {
+		t.Fatalf("reconciled sandbox: state=%s reason=%q", sbx.State, sbx.ErrorReason)
+	}
+	want := `level=WARN msg="provision gave up" sandbox=` + res.Sandbox.ID + ` attempts=1 reason="sandbox guard unavailable"`
+	if n := strings.Count(logs.String(), want); n != 1 {
+		t.Fatalf("%d records of the give-up, want 1 of %s in:\n%s", n, want, logs.String())
+	}
+}
+
 func TestFailedDeleteReconciliationBlocksAndRequeues(t *testing.T) {
 	e := newLifecycleEnv(t)
 	e.registerNode(t, "node-a", db.Resources{VCPUs: 4, MemoryMiB: 4096, DiskGiB: 20})

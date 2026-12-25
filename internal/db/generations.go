@@ -487,6 +487,8 @@ type GenerationListQuery struct {
 	// non-deleted sandbox of the owner. A missing or deleted sandbox lists
 	// nothing: callers that need a 404 look the sandbox up first.
 	SandboxID string
+	// Scope limits the listing to the sandboxes the caller may see it of.
+	Scope     SandboxScope
 	Limit     int  // 1..200, default 50; out-of-range values are clamped
 	Ascending bool // default is newest first
 	After     *GenerationCursor
@@ -502,6 +504,12 @@ func (s *Store) ListGenerations(ctx context.Context, q GenerationListQuery) ([]G
 	if q.SandboxID != "" {
 		args = append(args, q.SandboxID)
 		owned += ` AND id = $2`
+	}
+	for _, condition := range q.Scope.conditions("", func(arg any) string {
+		args = append(args, arg)
+		return "$" + strconv.Itoa(len(args))
+	}) {
+		owned += ` AND ` + condition
 	}
 	where := []string{
 		"owner_id = $1", "status = 'completed'", "purged_at IS NULL", "deleted_at IS NULL",

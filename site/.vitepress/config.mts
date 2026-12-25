@@ -123,6 +123,7 @@ export default defineConfig({
           { text: 'Upgrade checklist', link: '/upgrade-checklist' },
           { text: 'Accounts and API keys', link: '/accounts' },
           { text: 'Scoped API keys', link: '/api-keys' },
+          { text: 'Organizations', link: '/orgs' },
           { text: 'Guest image', link: '/guest-image' },
           { text: 'Integrated agents', link: '/integrated-agents' },
           { text: 'AI credentials', link: '/ai-credentials' },

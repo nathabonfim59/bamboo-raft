@@ -49,6 +49,18 @@ type fakeNetwork struct {
 	releases []string
 	keeps    [][]string
 	files    []*os.File
+	// ingresses is the IngressState of every SetupIngress; closes logs every
+	// SetIngressClosed as "<id> closed" or "<id> open", and closeErr, when
+	// set, fails them.
+	ingresses []nodenet.IngressState
+	closes    []string
+	closeErr  error
+	// events orders SetIngressClosed ("closed <id>", "open <id>") against
+	// Reconcile ("reconcile").
+	events []string
+	// beforeClose, when set, runs at the start of SetIngressClosed, outside
+	// the fake's lock: a test blocks the call there.
+	beforeClose func()
 
 	// openErr, when set, fails OpenIngress of a held allocation.
 	openErr error
@@ -137,7 +149,14 @@ func (f *fakeNetwork) allocLocked(id string) nodenet.Allocation {
 	return a
 }
 
+// Setup is SetupIngress with a hold only, as the tests that plant an
+// allocation call it.
 func (f *fakeNetwork) Setup(ctx context.Context, sandboxID string, holdIngress bool) (*nodenet.Lease, error) {
+	return f.SetupIngress(ctx, sandboxID, nodenet.IngressState{Held: holdIngress})
+}
+
+// SetupIngress records the ingress state of each start in ingresses.
+func (f *fakeNetwork) SetupIngress(ctx context.Context, sandboxID string, ingress nodenet.IngressState) (*nodenet.Lease, error) {
 	f.mu.Lock()
 	if f.setupErr != nil {
 		err := f.setupErr
@@ -145,8 +164,10 @@ func (f *fakeNetwork) Setup(ctx context.Context, sandboxID string, holdIngress b
 		return nil, err
 	}
 	a := f.allocLocked(sandboxID)
-	a.IngressHeld = holdIngress
+	a.IngressHeld = ingress.Held
+	a.IngressClosed = ingress.Closed
 	f.allocs[sandboxID] = a
+	f.ingresses = append(f.ingresses, ingress)
 	f.setups = append(f.setups, sandboxID)
 	gate := f.gate
 	uncertain := f.uncertainErr
@@ -221,6 +242,60 @@ func (f *fakeNetwork) OpenIngress(_ context.Context, sandboxID string) error {
 	return nil
 }
 
+// SetIngressClosed sets the closed flag of an existing allocation; without
+// one it changes nothing, as nodenet does. Every call is logged.
+func (f *fakeNetwork) SetIngressClosed(_ context.Context, sandboxID string, closed bool) error {
+	f.mu.Lock()
+	before := f.beforeClose
+	f.mu.Unlock()
+	if before != nil {
+		before()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	word := "open"
+	if closed {
+		word = "closed"
+	}
+	f.closes = append(f.closes, sandboxID+" "+word)
+	f.events = append(f.events, word+" "+sandboxID)
+	if f.closeErr != nil {
+		return f.closeErr
+	}
+	if a, ok := f.allocs[sandboxID]; ok {
+		a.IngressClosed = closed
+		f.allocs[sandboxID] = a
+	}
+	return nil
+}
+
+// ingressClosed is the closed flag of the sandbox's allocation.
+func (f *fakeNetwork) ingressClosed(sandboxID string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.allocs[sandboxID].IngressClosed
+}
+
+// closeLog and ingressLog return the SetIngressClosed calls and the ingress
+// states of the starts so far.
+func (f *fakeNetwork) closeLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.closes)
+}
+
+func (f *fakeNetwork) eventLog() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.events)
+}
+
+func (f *fakeNetwork) ingressLog() []nodenet.IngressState {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.ingresses)
+}
+
 func (f *fakeNetwork) Release(_ context.Context, sandboxID string) error {
 	f.mu.Lock()
 	f.releases = append(f.releases, sandboxID)
@@ -269,6 +344,7 @@ func (f *fakeNetwork) Reconcile(_ context.Context, live []string) (nodenet.Recon
 	f.mu.Lock()
 	keep := slices.Compact(slices.Sorted(slices.Values(live)))
 	f.keeps = append(f.keeps, slices.Clone(keep))
+	f.events = append(f.events, "reconcile")
 	f.reconcileCalls++
 	err := f.reconcileErr
 	if err != nil && f.reconcileErrFrom > 0 && f.reconcileCalls < f.reconcileErrFrom {

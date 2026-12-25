@@ -230,6 +230,19 @@ const (
 	kvmKillerDonePath    = "/dev/shm/bbraft-agent-kill-done"
 )
 
+// kvmAgentPIDCommand prints the guest agent's PID. Other units of the image run
+// the same binary under the same name, and so does the agent's file helper. The
+// agent is the process that systemd started and that is in bbraft-guest.service
+// or its group "agent", never "commands": the rule of pickAgent and inUnit in
+// testdata/freezereport. Every process of the name goes to stderr with its
+// cgroup, for a pick that fails. It only reads, so it works on a frozen root.
+const kvmAgentPIDCommand = `for p in $(pgrep -x bbraft-guest); do
+	echo "$p $(grep '^0::' /proc/$p/cgroup)" >&2
+done
+for p in $(pgrep -x -P 1 bbraft-guest); do
+	if grep -Eq '^0::.*/bbraft-guest\.service(/agent)?$' /proc/$p/cgroup; then echo "$p"; fi
+done`
+
 // kvmKillerScript is the prearmed privileged helper. It writes readiness,
 // waits for an explicit trigger (never a timer), then kills exactly the PID
 // passed as $4 and writes done only when the kill succeeded. The loop is
@@ -443,11 +456,13 @@ func TestKVMGuestAgentCrashDuringFreeze(t *testing.T) {
 			})
 			pollCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
+			var picked, seen string // of the last probe that answered
 			for {
 				res, err := nodetest.Exec(pollCtx, client, &nodev1.ExecRequest{
-					SandboxId: id, Command: "pgrep -x bbraft-guest", TimeoutSeconds: 2,
+					SandboxId: id, Command: kvmAgentPIDCommand, TimeoutSeconds: 2,
 				})
 				if err == nil {
+					picked, seen = res.Stdout, res.Stderr
 					pid, ok := kvmSinglePID(res.Stdout)
 					if ok && pid != oldAgentPID {
 						newAgentPID = pid
@@ -456,7 +471,7 @@ func TestKVMGuestAgentCrashDuringFreeze(t *testing.T) {
 				}
 				select {
 				case <-pollCtx.Done():
-					return fmt.Errorf("fixture: agent PID still %q after prearmed kill", oldAgentPID)
+					return fmt.Errorf("fixture: no new agent PID after the prearmed kill of %q: picked %q; the processes named bbraft-guest and their cgroups:\n%s", oldAgentPID, picked, seen)
 				case <-time.After(100 * time.Millisecond):
 				}
 			}
@@ -485,14 +500,15 @@ func TestKVMGuestAgentCrashDuringFreeze(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := nodetest.Exec(t.Context(), client, &nodev1.ExecRequest{
-		SandboxId: id, Command: "pgrep -x bbraft-guest", TimeoutSeconds: 5,
+		SandboxId: id, Command: kvmAgentPIDCommand, TimeoutSeconds: 5,
 	})
 	if err != nil {
 		t.Fatalf("read agent PID: %v", err)
 	}
+	t.Logf("processes named bbraft-guest:\n%s", res.Stderr)
 	oldAgentPID, ok := kvmSinglePID(res.Stdout)
 	if !ok {
-		t.Fatalf("agent PID output %q is not exactly one positive integer", res.Stdout)
+		t.Fatalf("agent PID output %q is not exactly one positive integer; the processes named bbraft-guest and their cgroups:\n%s", res.Stdout, res.Stderr)
 	}
 	// Arm one privileged killer in its own immediate transient unit before
 	// Freeze. A separate unit is not killed by the bbraft-guest cgroup's

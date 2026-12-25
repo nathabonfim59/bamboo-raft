@@ -40,7 +40,7 @@ func TestArgs(t *testing.T) {
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path=" + cfg.SerialPath() + ",append=on",
+		"-chardev", "socket,id=serial0,path=" + cfg.WorkDir + "/tty.sock,server=on,wait=off",
 		"-serial", "chardev:serial0",
 		"-qmp", "unix:" + cfg.QMPPath() + ",server=on,wait=off",
 		"-display", "none",
@@ -237,7 +237,7 @@ func TestArgsIsolationFlags(t *testing.T) {
 		"virtio-rng-pci",
 		"virtio-balloon-pci,free-page-reporting=on",
 		"vmgenid",
-		"file,id=serial0",
+		"socket,id=serial0",
 		"unix:" + cfg.QMPPath() + ",server=on,wait=off",
 	} {
 		if !strings.Contains(joined, want) {

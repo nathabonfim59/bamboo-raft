@@ -10,6 +10,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -794,6 +795,21 @@ func (m *Manager) runBoot(ctx context.Context, v *vm, img storage.Image, myGen u
 		if err := m.store.CommitRunning(v.id, proc.PID()); err != nil {
 			return fail(fmt.Errorf("record process identity: %w", err))
 		}
+		// Before the guest runs, and before a snapshot is loaded: a console
+		// that waits when it is restored needs its peer already (console.go).
+		phase = "attaching the console"
+		// A resume's console is not read before Resumed answered, or its bound
+		// ran out (console.go).
+		var consoleHeld chan struct{}
+		releaseConsole := func() {}
+		if load != nil {
+			consoleHeld = make(chan struct{})
+			releaseConsole = sync.OnceFunc(func() { close(consoleHeld) })
+			defer releaseConsole()
+		}
+		if err := m.attachConsole(ctx, v, proc, consoleHeld); err != nil {
+			return fail(fmt.Errorf("attach the console: %w", err))
+		}
 		if load == nil {
 			// QEMU runs paused (-S) until the dirty bitmap is in place (D2).
 			phase = "starting the guest"
@@ -821,6 +837,7 @@ func (m *Manager) runBoot(ctx context.Context, v *vm, img storage.Image, myGen u
 		guestCtx, guestCancel := ctx, context.CancelFunc(func() {})
 		if load != nil {
 			guestCtx, guestCancel = context.WithTimeout(ctx, m.resumeBound)
+			defer context.AfterFunc(guestCtx, releaseConsole)()
 			m.log.Info("node: resume: the guest runs; finishing its resume", "sandbox", v.id,
 				"lease_remaining_ms_at_suspend", load.rec.LeaseRemainingMs, "bound_ms", m.resumeBound.Milliseconds())
 		}
@@ -856,13 +873,18 @@ func (m *Manager) runBoot(ctx context.Context, v *vm, img storage.Image, myGen u
 			phase = "finishing the memory resume"
 			var rev uint64
 			refused := ""
-			if _, perr := m.pingGuest(guestCtx, client); perr != nil {
+			// The guest may have a lost kick from the suspend's pause in its RAM.
+			perr := m.watchCont(v).call("Ping", func() error {
+				_, err := m.pingGuest(guestCtx, client)
+				return err
+			})
+			if perr != nil {
 				// Never Resumed without a guest that answers: a call that
 				// fails on its way could not be retried.
 				m.log.Warn("node: resume: the guest did not answer", "sandbox", v.id, "error", perr)
 				refused = refusedGuest
 			} else {
-				rev, refused = m.finishResume(guestCtx, v, client, nic, load)
+				rev, refused = m.finishResume(guestCtx, v, client, nic, load, releaseConsole)
 			}
 			if refused != "" {
 				if err := fallBack(proc, refused); err != nil {
@@ -1049,8 +1071,14 @@ func (m *Manager) failBoot(v *vm, cause error) error {
 	if aborted {
 		// Remove the owned directory before releasing the CID and capacity:
 		// a re-create of this id must never race the previous QEMU's
-		// sockets or disk.
-		if err := m.store.RemoveVM(v.id); err != nil {
+		// sockets or disk, and nothing may still write to its console log.
+		joinCtx, cancel := context.WithTimeout(context.Background(), consoleJoinTimeout)
+		err := v.joinConsole(joinCtx)
+		cancel()
+		if err == nil {
+			err = m.store.RemoveVM(v.id)
+		}
+		if err != nil {
 			aborted = false
 			removalFailed = true
 			errs = append(errs, err)
@@ -1618,6 +1646,14 @@ func (m *Manager) deleteOwned(ctx context.Context, v *vm, cancel context.CancelF
 			// alive, and removing its disk would corrupt a running VM.
 			return err
 		}
+	}
+	// Its console's writer ends with it: nothing may write into a directory
+	// that goes, nor after an erase answered.
+	joinCtx, joinCancel := bound(ctx)
+	err := v.joinConsole(joinCtx)
+	joinCancel()
+	if err != nil {
+		return err
 	}
 	// QEMU is gone, whatever else fails from here on. The commands a memory
 	// snapshot kept running go with it (RemoveVM takes its file): LOST, as

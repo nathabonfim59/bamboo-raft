@@ -17,6 +17,7 @@ import (
 
 	"google.golang.org/grpc"
 
+	"github.com/nathabonfim59/bamboo-raft/internal/node/storage"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
 
@@ -25,8 +26,9 @@ import (
 // a snapshot and, when the snapshot fails with a freeze, thaw or lease error,
 // log what it says. This file holds the parts that need no VM: reading the
 // console, recognising a complete report, cutting it to a bounded size, and
-// the NodeClient wrapper that decides when to ask. The VM parts are in
-// freeze_report_kvm_test.go.
+// the NodeClient wrapper that decides when to ask. A guest that does not answer
+// at all is recorded from the host (freeze_report_silence_test.go). The VM parts
+// are in freeze_report_kvm_test.go.
 
 const (
 	// freezeReportSlow is how long a snapshot call may run before the
@@ -38,30 +40,21 @@ const (
 	freezeReportConsoleMax = 16 << 10
 )
 
-// freezeReportTail returns the last max bytes of the file at path, starting at
-// a line boundary when it had to cut. A file that does not exist is empty.
+// freezeReportTail returns the last max bytes of the console log at path (its
+// older half and then the log itself), starting at a line boundary when it had
+// to cut. A file that does not exist is empty.
 func freezeReportTail(path string, max int64) (string, error) {
-	f, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-	st, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	cut := st.Size() > max
-	if cut {
-		if _, err := f.Seek(-max, io.SeekEnd); err != nil {
+	var b []byte
+	cut := false
+	for _, p := range []string{path + storage.ConsoleOldSuffix, path} {
+		end, endCut, err := freezeReportFileEnd(p, max)
+		if err != nil {
 			return "", err
 		}
+		b, cut = append(b, end...), cut || endCut
 	}
-	b, err := io.ReadAll(io.LimitReader(f, max))
-	if err != nil {
-		return "", err
+	if int64(len(b)) > max {
+		b, cut = b[int64(len(b))-max:], true
 	}
 	s := freezeReportNormalize(string(b))
 	if cut {
@@ -72,6 +65,31 @@ func freezeReportTail(path string, max int64) (string, error) {
 	return s, nil
 }
 
+// freezeReportFileEnd returns the last max bytes of the file at path and
+// whether there was more. A file that does not exist is empty.
+func freezeReportFileEnd(path string, max int64) (end []byte, cut bool, err error) {
+	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if st.Size() > max {
+		cut = true
+		if _, err := f.Seek(-max, io.SeekEnd); err != nil {
+			return nil, false, err
+		}
+	}
+	end, err = io.ReadAll(io.LimitReader(f, max))
+	return end, cut, err
+}
+
 // freezeReportConsoleOpen says whether the console's last frame marker is a
 // FR-BEGIN: the end of a part is still on its way to the file.
 func freezeReportConsoleOpen(text string) bool {
@@ -80,7 +98,7 @@ func freezeReportConsoleOpen(text string) bool {
 
 // freezeReportWaitConsole polls the console file until ready accepts its text
 // or timeout passes, and returns the last text read (the last max bytes of
-// the file). QEMU writes serial.log a moment after the guest wrote it.
+// the log). The node writes the log a moment after the guest wrote to it.
 func freezeReportWaitConsole(path string, max int64, timeout time.Duration, ready func(string) bool) (string, error) {
 	deadline := time.Now().Add(timeout)
 	for {
@@ -203,16 +221,33 @@ type freezeReporter interface {
 	Ask(ctx context.Context, id, command string) (string, error)
 	// Context describes the outside: the console's end and QEMU's run state.
 	Context(ctx context.Context, id string) string
+	// Silent says whether the guest of a running VM answers nothing at all.
+	Silent(ctx context.Context, id string) bool
+	// Host is the record of a silent guest, taken without its help. began is
+	// when the snapshot call began.
+	Host(ctx context.Context, id string, began time.Time) string
+	// SysRq makes the guest's kernel say on the console what its CPUs and
+	// blocked tasks do, over the keyboard: no vsock, disk or agent.
+	SysRq(ctx context.Context, id string) error
+	// Tasks is the kernel's list of every task with its stack, and of the busy
+	// workqueues, asked the same way. What came is returned also with an error.
+	Tasks(ctx context.Context, id string) (string, error)
+	// Uptime is how long the QEMU of VM id has run.
+	Uptime(id string) (time.Duration, error)
 }
 
 // freezeReportClient wraps a NodeClient: before SaveSnapshot and SnapshotVM of
 // a READY VM it makes sure the helper runs, then calls through. It stays
-// silent unless the call fails with a freeze, thaw or lease error.
+// silent unless the call fails with a freeze, thaw or lease error, or the guest
+// stops answering while it runs.
 type freezeReportClient struct {
 	nodev1.NodeClient
-	rep  freezeReporter
-	logf func(format string, args ...any)
-	slow time.Duration
+	rep           freezeReporter
+	logf          func(format string, args ...any)
+	slow          time.Duration
+	silent, again time.Duration // silenceAfter and silenceAgain
+	execGrace     time.Duration // kvmExecGrace
+	pass          int64         // kvmSilencePass, 0: no line for each snapshot call
 
 	mu      sync.Mutex
 	failed  map[string]bool // VMs the helper could not be installed in
@@ -221,7 +256,8 @@ type freezeReportClient struct {
 
 // newFreezeReportClient wraps c.
 func newFreezeReportClient(c nodev1.NodeClient, rep freezeReporter, logf func(string, ...any)) *freezeReportClient {
-	return &freezeReportClient{NodeClient: c, rep: rep, logf: logf, slow: freezeReportSlow, failed: map[string]bool{}}
+	return &freezeReportClient{NodeClient: c, rep: rep, logf: logf, slow: freezeReportSlow,
+		silent: silenceAfter, again: silenceAgain, execGrace: kvmExecGrace, failed: map[string]bool{}}
 }
 
 // SaveSnapshot installs the helper if needed and calls through.
@@ -287,11 +323,27 @@ func (c *freezeReportClient) before(ctx context.Context, id string) (done func(e
 			kernel <- text
 		}
 	}()
+	if c.pass > 0 {
+		c.logf("%s", c.passLine(id))
+	}
+	began := time.Now()
+	silence := make(chan string, 1)
+	go func() { silence <- c.watchSilence(id, began, stop) }()
 	return func(err error) {
 		close(stop)
 		// A call its caller cancelled can say "thaw cleanup: context
 		// canceled" on a healthy guest; a deadline that passed is a hang.
-		if !freezeReportIsFreezeError(err) || errors.Is(ctx.Err(), context.Canceled) {
+		hung := freezeReportIsFreezeError(err) && !errors.Is(ctx.Err(), context.Canceled)
+		// A silence that was seen is logged also when the call worked after
+		// all: the SysRqs may be what woke the guest.
+		found := <-silence
+		if found == "" && hung {
+			found = c.silence(id, began, "the call has failed")
+		}
+		if found != "" {
+			c.logf("%s", found)
+		}
+		if !hung {
 			return // the kernel goroutine ends within its own bound
 		}
 		c.report(id, err, kernel)
@@ -487,6 +539,51 @@ type freezeReportFakeGuest struct {
 	ensure     error
 	asked      []string
 	ensureRuns int
+	silent     bool        // it answers nothing
+	done       []string    // what a silence had done to it, in order
+	tasksErr   error       // of Tasks
+	uptimeErr  error       // of Uptime
+	hosts      []time.Time // when each Host record was taken
+}
+
+func (g *freezeReportFakeGuest) Silent(context.Context, string) bool { return g.silent }
+
+func (g *freezeReportFakeGuest) Host(context.Context, string, time.Time) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.done, g.hosts = append(g.done, "host"), append(g.hosts, time.Now())
+	return fmt.Sprintf("host record %d\n", len(g.hosts))
+}
+
+func (g *freezeReportFakeGuest) SysRq(context.Context, string) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.done = append(g.done, "sysrq")
+	return nil
+}
+
+func (g *freezeReportFakeGuest) Tasks(context.Context, string) (string, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.done = append(g.done, "tasks")
+	return "tasks of the guest\n", g.tasksErr
+}
+
+func (g *freezeReportFakeGuest) Uptime(string) (time.Duration, error) {
+	return 12340 * time.Millisecond, g.uptimeErr
+}
+
+func (g *freezeReportFakeGuest) did() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.done)
+}
+
+// hostGap is the time from the first Host record to the last.
+func (g *freezeReportFakeGuest) hostGap() time.Duration {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.hosts[len(g.hosts)-1].Sub(g.hosts[0])
 }
 
 func (g *freezeReportFakeGuest) Ensure(ctx context.Context, _ string) error {
@@ -689,7 +786,7 @@ func TestFreezeReportStartScript(t *testing.T) {
 	if out, err := exec.CommandContext(t.Context(), "sh", "-n", "-c", script).CombinedOutput(); err != nil {
 		t.Fatalf("sh -n: %v\n%s", err, out)
 	}
-	for _, want := range []string{"sudo -n ", "umask 077", "install -m 0700", "systemd-run", "LimitMEMLOCK=infinity", freezeReportGuestDir + "/freezereport -port"} {
+	for _, want := range []string{"sudo -n ", "umask 077", "install -m 0700", "systemd-run", "LimitMEMLOCK=infinity", "echo 1 > /proc/sys/kernel/sysrq", freezeReportGuestDir + "/freezereport -port"} {
 		if !strings.Contains(script, want) {
 			t.Errorf("start script lacks %q:\n%s", want, script)
 		}
@@ -717,8 +814,24 @@ func TestFreezeReportConsoleOpen(t *testing.T) {
 	}
 }
 
+// TestFreezeReportTailAcrossRotation: the end of the console goes on across the
+// log's two files.
+func TestFreezeReportTailAcrossRotation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "serial.log")
+	for name, text := range map[string]string{path + storage.ConsoleOldSuffix: "one\ntwo\nthr", path: "ee\nfour\n"} {
+		if err := os.WriteFile(name, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for max, want := range map[int64]string{100: "one\ntwo\nthree\nfour\n", 13: "three\nfour\n", 7: "four\n"} {
+		if got, err := freezeReportTail(path, max); err != nil || got != want {
+			t.Errorf("the last %d bytes = %q, %v; want %q", max, got, err, want)
+		}
+	}
+}
+
 // TestFreezeReportWaitConsole: the file grows while it is polled, as
-// serial.log does when QEMU writes it later than the guest.
+// serial.log does when the node writes it later than the guest.
 func TestFreezeReportWaitConsole(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "serial.log")
 	if err := os.WriteFile(path, []byte("FR-BEGIN goroutines\nhalf of a wo"), 0o600); err != nil {

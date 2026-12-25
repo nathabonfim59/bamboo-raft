@@ -94,6 +94,13 @@ const (
 	// it itself, never waiting for a reason from that node (it hides
 	// VM.memory_refused); recorded during erase, suspend or resume.
 	MemoryRefusedNodeDisabled = "node_disabled"
+	// MemoryRefusedOtherPerson: an organization's sandbox is resumed by someone
+	// other than the person who suspended it. The RAM can hold what that person
+	// had open, so the disk boots.
+	MemoryRefusedOtherPerson = "other_person"
+	// MemoryRefusedSharing: the sandbox was shared or made private, so who may
+	// use it changed (recorded during erase).
+	MemoryRefusedSharing = "sharing_changed"
 )
 
 // Values of sandboxes.memory_restored_from.
@@ -112,6 +119,9 @@ type MemorySettings struct {
 	// Retention, when positive, is the shortest time the install keeps a
 	// stopped sandbox's data; a snapshot never outlives it.
 	Retention time.Duration
+	// Person is who suspends. The zero id is nobody: an organization's sandbox
+	// then never goes on from this snapshot.
+	Person uuid.UUID
 }
 
 // expiresAt is when a snapshot made at now expires.
@@ -145,7 +155,7 @@ func memoryAllowedTx(ctx context.Context, tx pgx.Tx, sbx Sandbox) error {
 	}
 	// Under the hold the accept took first (see lockRetentionTx): a ZDR
 	// change waits for this suspend, or this suspend sees it.
-	retention, err := readRetentionTx(ctx, tx, sbx.OwnerID)
+	retention, err := readSandboxRetentionTx(ctx, tx, sbx.ID)
 	if err != nil {
 		return err
 	}
@@ -208,8 +218,11 @@ func (s *Store) startSuspendTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, op S
 		Owner: sbx.OwnerID, SandboxID: sbx.ID, NodeID: nodeID, NodeKeyID: node.MemoryKeyID,
 		StopOperationID: op.ID, EnvironmentVersionID: sbx.EnvironmentVersionID,
 	}
+	if mem.Person != uuid.Nil() {
+		in.StoppedBy = &mem.Person
+	}
 	if sbx.EnvironmentVersionID != nil {
-		v, _, err := openVersionTx(ctx, tx, sbx.OwnerID, `id = $2`, *sbx.EnvironmentVersionID)
+		v, err := sandboxVersion(ctx, tx, sbx.OwnerID, sbx.ID, *sbx.EnvironmentVersionID)
 		if err != nil {
 			return StopOperation{}, err
 		}
@@ -310,7 +323,7 @@ func (s *Store) RenewMemoryKey(ctx context.Context, owner uuid.UUID, sandboxID, 
 			Owner: owner, SandboxID: sandboxID, NodeID: old.NodeID, NodeKeyID: old.NodeKeyID,
 			EnvironmentID: old.EnvironmentID, EnvironmentVersionID: old.EnvironmentVersionID,
 			GitAccess: old.GitAccess, StopOperationID: old.StopOperationID,
-			ExpiresAt: old.ExpiresAt, CreatedAt: old.CreatedAt,
+			ExpiresAt: old.ExpiresAt, CreatedAt: old.CreatedAt, StoppedBy: old.StoppedBy,
 		})
 		if err != nil {
 			return err
@@ -387,6 +400,10 @@ type memoryResume struct {
 	ResumePin  *uuid.UUID
 	NoEnv      bool // the resume's sandbox is noEnv
 	EnvChange  bool // the resume sets the env
+	// Person is who resumes, and OtherPerson that an organization's sandbox was
+	// suspended by somebody else.
+	Person      uuid.UUID
+	OtherPerson bool
 }
 
 // memoryUsable decides whether a resume uses its sandbox's snapshot; when not,
@@ -399,6 +416,8 @@ func memoryUsable(in memoryResume) (bool, string) {
 		return false, MemoryRefusedDisabled
 	case in.NotAllowed:
 		return false, MemoryRefusedNotAllowed
+	case in.OtherPerson:
+		return false, MemoryRefusedOtherPerson
 	case in.Expired:
 		return false, MemoryRefusedExpired
 	case in.RowNode != in.ResumeNode:
@@ -438,6 +457,7 @@ func (s *Store) resumeMemoryTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, in m
 		return "", err
 	}
 	in.State, in.RowNode, in.RowPin = m.State, m.NodeID, m.EnvironmentVersionID
+	in.OtherPerson = sbx.Visibility != "" && (m.StoppedBy == nil || *m.StoppedBy != in.Person)
 	// The database's clock, as the expiry was set by it: a resume between
 	// the expiry and the reaper's tick finds the snapshot expired too.
 	if err := tx.QueryRow(ctx, `SELECT expires_at <= now() FROM memory_snapshots WHERE memory_id = $1`,
@@ -446,7 +466,7 @@ func (s *Store) resumeMemoryTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, in m
 	}
 	// Zero data retention turned on, or snapshots off, since the suspend:
 	// read again, under the hold the accept took first (see lockRetentionTx).
-	retention, err := readRetentionTx(ctx, tx, sbx.OwnerID)
+	retention, err := readSandboxRetentionTx(ctx, tx, sbx.ID)
 	if err != nil {
 		return "", err
 	}

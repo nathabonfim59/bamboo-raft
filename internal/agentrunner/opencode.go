@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -34,6 +35,13 @@ const openCodePromptWriteTimeout = 60 * time.Second
 
 // openCodeVersionTimeout bounds `opencode --version`.
 const openCodeVersionTimeout = 10 * time.Second
+
+// openCodeProbeTimeout bounds `opencode auth list`.
+const openCodeProbeTimeout = 10 * time.Second
+
+// openCodeProbeMaxOutput is the most of the output of `opencode auth list` that
+// is kept; a longer one is not understood.
+const openCodeProbeMaxOutput = 64 << 10
 
 // errOpenCodeClosed is what Start returns after Close.
 var errOpenCodeClosed = errors.New("opencode: the adapter is closed")
@@ -79,8 +87,17 @@ type OpenCode struct {
 	installCmd string
 	after      func(d time.Duration, f func()) (stop func() bool)
 
-	// promptTimeout bounds the write of a prompt to the process's stdin.
+	// promptTimeout bounds the write of a prompt to the process's stdin;
+	// probeTimeout, the run of `opencode auth list` ([OpenCode.SignedIn]).
 	promptTimeout time.Duration
+	probeTimeout  time.Duration
+
+	// probeMu serializes the probe and guards its cached answer: probeVal is
+	// the answer for probeKey (the program and the database files as they were
+	// after it answered).
+	probeMu  sync.Mutex
+	probeKey string
+	probeVal bool
 
 	mu     sync.Mutex
 	closed bool
@@ -105,6 +122,7 @@ func NewOpenCode(opts OpenCodeOptions) *OpenCode {
 		live:   make(map[*openCodeTurn]struct{}),
 
 		promptTimeout: openCodePromptWriteTimeout,
+		probeTimeout:  openCodeProbeTimeout,
 	}
 	o.installCmd = cmp.Or(opts.InstallCommand, "bbraft-agents")
 	if o.log == nil {
@@ -126,11 +144,11 @@ func (o *OpenCode) Provider() agentwire.Provider { return agentwire.ProviderOpen
 func (o *OpenCode) NativeSteer() bool { return false }
 
 // Detect looks for the opencode binary and its version, and for a local
-// login (the credentials file exists; its content is never read).
+// login: the credentials file of OpenCode 1.x exists (its content is never
+// read), or OpenCode 2.x holds a stored login ([OpenCode.SignedIn]).
 func (o *OpenCode) Detect(ctx context.Context) agentwire.HarnessState {
 	st := agentwire.HarnessState{Provider: agentwire.ProviderOpenCode}
 	if o.home != "" {
-		// TODO(M0b): confirm that OpenCode 2.x keeps its logins in this file.
 		fi, err := os.Stat(filepath.Join(o.home, ".local", "share", "opencode", "auth.json"))
 		st.LocalLogin = err == nil && fi.Mode().IsRegular()
 	}
@@ -140,7 +158,248 @@ func (o *OpenCode) Detect(ctx context.Context) agentwire.HarnessState {
 	}
 	st.Installed = true
 	st.Version = o.version(ctx, bin)
+	st.LocalLogin = st.LocalLogin || o.SignedIn(ctx, nil)
 	return st
+}
+
+// SignedIn reports whether OpenCode 2.x holds a stored login, for the
+// environment env (nil is the process's). It implements [loginProber].
+//
+// OpenCode 2.x keeps its logins as rows of a SQLite database
+// (<data dir>/opencode.db) and imports the old auth.json once, so no file's
+// existence says whether it is signed in, and the agent server has no SQLite
+// module. The answer comes from the program itself: `opencode auth list
+// --standalone` (without the flag it starts the background service and leaves
+// it running), whose text has one row per connection ending in its kind,
+// "stored" or "environment". 2.6.0 also imports a v1 auth.json into the
+// database at its first start and keeps the file, so auth.json alone counts
+// too (see [OpenCode.Detect]) and a login can exist with no auth.json. Only a
+// stored row counts: a key variable of the environment
+// is not a stored login, and the detector looks at those. The program
+// runs in its own process group, which is ended with it, with an environment
+// that has no credential variable ([openCodeProbeEnv]), at most probeTimeout;
+// its output is read and never kept or logged.
+//
+// It asks only when a database file exists, and again only when the program
+// or the size or time of a database file changed ([openCodeDBFingerprint]),
+// the files as they are after the program ended: it writes its database as it
+// answers. A login made by something else during the probe's own run is in
+// that state too, so its answer can stay stale until the next write of the
+// database moves the key (a known, accepted risk). A failed or not understood
+// answer is false, and not kept.
+func (o *OpenCode) SignedIn(ctx context.Context, env []string) bool {
+	if o.home == "" {
+		return false
+	}
+	bin, err := o.find(env)
+	if err != nil {
+		return false
+	}
+	src := env
+	if src == nil {
+		src = os.Environ()
+	}
+	fp := openCodeDBFingerprint(o.home, newCfgEnv(src))
+	if fp == "" {
+		return false
+	}
+	fi, err := os.Stat(bin)
+	if err != nil {
+		return false
+	}
+	prog := fmt.Sprintf("%s|%d|%d|", bin, fi.ModTime().UnixNano(), fi.Size())
+
+	o.probeMu.Lock()
+	defer o.probeMu.Unlock()
+	if o.probeKey == prog+fp {
+		return o.probeVal
+	}
+	signed, known, why := o.probe(ctx, bin, openCodeProbeEnv(o.home, src))
+	if !known {
+		o.log.Debug("opencode: the sign-in probe gave no answer", "reason", why)
+		return false
+	}
+	// The key is the state of the files AFTER the probe: the program writes
+	// its database as it answers (recording c7rec-1: opencode.db went from 4096
+	// to 458752 bytes and its -wal changed between two lists), so the state
+	// taken before it never matches again and the program would run at every
+	// look.
+	o.probeKey, o.probeVal = prog+openCodeDBFingerprint(o.home, newCfgEnv(src)), signed
+	o.log.Debug("opencode: the sign-in probe answered", "signed", signed)
+	return signed
+}
+
+// probe runs `opencode auth list --standalone` ([openCodeProbeArgs]) and
+// reads its text. known is false, with the
+// reason in words, when there is no answer: the program did not run, failed,
+// took too long, or said something [openCodeAuthList] does not know.
+func (o *OpenCode) probe(ctx context.Context, bin string, env []string) (signed, known bool, why string) {
+	ctx, cancel := context.WithTimeout(ctx, o.probeTimeout)
+	defer cancel()
+	var out openCodeCapWriter
+	cmd := exec.CommandContext(ctx, bin, openCodeProbeArgs...)
+	cmd.Dir = o.home
+	cmd.Env = env
+	cmd.Stdout = &out
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	err := cmd.Run()
+	if cmd.Process != nil {
+		// Whatever the program left behind in its group ends with it.
+		syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	switch {
+	case cmd.Process == nil:
+		return false, false, "it could not be started"
+	case ctx.Err() != nil:
+		return false, false, "it was stopped or took too long"
+	case err != nil && !errors.Is(err, exec.ErrWaitDelay):
+		return false, false, "it failed"
+	case out.over:
+		return false, false, "its output was too long"
+	}
+	signed, known = openCodeAuthList(string(out.buf))
+	if !known {
+		why = "its output was not understood"
+	}
+	return signed, known, why
+}
+
+// openCodeProbeArgs are the arguments of the sign-in probe. The form without
+// --standalone starts the background service (`opencode serve --service`) and
+// leaves it running, which a probe must never do (recording c7rec-1 of
+// 2.6.0). With --standalone it exits 0 in under a second, prints the same
+// text, leaves no process and writes no service.json (recording c7rec-2).
+var openCodeProbeArgs = []string{"auth", "list", "--standalone"}
+
+// openCodeNoLogins is what `opencode auth list` prints when it has nothing to
+// list (recording c7rec-1 of 2.6.0: exactly this, exit status 0).
+const openCodeNoLogins = "No authenticated integrations"
+
+// openCodeColumnsRe separates the columns of a row of `opencode auth list`: a
+// run of two or more spaces (the values themselves have single spaces, as
+// "API key").
+var openCodeColumnsRe = regexp.MustCompile(` {2,}`)
+
+// openCodeAuthList reads the text of `opencode auth list` as 2.6.0 prints it
+// (recording c7rec-1): one row per connection of three columns, the
+// integration's display name, the label or the variable, and the kind, padded
+// with runs of spaces ("Anthropic  API key  stored", "Anthropic
+// ANTHROPIC_API_KEY  environment"), or the empty text. signed is whether a row
+// is of kind "stored"; known is false when a line is neither (a line of another
+// shape is a version this does not know), or when there is no line at all.
+func openCodeAuthList(out string) (signed, known bool) {
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		cols := openCodeColumnsRe.Split(line, -1)
+		switch {
+		case line == openCodeNoLogins:
+			known = true
+		case len(cols) == 3 && cols[2] == "stored":
+			signed, known = true, true
+		case len(cols) == 3 && cols[2] == "environment":
+			known = true
+		default:
+			return false, false
+		}
+	}
+	return signed, known
+}
+
+// openCodeCapWriter keeps the first openCodeProbeMaxOutput bytes written to it
+// and notes that there were more.
+type openCodeCapWriter struct {
+	buf  []byte
+	over bool
+}
+
+func (w *openCodeCapWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	room := max(openCodeProbeMaxOutput-len(w.buf), 0)
+	if n > room {
+		w.over = true
+		p = p[:room]
+	}
+	w.buf = append(w.buf, p...)
+	return n, nil
+}
+
+// openCodeProbeVars are the only variables the sign-in probe gets, besides HOME
+// (the home directory of the adapter, which is where the fingerprint looks)
+// and the no-update variable: the program's search path and locale, where it
+// puts its data, and which database it opens. Never a credential, so that the
+// program has no key of the environment to list or to send anywhere.
+var openCodeProbeVars = []string{
+	"PATH", "USER", "LANG", "LC_ALL", "TMPDIR",
+	"XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+	"OPENCODE_DB", "OPENCODE_DISABLE_CHANNEL_DB",
+}
+
+// openCodeProbeEnv is the environment of the sign-in probe, built from src.
+func openCodeProbeEnv(home string, src []string) []string {
+	e := newCfgEnv(src)
+	out := []string{"HOME=" + home}
+	for _, name := range openCodeProbeVars {
+		if v := e[name]; v != "" {
+			out = append(out, name+"="+v)
+		}
+	}
+	return append(out, openCodeNoUpdate)
+}
+
+// openCodeDataDir is the directory OpenCode keeps its data in:
+// $XDG_DATA_HOME/opencode when that is an absolute path, else
+// $HOME/.local/share/opencode (`opencode debug paths`, recording c7rec-2).
+func openCodeDataDir(home string, e cfgEnv) string {
+	if x := e["XDG_DATA_HOME"]; filepath.IsAbs(x) {
+		return filepath.Join(x, "opencode")
+	}
+	return filepath.Join(home, ".local", "share", "opencode")
+}
+
+// openCodeDBFingerprint names, with size and time, the database files OpenCode
+// 2.x keeps its logins in, or is "" when there is none. The database is
+// opencode.db, or opencode-<channel>.db on another release channel, or the file
+// OPENCODE_DB names (an absolute path as it is, recorded in c7rec-2; a relative
+// name is under the data directory, as database-path.ts of v2.6.0 and its docs
+// say, not recorded); with its -wal file, which holds what is not yet in it.
+// An in-memory database has no file. Sizes and times are at full precision: a
+// run of the program moves both files' times and may leave their sizes as they
+// were (c7rec-2).
+func openCodeDBFingerprint(home string, e cfgEnv) string {
+	dir := openCodeDataDir(home, e)
+	var paths []string
+	if db := e["OPENCODE_DB"]; db != "" {
+		if db == ":memory:" {
+			return ""
+		}
+		if !filepath.IsAbs(db) {
+			db = filepath.Join(dir, db)
+		}
+		paths = []string{db, db + "-wal"}
+	} else {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			return ""
+		}
+		for _, de := range entries {
+			n := de.Name()
+			if strings.HasPrefix(n, "opencode") && (strings.HasSuffix(n, ".db") || strings.HasSuffix(n, ".db-wal")) {
+				paths = append(paths, filepath.Join(dir, n))
+			}
+		}
+	}
+	var b strings.Builder
+	for _, p := range paths {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() {
+			fmt.Fprintf(&b, "%s|%d|%d;", p, fi.Size(), fi.ModTime().UnixNano())
+		}
+	}
+	return b.String()
 }
 
 // find returns the opencode executable: see [OpenCodeOptions].Binary.

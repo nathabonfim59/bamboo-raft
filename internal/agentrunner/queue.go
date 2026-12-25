@@ -122,10 +122,12 @@ func (r *Runner) runTurns(ctx context.Context, ru *run) (agentwire.PromptStatus,
 		// Before anything of the harness runs: not Detect, Install or Start.
 		return agentwire.PromptFailed, harnessDisabled(c.Provider), model
 	}
-	if !r.configuredNow(c.Provider, env) {
+	if !r.configuredNow(ctx, c.Provider, env) {
 		// After the deny check (a disabled harness is told so), before
-		// anything of the harness runs: the control plane accepts every
-		// prompt, and this look, made now, is the one that decides.
+		// the harness is installed or started: the control plane accepts every
+		// prompt, and this look, made now, is the one that decides. (A harness
+		// that keeps its logins in a database is asked about them: see
+		// loginProber.)
 		return agentwire.PromptFailed, credprofiles.NotConfiguredMessage(c.Provider), model
 	}
 	if err := r.ensureInstalled(ctx, ru, h); err != nil {
@@ -136,7 +138,7 @@ func (r *Runner) runTurns(ctx context.Context, ru *run) (agentwire.PromptStatus,
 	}
 	r.setCapFromEnv(env)
 	r.cfg.Merge(c.Provider, env) // the files name the variables this start has
-	r.recheckLocal(env)          // a sign-in or config made since the last look
+	r.recheckLocal(ctx, env)     // a sign-in or config made since the last look
 
 	input, fresh := r.handoffInput(ru, c.Prompt)
 	continuation := false

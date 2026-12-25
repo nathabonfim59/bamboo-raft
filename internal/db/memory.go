@@ -57,6 +57,8 @@ type MemorySnapshot struct {
 	// seals one file: a retry after a send renews both
 	// ([Store.RenewMemoryKey]) unless the node kept or stopped it.
 	SuspendSentAt *time.Time
+	// StoppedBy is the person who suspended the sandbox; nil when not recorded.
+	StoppedBy *uuid.UUID
 }
 
 // MemoryInsert is what a suspend accepted by the server writes: the row is
@@ -74,6 +76,8 @@ type MemoryInsert struct {
 	// CreatedAt, when set, is the row's created_at (a renewed key keeps its
 	// suspend's); zero is the database's now().
 	CreatedAt time.Time
+	// StoppedBy is the person who suspends, nil when nobody is known.
+	StoppedBy *uuid.UUID
 }
 
 // ErrMemoryKeyUnusable means a snapshot's sealed key does not open to a key
@@ -122,10 +126,10 @@ func (s *Store) insertMemoryTx(ctx context.Context, tx pgx.Tx, in MemoryInsert) 
 	_, err = tx.Exec(ctx, `
 		INSERT INTO memory_snapshots (memory_id, owner_id, sandbox_id, node_id, key_sealed,
 			node_key_id, state, expires_at, environment_id, environment_version_id,
-			git_access, stop_operation_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11, COALESCE($12::timestamptz, now()))`,
+			git_access, stop_operation_id, created_at, stopped_by)
+		VALUES ($1, $2, $3, $4, $5, $6, 'pending', $7, $8, $9, $10, $11, COALESCE($12::timestamptz, now()), $13)`,
 		memoryID, in.Owner, in.SandboxID, in.NodeID, sealed, in.NodeKeyID, in.ExpiresAt,
-		in.EnvironmentID, in.EnvironmentVersionID, in.GitAccess, stopOp, createdAt)
+		in.EnvironmentID, in.EnvironmentVersionID, in.GitAccess, stopOp, createdAt, in.StoppedBy)
 	if isUniqueViolation(err, "") {
 		return "", ErrConflict
 	}
@@ -167,13 +171,13 @@ func (s *Store) OpenMemoryKey(ctx context.Context, owner uuid.UUID, sandboxID, m
 // memoryCols are the columns of a [MemorySnapshot]; key_sealed is not one.
 const memoryCols = `memory_id, owner_id, sandbox_id, node_id, node_key_id, state, size_bytes,
 	created_at, kept_at, expires_at, environment_id, environment_version_id, git_access,
-	COALESCE(stop_operation_id, ''), suspend_sent_at`
+	COALESCE(stop_operation_id, ''), suspend_sent_at, stopped_by`
 
 func scanMemory(row scanner) (MemorySnapshot, error) {
 	var m MemorySnapshot
 	err := row.Scan(&m.MemoryID, &m.OwnerID, &m.SandboxID, &m.NodeID, &m.NodeKeyID, &m.State,
 		&m.SizeBytes, &m.CreatedAt, &m.KeptAt, &m.ExpiresAt, &m.EnvironmentID,
-		&m.EnvironmentVersionID, &m.GitAccess, &m.StopOperationID, &m.SuspendSentAt)
+		&m.EnvironmentVersionID, &m.GitAccess, &m.StopOperationID, &m.SuspendSentAt, &m.StoppedBy)
 	return m, err
 }
 
@@ -243,9 +247,10 @@ func updateMemoryOutcomeTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sand
 // (it is refused), so a forgotten field can never erase everything.
 type MemorySelector struct {
 	owner         *uuid.UUID
+	creator       *uuid.UUID
 	sandboxID     string
 	environmentID *uuid.UUID
-	gitAccess     bool
+	gitOwner      *uuid.UUID
 	nodeID        string
 	memoryID      string
 	expiredBefore *time.Time
@@ -261,8 +266,9 @@ func MemoryOfSandbox(owner uuid.UUID, sandboxID string) MemorySelector {
 	return MemorySelector{owner: &owner, sandboxID: sandboxID}
 }
 
-// MemoryOfOwner selects every snapshot of an account.
-func MemoryOfOwner(owner uuid.UUID) MemorySelector { return MemorySelector{owner: &owner} }
+// MemoryOfCreator selects every snapshot of the sandboxes a person made, in their
+// own wallet and in the orgs they are a member of now ([zdrCovered]).
+func MemoryOfCreator(person uuid.UUID) MemorySelector { return MemorySelector{creator: &person} }
 
 // MemoryOfEnvironment selects the snapshots of sandboxes pinned to any version
 // of an environment.
@@ -270,10 +276,11 @@ func MemoryOfEnvironment(environmentID uuid.UUID) MemorySelector {
 	return MemorySelector{environmentID: &environmentID}
 }
 
-// MemoryOfOwnerWithGitAccess selects an account's snapshots that were made
-// while a git credential was in force.
+// MemoryOfOwnerWithGitAccess selects the snapshots that were made while a git
+// credential of the account may have been in force: those in its wallet, and those
+// of sandboxes in other wallets that are pinned to an environment of the account.
 func MemoryOfOwnerWithGitAccess(owner uuid.UUID) MemorySelector {
-	return MemorySelector{owner: &owner, gitAccess: true}
+	return MemorySelector{gitOwner: &owner}
 }
 
 // MemoryOfNode selects the snapshots kept on one node.
@@ -338,14 +345,17 @@ func (sel MemorySelector) where() (string, []any, error) {
 	if sel.owner != nil {
 		add("owner_id = ?", *sel.owner)
 	}
+	if sel.creator != nil {
+		add("EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = memory_snapshots.sandbox_id AND s.created_by = ? AND "+zdrCovered("s")+")", *sel.creator)
+	}
 	if sel.sandboxID != "" {
 		add("sandbox_id = ?", sel.sandboxID)
 	}
 	if sel.environmentID != nil {
 		add("environment_id = ?", *sel.environmentID)
 	}
-	if sel.gitAccess {
-		conds = append(conds, "git_access")
+	if sel.gitOwner != nil {
+		add("git_access AND ? IN (owner_id, (SELECT e.owner_id FROM environments e WHERE e.id = memory_snapshots.environment_id))", *sel.gitOwner)
 	}
 	if sel.nodeID != "" {
 		add("node_id = ?", sel.nodeID)

@@ -28,9 +28,13 @@ Operations implemented today:
 
 | Operation | Method and path | Notes |
 |---|---|---|
-| `me` | `GET /me` | Same envelope; account fields are a subset. |
-| `sandboxes` | `GET /sandboxes` | Cursor pagination, `state`, `name`, `namePrefix`, `label`. |
+| `me` | `GET /me` | Same envelope; account fields are a subset: `id`, `login` and `displayName` (both the account's name) and the data-retention members. |
+| `listOrganizations` | `GET /orgs` | The personal account, then each organization, with your role and its member count ([Organizations](orgs.md)). |
+| `updateOrganization` | `PATCH /orgs/{org}` | The owner renames it; an owner or an admin sets `newSandboxesPrivate` ([Organizations](orgs.md)). |
+| `setActiveOrganization` | `PATCH /orgs/active` | The wallet a request that names none bills ([Organizations](orgs.md)). |
+| `sandboxes` | `GET /sandboxes` | Cursor pagination, `state`, `name`, `namePrefix`, `label`, `org` (older name `teamId`) and [`include`](#sandbox-members-on-request). In an organization's wallet, every member's sandboxes. |
 | `create` | `POST /sandboxes` | Starts provisioning from the node base image or a placed node; with `from` (a saved name or `bsh_` share code), restores a generation on any placed node with an object store (a legacy node-local row restores on the node that holds its artifact); `count` above one creates an all-or-nothing batch spread over the placed nodes; status 202. |
+| `usage` | `GET /sandboxes/{sandboxId}/usage` | The sandbox's machine time inside a window ([Machine time](#machine-time)). |
 | `get` | `GET /sandboxes/{sandboxId}` | Poll after create, stop, resume or delete. Exports `subdomain`, `sshEndpoint`, `stoppedAt`, `archiveAfter`, the configured `ttlSeconds` and its `stop` metadata (`null` for a sandbox that never had a stop). Also `hydrated` and `hydratedAt`, `health` ([Health](#health)), `desktopAvailable` and, on this operation only, restore progress in `hydration` ([Hydration](#hydration)). |
 | `update` | `PATCH /sandboxes/{sandboxId}` | Display name, tri-state `ttlSeconds` and validated globally unique `subdomain`. Empty names are rejected and over-long names are truncated to 120 characters. |
 | `deleteSandbox` | `DELETE /sandboxes/{sandboxId}` | Requires `X-Ascii-Confirm-Delete`; status 202 with a deletion operation. |
@@ -66,6 +70,7 @@ Operations implemented today:
 | `findInFiles` | `GET /sandboxes/{sandboxId}/files/find` | One match per matching line (`file`, `line` from 1, `content` cut to 500 characters), at most 1,000 with `truncated`. With `regex=true` the pattern is **RE2** (Go's `regexp`: no backreferences or lookaround, linear time), not a full POSIX extended expression; a pattern that does not compile is `400 invalid_query`. Files over 5 MiB, binary files (a NUL byte among the first 8 KiB), symlinks and other entries are skipped without an error; no symlink is followed. The same walk guard and `errors` as search. |
 | `replaceInFiles` | `POST /sandboxes/{sandboxId}/files/replace` | Plain text, every occurrence, byte for byte; `paths` (1 to 100), `pattern` and `newValue` (`""` deletes) up to 64 KiB, else `400 invalid_json`. One result per path in request order; a path that fails (`invalid_path`, `not_found`, `is_symlink`, `not_a_file`, `too_large`, `failed`) does not stop the others and leaves its file unchanged. A file with a replacement is written to a new file in the same directory and renamed over the old one, with its mode and owner: **it gets a new inode, so a hard link to it keeps the old contents**. A file without an occurrence is not written. Needs `file.write`. |
 | `createDownloadUrl` | `POST /sandboxes/{sandboxId}/files/download-url` | Server-served signed URL; the public receiver streams raw bytes without a bearer header. |
+| `artifact` | `GET /sandboxes/{sandboxId}/artifacts` | One file as raw bytes, 50 MiB at most ([Artifacts](#artifacts)). |
 | `sshKey` | `POST /sandboxes/{sandboxId}/sshkey` | One OpenSSH public key through `AddSSHKey`; returns `machineIp`, `sshUser`, `sshEndpoint` and the public `hostKey`. The endpoint is durable only for the current boot. |
 | `listSavedSnapshots` | `GET /saved-snapshots` | Saved snapshots, newest first, with `name` and `namePrefix` filters. With an object store each row pins a completed generation; legacy node-local rows keep their artifact node. |
 | `saveSavedSnapshot` | `POST /saved-snapshots` | Status 202, `saving` until ready or failed. Records a new immutable generation (or a node-local artifact without an object store); a late save never replaces a newer one. |
@@ -78,6 +83,9 @@ Operations implemented today:
 | `listSnapshots` | `GET /snapshots` | Completed generations of the account's live sandboxes; `limit`, `cursor`, `sort`; an unknown parameter is `400 invalid_query` naming it. |
 | `listSandboxSnapshots` | `GET /sandboxes/{sandboxId}/snapshots` | One sandbox's completed generations; a missing, foreign or deleted sandbox is `404`. |
 | `getLatestSandboxSnapshot` | `GET /sandboxes/{sandboxId}/snapshots/latest` | The newest completed generation, or an explicit `snapshot: null`; takes no query parameters. |
+| `getSnapshotTree` | `GET /snapshots/{snapshotId}/tree` | The user's files in a snapshot ([Reading the files of a snapshot](#reading-the-files-of-a-snapshot)). |
+| `getSnapshotFile` | `GET /snapshots/{snapshotId}/files?path=` | One file's bytes, or a folder as a tar archive. |
+| `getSnapshotDownload` | `GET /snapshots/{snapshotId}/download` | Signed object-store URLs of the snapshot's chunks; off by default, `409 download_unavailable` ([Signed URLs of a snapshot](#signed-urls-of-a-snapshot)). |
 | `hostPort` | `POST /sandboxes/{sandboxId}/host` | HTTPS URL for a port, gated by a token unless `public` ([Hosted ports](#hosted-ports)). |
 | `listHostedPorts` | `GET /sandboxes/{sandboxId}/ports` | The sandbox's hosted ports, oldest first ([Hosted ports](#hosted-ports)). Needs `host`. |
 | `unhostPort` | `DELETE /sandboxes/{sandboxId}/ports/{port}` | Stops hosting one port, as the extension's hide does; `404 port_not_hosted` for a port that was never hosted. Needs `host`. |
@@ -89,7 +97,7 @@ Operations implemented today:
 | `conversations` | `GET /sandboxes/{sandboxId}/conversations` | Most recently prompted first; the first is `current`. |
 | `steer` | `POST /sandboxes/{sandboxId}/steer` | Synchronous, at most about 10 seconds; `409 no_running_turn` with `details.reason`. |
 | `interrupt` | `POST /sandboxes/{sandboxId}/interrupt` | Every conversation, or the one named. |
-| `limits` | `GET /limits` | The account's quota profile and what it uses ([Limits and quotas](#limits-and-quotas)). |
+| `limits` | `GET /limits` | The quota profile of the wallet a create would bill and what it uses ([Limits and quotas](#limits-and-quotas)); `teamId` and `teamRole` name an organization wallet. |
 | `getCallerAddress` | `GET /caller-address` | The address the server sees the request come from ([Caller address](#caller-address)). |
 | `listWebhooks` | `GET /webhooks` | The account's webhooks, without secrets ([Webhooks](#webhooks)). |
 | `createWebhook` | `POST /webhooks` | 201; the signing secret appears only here and on rotate. |
@@ -118,12 +126,8 @@ Operations implemented today:
 | `repos` | `GET /repos` | The repositories the account can select, grouped by owner ([Environments](environments.md#repository-listing)); `409` without a git credential. |
 | `selectRepo` | `POST /repos` | Selects a repository on the default environment; `409` without a git credential. |
 
-Not implemented yet: `searchFiles`, `findInFiles` and `replaceInFiles`;
-snapshot `tree`, `files` and `download`; `DELETE /snapshots/{id}` and
-`DELETE /sandboxes/{sandboxId}/snapshots`; provider
-models and agent activity; organizations,
-teams and billing; API keys; CI. They are not
-emulated with fake success.
+Not implemented yet: billing, and CI (`/ci`). They are not emulated with fake
+success. Organizations and their members are made under `/api/bbraft` ([Organizations](orgs.md)).
 
 ## Stop and resume
 
@@ -437,6 +441,7 @@ reason is shown as it is.
 | `elsewhere` | resume | the resume runs on another node |
 | `resources` | resume | the resume changes the machine type or size |
 | `environment` | resume | the resume changes the environment pin or the env, or the sandbox is `noEnv` |
+| `other_person` | resume | somebody else than the person who suspended the sandbox resumes it |
 | `interrupted` | suspend, resume, node | the suspend or the memory resume did not finish, or a node restart cut a load |
 | `not_running` | suspend | the sandbox was not running when the suspend came (stopped already), so there was no memory to keep |
 | `not_kept` | suspend | the machine stopped without keeping the memory and said no reason |
@@ -446,6 +451,7 @@ reason is shown as it is.
 | `git_credential_deleted` | erase | a git credential of the account was deleted and the sandbox had git access |
 | `environment` | erase | an `upgrade` moved the stopped sandbox to another environment version |
 | `not_allowed` | erase | zero data retention was turned on |
+| `sharing_changed` | erase | the sandbox was shared or made private |
 | `expired` | erase | the snapshot's expiry passed, or the stopped sandbox's data expired or was deleted for retention |
 | `evicted` | erase | the stopped sandbox's disk left its node (disk pressure, rebalance, a lost node) |
 | `elsewhere` | erase | the sandbox was moved to another node when its node was lost |
@@ -550,15 +556,35 @@ operation may answer:
   operation's action. Any authenticated operation may answer these, so the
   per-operation tables do not list them. A key is read on every request: a
   revoke or an expiry applies to the next one.
-- `403 api_key_org_forbidden` for an organization key on a route that
-  administers the account (webhooks, telemetry, data retention, git
-  credentials, repositories and [the key routes](api-keys.md#organization-keys)),
-  and `403 api_key_org_mismatch` for one whose request resolves to another
-  wallet. The key routes also answer `403 api_key_sandbox_forbidden` for a
-  sandbox or environment the creating key does not reach.
+- `403 api_key_org_forbidden` for an organization key on a route of the
+  account itself that is not open to organization keys (see
+  [organization keys](api-keys.md#organization-keys): deny by default, with the
+  list of open routes), and
+  `403 api_key_org_mismatch` for one whose request names another wallet.
+- `403 api_key_sandbox_forbidden` on every sandbox and environment route for a
+  key whose [limits](api-keys.md#what-a-limited-key-reaches) do not cover the
+  target, and on the key routes for a sandbox or environment the creating key
+  does not reach.
+- On a sandbox of an organization: `403 sandbox_private` or `403 owner_only` for
+  a member who sees it and may not do this
+  ([who may do what](orgs.md#who-may-do-what-with-a-sandbox)). A sandbox the
+  caller cannot see is `404 not_found`. These answers come before the ones about
+  the request's body or the sandbox's state.
+- Where a request picks a wallet ([which routes do](orgs.md#picking-the-wallet)):
+  `403 not_org_member` for an
+  organization that does not exist or that the caller does not belong to (one
+  answer for both), `409 ambiguous_org` for a name that two of the caller's
+  organizations share, and `403 org_suspended` for a suspended organization.
+- On an organization's [environments](environments.md#environments-of-an-organization):
+  `403 forbidden` for a member who writes one, `404 not_found` for one its access
+  list leaves the caller out of, and `403 environment_forbidden` for a create,
+  resume, fork or recovery that would use such a one.
 - An open command stream, process attach or event stream reads its key again
   every 10 seconds and ends, within 15 seconds of a revoke or an expiry, with an
-  `error` frame whose `error` is `api_key_revoked` or `api_key_expired`.
+  `error` frame whose `error` is `api_key_revoked` or `api_key_expired`. In a
+  sandbox of an organization, a teammate's command stream or attach ends in the
+  same time with `sandbox_private` once they may not use the sandbox any more, or
+  the command they follow became private.
 - `502 sandbox_direct_failed` when the node or guest did not complete the call
   (commands, detached command status/attach/stop, the eight file operations
   and `sshKey`). For writes and other mutations the call may or may not have
@@ -580,11 +606,21 @@ operation may answer:
 `invalid_name`, `invalid_query`, `unknown_environment`, `invalid_files`,
 `invalid_setup_script`, `count_requires_from` (a batch without `from`), `count_with_fail_fast`,
 `invalid_hosted_ports`, `count_with_hosted_ports`,
-`fail_fast_with_hosted_ports` or `ttl_limit_exceeded`; `404 snapshot_not_found` for a missing, foreign
+`fail_fast_with_hosted_ports`, `ttl_limit_exceeded`, `not_org_sandbox` (`shared` in
+a personal wallet) or `environment_required` (a key limited to several
+environments, and none named); `404 snapshot_not_found` for a missing, foreign
 or not-ready saved snapshot or share code; and `409 hosting_disabled` for
 `hostedPorts` on a server without an edge domain.
 `hostPort` answers `400` with `invalid_json` or `invalid_hosted_ports` (the
 51st port), `404 not_found` and `409 hosting_disabled`.
+`share` and `unshare` ([Sharing a sandbox](orgs.md#sharing-a-sandbox-and-taking-it-back))
+read no body and answer `400 not_org_sandbox` for a personal sandbox,
+`403 owner_only` for a member who did not create it, `404 not_found` and
+`503 sandbox_busy`. A share that wipes nothing says so in its `message`;
+`POST /api/bbraft/sandboxes/{sandboxId}/share` with `{"wipe": true}` is the same
+share with a wipe, and also answers `400 invalid_json`.
+`sshKey` answers `403 sandbox_private` also when the caller loses the use of the
+sandbox while the key is being added; the key is then removed again.
 `desktop` answers `400` with `invalid_json` or `invalid_query` (a `vnc`
 value other than `1`, an unknown `theme` or any other query parameter),
 `404 not_found`, `409` with `sandbox_not_ready` (every state but `ready`,
@@ -693,6 +729,22 @@ the server's ServeMux/safe-defaults layer as `405 method_not_allowed` (the same
 behavior as the upload receiver), so a token is never usable through another
 method. The handlers also keep a direct-dispatch `405 not_found` guard, which
 is covered by the core handler tests.
+
+### Artifacts
+
+`GET /sandboxes/{sandboxId}/artifacts?path=` streams one file of a running
+sandbox as `application/octet-stream`, with an `attachment` filename,
+`X-Content-Type-Options: nosniff` and `Cache-Control: no-store`. It takes the
+paths and the access of `readFile`: under `/home/user` (where a relative path
+starts) or `/tmp`, with `file.read`. A starting sandbox is waited for up to 60
+seconds; a stopped one is `409 machine_not_running` and is not started. A file
+over 50 MiB is `413 file_too_large` with `maxBytes` and, when known,
+`sizeBytes`: use a signed URL for it.
+
+The answer has no `Content-Length`, because a live file can change while it is
+read. A failure after the first byte, a file that grows past the limit, a key
+that is revoked meanwhile and a read of more than 15 minutes cut the connection,
+so a truncated body is never mistaken for a complete file.
 
 ## SSH access
 
@@ -1194,9 +1246,12 @@ These are omissions, not changes to the operations we do implement:
   one node. A source sandbox can be deleted without deleting the saved state,
   and saved snapshots never expire: see
   [Saved snapshot behavior](#saved-snapshot-behavior).
-- **No billing or organizations.** `cost`, `deletedCost`, wallets, plans and
-  `org` scoping are not implemented. The list parser refuses the
-  `org`, `stoppedBefore`, `dataExpired` and `include` parameters with
+- **No billing; organizations are partial.** Plans, money wallets and spending
+  limits are not implemented; `cost`, `deletedCost` and
+  `GET /sandboxes/{sandboxId}/usage` report [machine time](#machine-time), kept
+  365 days by default, and nothing is charged. Sandboxes and snapshots use an
+  organization's wallet ([Organizations](orgs.md)), and so do environments. The
+  list parser refuses the `stoppedBefore` and `dataExpired` parameters with
   `400 invalid_query` instead of silently ignoring them.
 - **Create accepts the full request shape but rejects unsupported features.**
   The parser recognizes every documented request field, including `environment`,
@@ -1204,7 +1259,8 @@ These are omissions, not changes to the operations we do implement:
   `org`, `teamId` and `from`. Handlers reject the features bamboo-raft does not
   support with a documented error; they never ignore a requested behavior.
   Labels, env, name, type, TTL, `from` (name or share code), `count` and
-  `hostedPorts`, `environment`, `noEnv` and `monitoring` are supported. `files` and `setupScript`
+  `hostedPorts`, `environment`, `noEnv`, `monitoring`, `org` (and its older name
+  `teamId`) and `visibility` are supported. `files` and `setupScript`
   are checked and stored sealed with the sandbox, and not used yet. The other fields
   are accepted only where their effect is implemented.
 - **Upload URLs are server-served.** The URL points at the control plane, is
@@ -1213,6 +1269,76 @@ These are omissions, not changes to the operations we do implement:
   logs.
 - **Block snapshots, not file snapshots.** A snapshot copies the disk; file
   filtering and file-level snapshot reassembly are not implemented.
+
+## Machine time
+
+The server measures the time each sandbox is **up**: `ready`, `idle` or
+`running`, and not deleted. Time spent provisioning, stopping and stopped is not
+counted. When a node is lost, the time of its sandboxes ends when the node was
+last up.
+
+`seconds` are billable machine-seconds everywhere: the up time times the size's
+multiplier (`small` 0.5, `default` 1, `large` 2, `xlarge` 50/9), rounded down
+once for each figure. `dollars` is `seconds` divided by the server's price,
+[`-api.seconds-per-dollar`](server.md), rounded to a millionth. Without a price,
+the default, every `dollars` is `0`. The price is applied when the answer is made,
+so a new price changes the figures of earlier time too. Nothing is charged: there
+is no balance and no spending limit.
+
+| Where | What it answers |
+|---|---|
+| `GET /sandboxes?include=cost` | `cost` `{since, seconds, dollars}` on each sandbox: this calendar month (UTC) so far |
+| `GET /sandboxes?include=deletedCost` | `deletedCost` on the answer: the same month of the wallet's deleted sandboxes, whatever the list's filters; left out for a key limited to sandboxes or environments |
+| `GET /sandboxes/{sandboxId}/usage` | one sandbox inside a window, running or stopped; [`bbraft usage`](cli.md#commands) shows it, and `bbraft run` ends with its cost |
+| `include=running,cost` on [API keys](api-keys.md#list) | how many sandboxes the key created are up now, and their time this month |
+| `GET /api/bbraft/orgs/{org}/usage` | an organization's time by member ([Organizations](orgs.md#machine-time-by-member)) |
+
+The usage of one sandbox takes `since` and `until`, each an ISO 8601 time with its
+offset, a date (its first moment in UTC) or Unix epoch seconds; write the `+` of
+an offset as `%2B`. `since` defaults to the sandbox's creation; `until` defaults
+to now and is never later. Another value, a parameter given twice, an unknown
+one, or `since` after `until` is `400 invalid_query`. `running` says whether the
+sandbox is up now, whatever the window. Reading needs `sandbox.read` and any
+access to the sandbox; a deleted sandbox or another account's is `404`.
+
+Time is measured from the server version that added it: a sandbox that was up at
+the upgrade counts from that moment.
+
+A closed stretch of time is deleted `-logs.usage-retention-days` after it ended,
+365 by default and at least 31, so this month's figures are never short. The
+server remembers how far the deletion reached: a `since` older than that, given or
+defaulted, is raised to it, here and on an organization's usage, and the answer's
+`since` says so. A window that ends before it answers 0 seconds with `since` equal
+to `until`.
+
+## Sandbox members on request
+
+`include` on `GET /sandboxes` and `GET /sandboxes/{sandboxId}` is a
+comma-separated list of members to add to each sandbox. Every name the v1 API
+defines for the route is accepted. A member this server has no data for is left
+out of the answer; it is never sent as `0` or `null`.
+
+| Name | List | One sandbox | Answer |
+|---|---|---|---|
+| `createdByApiKey`, `environmentId`, `madePrivate`, `variables` | yes | yes | the member |
+| `awakeSince`, `dataExpiresAt`, `ipv6`, `keyLocked` | yes | yes | accepted, member left out |
+| `cost`, `deletedCost` | yes | `400` | [machine time](#machine-time) |
+| `counts` | yes | `400` | accepted on the list, member left out |
+
+Any other name, an empty one, or `include` given twice is `400 invalid_query`.
+`variables` are the names of the variables set on the sandbox itself, never
+their values. A name can be a secret of its own (`OPENAI_KEY_FOR_ACME_PROD`), so
+the names are given only to a caller who may use the sandbox (its creator, and a
+teammate of a shared sandbox: they run commands with these variables). A caller
+at `view` level, of a private sandbox or of a shared one that still holds its
+creator's logins, gets an empty list. The level is the one of the `access`
+member, per sandbox, so a list decides for each of its rows; an org's owner or
+admin has no other level than a member's here, and an org key has its person's.
+
+`createdByApiKey` names a person's own key, so in an organization it is given to
+the sandbox's creator and to the organization's owner and admins only, the rule
+of a sandbox's AI usage. Every other member reads `null`, at `use` level too, as
+for a sandbox made without a key.
 
 ## Deletion behavior
 
@@ -1312,6 +1438,13 @@ only validates the two documented query parameters (`name`, `namePrefix`).
 `POST`, `GET` and `DELETE` ignore query parameters, so they never invent
 `400 invalid_query` where the API documents no such answer. Every row and lookup is
 owner-scoped; a missing name and a foreign name are the same `404`.
+
+`from` takes the name of a saved snapshot in the wallet, or a share code. The id
+of a sandbox, of a snapshot or of a saved snapshot is not a name and answers `404
+snapshot_not_found`; `POST /api/bbraft/snapshots/{snapshotId}/fork` starts from a
+snapshot's id. In an organization a name works only for the member who saved it
+([Organizations](orgs.md#who-may-do-what-with-a-sandbox)), and saving under a
+teammate's name is `409 name_taken`.
 
 `POST /sandboxes` with `from` first replays the owner's idempotency key, then
 resolves the snapshot name or share code. That order is required: a retry returns
@@ -1472,6 +1605,21 @@ named in `error.details.field`. A node without the browser-only view answers
 full desktop; a node or image without a desktop answers `409
 desktop_unavailable`. A sandbox name ending in `-browser` is refused like one
 ending in `-desktop`.
+
+### Starting a view without hosting it
+
+`POST /api/bbraft/sandboxes/{sandboxId}/desktop/start` (an extension) starts the
+desktop, or with `{"view": "browser"}` the browser-only view, and answers the port
+noVNC listens on **inside** the sandbox, on its loopback: `desktop.started` with
+`view` and `port`, or `desktop.provisioning` while it starts (call again). It works
+without an edge domain, hosts nothing and issues no ticket; the caller reaches
+the port through SSH, as `bbraft desktop ID --forward` does. `chromeProfileDir` is
+accepted with the browser view, by the rules above. It answers `400` with
+`invalid_json` (an unknown `view` too), `invalid_query` or
+`invalid_chrome_profile_dir`, `404 not_found`, `409` with `sandbox_not_ready`,
+`desktop_unavailable` or `browser_view_unsupported`, and the retryable `502
+sandbox_direct_failed`. It needs the `desktop` key action, and is not among the
+calls a sandbox can make.
 
 ## Raw ports
 
@@ -1656,8 +1804,8 @@ boot has said hello. The API never reaches the sandbox itself.
   The conversation is then forgotten again, so it never becomes the one a
   prompt without a choice continues. A `conversationId` that is not a
   conversation id (a lowercase UUID) is `404` on any sandbox.
-  Without `provider`, the account's default harness is used, `claude` when none
-  is set; `fast` and `speed` both omitted use the account's choice for the model
+  Without `provider`, the default harness of the person who prompts is used (also
+  in an organization's sandbox), `claude` when none is set; `fast` and `speed` both omitted use the account's choice for the model
   ([Speed](#speed), [Agent settings](#agent-settings)).
 - **Runs and stops.** A disk stop, a reset, the loss of the node (also while
   the sandbox waits for that node) and a delete end the runs that were running
@@ -1772,9 +1920,11 @@ harness, the prompts of the last 30 days (`since`), the sandboxes they ran in,
 the prompts running now and when the newest was sent, most recently used first,
 and lists the running prompts (`working`, newest first) with the first 80
 characters (not bytes) of each prompt. It covers the sandboxes `GET /sandboxes`
-lists for the caller. Steers, interrupts and the turns the agent server runs by
+lists for the caller; in an organization's wallet only those the caller created,
+because it shows prompts. Steers, interrupts and the turns the agent server runs by
 itself do not count: only prompt runs do. A prompt sent exactly at `since`
-counts. No query parameter is accepted.
+counts. `org` (older name `teamId`) picks the wallet; no other query parameter is
+accepted.
 
 ### Harness names
 
@@ -1801,6 +1951,9 @@ signature verification are described in [Webhooks](webhooks.md).
 `data_retention.info` and `data_retention.updated`) hold three settings of the
 account. Every answer is `Cache-Control: no-store`. A key used from inside a
 sandbox gets `403 forbidden`; any other API key of the account may change them.
+They cover what the person creates and saves in their own wallet and in an
+organization's; a sandbox a teammate created follows the teammate's settings,
+whoever works in it.
 
 A `PATCH` body names exactly one setting, and only the members of the schema:
 `{"enabled": true, "confirmation": "delete archived sandbox data"}`,
@@ -1847,7 +2000,10 @@ same transaction that admits the sandbox.
 Two extensions (`api/bbraft-ext.yaml`) let a client show the effect:
 `GET /api/bbraft/data-retention/impact` counts what enabling would delete, and
 `GET /api/bbraft/data-retention/operations` lists the sandbox deletions zero data
-retention accepted (a saved snapshot's delete is not an operation).
+retention accepted (a saved snapshot's delete is not an operation). Both, and the
+enabling itself, cover the person's own wallet and the organizations they are a
+member of now; what they made in an organization they have left stays the
+organization's.
 
 ## Telemetry
 
@@ -1886,17 +2042,31 @@ what a sandbox gets, limits, sealing), are described in
   document allows none (`credentialProfileId` may be `null`). A `GET
   /environments` answer therefore cannot be sent back to `PUT` as it is: it has
   members (`id`, `versions` and more) that a request does not.
-- **There is no AI credentials proxy and there are no organizations yet.**
-  `credentialProfileId` is `null` (the account's default profile) or the id of
+- **`credentialProfileId`** is `null` (the account's default profile) or the id of
   one of its [credential profiles](#credential-profiles); a request takes the id
   or the name, and one that names no profile of the account is `404
-  credential_profile_not_found`;
-  `proxyAiCredentials` is stored with each version and shown by every answer,
+  credential_profile_not_found`. An organization has no profiles, so on its
+  environments any value but `null` is that `404`.
+- **`proxyAiCredentials`** is stored with each version and shown by every answer,
   and `true` is `400 ai_proxy_off` only while the server's proxy mode is off
-  (see [AI proxy](#ai-proxy));
-  `access` is left out of answers and any value in a request is `400
-  invalid_access`. `setupRoutineId` and `lastUserCommitAt` are always `null`.
-  `orgId` is not read.
+  (see [AI proxy](#ai-proxy)). `setupRoutineId` and `lastUserCommitAt` are always
+  `null`. `orgId` is not read.
+- **[Organization environments](environments.md#environments-of-an-organization)
+  take only `?org=` or an organization key.** The header, `teamId` and the active
+  wallet do not apply. `/secrets`, `GET /repos` and `POST /repos` work on your own
+  default environment only.
+- **A member who is not an owner or an admin reads `envContents`, the contents of
+  secret files and the setup scripts as empty strings.** Every member of the
+  answer is present, and sandboxes still get the real values.
+- **`access`** is in every environment of an answer (`restricted: false`, no
+  members, for your own). `access.members` takes account ids only, and a create
+  takes `access` too. It is `400 invalid_access` on your own environment, for
+  `null`, without `restricted`, for an id that is not a member or repeats, and for
+  members with `restricted: false`. A start with a restricted environment that
+  leaves the caller out is `403 environment_forbidden`, a recovery included.
+- **A change of an access list does not touch running sandboxes.** A later
+  upgrade or push skips a sandbox whose creator may no longer use the
+  environment; it keeps its old values until it is stopped.
 - **`setupBlocking` is stored and returned and has no effect:** the setup
   scripts of a start run one after another after the sandbox is ready.
 - **`versions` lists the newest 100 versions of an environment**, newest first;
@@ -1923,7 +2093,8 @@ what a sandbox gets, limits, sealing), are described in
   and `setupScript` only; the repositories' clones and scripts are in
   `GET /api/bbraft/sandboxes/{id}/setup`. `setupError` is never set while
   `pending` (a start that is repeated has no error of its own to show), and with
-  monitoring off it holds only the exit code or the reason, no output. A setup
+  monitoring off it holds only the exit code or the reason, no output. Only the
+  sandbox's creator reads `setupError`: for a teammate it is `null`. A setup
   script is a command record of mode `process` in the command history, not a
   detached command: `GET /sandboxes/{id}/commands/{processId}` answers `404` for
   it. A failed clone has a reason, never git's output.
@@ -1993,11 +2164,15 @@ same style, and every operation that returns a profile uses the one type.
 
 An installation limits accounts only if its operator configured
 [quota profiles](quotas.md); the default profile is `unlimited`. `GET /limits`
-reports the caller's profile either way.
+reports the profile of the wallet a create would bill either way: the caller's
+own account, or an organization when the request names one or the account's
+active wallet is one ([Organizations](orgs.md#picking-the-wallet)).
 
 - `429 rate_limited`: too many sandbox starts (creates, resumes, forks) in a
   minute, hour or day.
 - `429 limit_reached`: too many active sandboxes or saved snapshots.
+- `429 member_limit_reached`: too many active sandboxes of one member of an
+  organization ([Organizations](orgs.md#whose-settings-apply)).
 - `403 machine_class_plan_required`: the profile does not allow the machine
   type.
 - `400 ttl_limit_exceeded`: the auto-stop is longer than the profile allows, or
@@ -2076,6 +2251,11 @@ and the block of one sandbox. All five answers are `Cache-Control: no-store`.
   key id or `custom:NAME`; `model` is what the request or the provider's reply
   named, and empty when neither did. A count the provider's reply did not report
   adds `0`.
+- **In an organization, a key is named only to who paid and who manages.** On an
+  organization's sandbox, `getSandboxAiUsage` shows a line's `credential` to the
+  member whose key it was and to the organization's owner and admins. Anyone else
+  reads `creator` there, with such lines summed by day and model. The counts and
+  totals are the same for everyone.
 - **Deleted sandboxes stay in the account's usage.** The usage is the account's
   accounting, so the days of a sandbox that was deleted still count in `getAiUsage`,
   summed in one entry whose `sandboxId` and `name` are `null`. It is kept for 365
@@ -2086,7 +2266,9 @@ and the block of one sandbox. All five answers are `Cache-Control: no-store`.
   credential_profile_not_found`.
 - **`getSandboxAiUsage`** says `proxied` (the sandbox holds placeholders for its
   current boot) and `credentialProfileId` (the profile its environment names, `null`
-  for the owner's default). It answers `404` for a deleted sandbox.
+  for the owner's default, and also `null` for a caller who is neither the profile's
+  owner nor the organization's owner or an admin). It answers `404` for a deleted
+  sandbox.
 - **`setSandboxAiAccess`** takes `{"blocked": true|false}` (anything else is `400
   invalid_json`) and works on a running or a stopped sandbox. The proxy reads the
   flag with the placeholder through a cache of at most 5 seconds, so a block is
@@ -2101,13 +2283,16 @@ and the block of one sandbox. All five answers are `Cache-Control: no-store`.
 Deliberate choices a client written for the v1 API may notice:
 
 - Hosting and the desktop need an operator-configured domain; without it they
-  answer `409 hosting_disabled`.
+  answer `409 hosting_disabled`. [An extension](#starting-a-view-without-hosting-it)
+  starts the desktop for an SSH tunnel instead.
 - **Sandbox fields that are not sent.** The v1 API's sandbox object has
   `lastReboot`, `lastSnapshotAttemptAt`, `lastSnapshotStatus`,
-  `snapshotVerifiedAt`, `machineProvider` and `wipePendingUntilRestart`; none is
-  required there and this server sends none of them. (`access`, `cost`,
-  `createdBy`, `createdById`, `holdsCreatorLogins`, `team` and `visibility` are
-  left out for the reasons in [Current limits](#current-limits).)
+  `snapshotVerifiedAt` and `machineProvider`; none is
+  required there and this server sends none of them. The members it has no data
+  for are in [Sandbox members on request](#sandbox-members-on-request).
+- **Only the creator reads a sandbox's events and history.** In an organization
+  the other members get `404` on the events, the event stream, the conversations
+  and the command history, also of a shared sandbox.
 - **Environment answers** carry the `ok` and `type` members of every answer,
   also the ones that only confirm a change. `latestVersionId` of an environment,
   `environment` in the answers of `PUT` and `DELETE /environments/{id}` and
@@ -2124,7 +2309,16 @@ Deliberate choices a client written for the v1 API may notice:
   `X-Bbraft-*`. A URL must be public and on port 443.
 - `GET /limits` always reports `billingStatus: "active"` and `wallet: null`,
   adds `starts`, `machineTypes` and `unlimited`, and writes `2147483647` where
-  a number is required and there is no limit.
+  a number is required and there is no limit. For an organization wallet it adds
+  `teamId` and `teamRole`; an organization has no subscription, so the answer
+  has no plan or overage members.
+- `GET /orgs` has no `subscriptionStatus`, and `PATCH /orgs/{org}` never answers
+  `502`: there is no billing name to update. An organization's name is not unique
+  across the install, so two of your organizations can share one; a name then
+  answers `409 ambiguous_org` and its id picks one.
+- `GET /me` has no email or plan: `login` and `displayName` are the account's
+  name, and a failed read of the name leaves them out, as it does the data
+  retention members.
 - Every operation can answer `429 IP_RATE_LIMIT_EXCEEDED`.
 - `ttl_limit_exceeded` and `machine_class_plan_required` come from the
   operator's quota profiles, not from a billing plan.
@@ -2150,9 +2344,107 @@ excluded. These snapshots are block-level, so they carry no file inventory:
 `captured`. `createdAt` is when the disk was captured and `completedAt` when
 the upload finished.
 
+In an organization's wallet only the creator of a sandbox sees its snapshots.
+
 Both paginated lists accept `limit` (1 to 200, default 100), `cursor` and
-`sort`; any other parameter is `400 invalid_query` naming it. Ordering and
+`sort`, and `GET /snapshots` also `org` (older name `teamId`); any other parameter is `400 invalid_query` naming it. Ordering and
 cursor rules are the shared ones in Pagination and filters below.
+
+## Reading the files of a snapshot
+
+`GET /snapshots/{snapshotId}/tree` lists the files a snapshot holds and
+`GET /snapshots/{snapshotId}/files?path=` reads them, without starting,
+resuming or changing the sandbox. A node opens the snapshot in a small VM of its
+own, a [snapshot inspector](node.md#snapshot-inspector); the first request takes
+a few seconds, the next ones for the same snapshot reuse it.
+
+Both, and the download below, read the snapshots that the
+[snapshot lists](#snapshot-lists) show. A snapshot that is unknown, foreign,
+deleted, not completed, or of a deleted sandbox is `404`. So is a saved snapshot
+id (`snap-...`): create a sandbox from it to read its files. A key needs only the
+`snapshot.read` action. In an organization's wallet only the creator of the
+sandbox can read its snapshots.
+
+**What a snapshot holds.** Only what differs from the base image: files the
+sandbox created or changed, and symlinks. A file that is still the image's is not
+listed, is left out of an archive, and answers `409 base_image_file` when asked
+for. Empty folders are not listed, nor are devices, sockets, FIFOs and names that
+are not UTF-8.
+
+**Paths.** The tree names what is under `/home/user` relative to it
+(`src/main.ts`) and everything else by its absolute path (`/etc/hosts`). `path`
+takes both forms. A relative path that leaves `/home/user` is `400
+invalid_path`. No `path`, or `/`, is the whole snapshot.
+
+**The tree** lists files, symlinks and the folders on their way. It ends at
+100,000 entries (or 32 MiB of paths) with `truncated: true`; `fileCount` and
+`totalSizeBytes` then count only what is listed. When no node of the server can
+read the snapshot the answer is still `200`, with `treeAvailable: false`, no
+entries and a `reason`:
+
+- `inspector_unavailable`: no node can open snapshots.
+- `image_unavailable`: no node still has the base image the snapshot was taken
+  over.
+
+The files route answers `409 snapshot_unreadable` with the same value in
+`error.details.reason`.
+
+**A file** is `application/octet-stream` with its `Content-Length`. One `Range`
+(`bytes=0-99`, `bytes=100-` or `bytes=-100`) is answered with `206`; one that
+starts past the end is `416 range_not_satisfiable`. A malformed range, several
+ranges, or a request with `If-Range` gets the whole file. A symlink, or a path
+through one, is `409 is_symlink`: read the target instead.
+
+**A folder** is a tar archive with names relative to that folder. Its headers
+come first: `X-Snapshot-File-Count` and `X-Snapshot-Total-Size-Bytes` for what it
+holds, and `X-Snapshot-Skipped-Base-Image-Files` for the image's files it leaves
+out. `X-Snapshot-Entry-Kind` says `dir` or `file`. A folder of more than 20 GiB
+is `413 file_too_large` with `maxBytes` and `sizeBytes`; ask for its parts.
+`Range` does not apply to a folder.
+
+**Limits.** An account can have 4 snapshot reads open and one server process 16;
+more is `429 rate_limited`. Nodes without room for another inspector are `503
+out_of_capacity`. Both carry `Retry-After`. A tree may take 2 minutes and a file
+or an archive 15.
+
+**Cut answers.** An error after the first byte closes the connection: a file is
+shorter than its `Content-Length` and an archive has no end. Treat such an answer
+as failed, never as a smaller file. A read also ends this way when its key is
+revoked, and may do so when the snapshot is deleted meanwhile.
+
+### Signed URLs of a snapshot
+
+`GET /snapshots/{snapshotId}/download` answers signed URLs for the stored chunks
+of the snapshot's disk and for its manifest (`inventory`). It is for copying a
+snapshot in bulk; to get files, use the files route. The chunks are blocks of a
+raw disk over the base image, not archives, and `reconstruct` says how to put
+them together. `sha256` is the hash of the decompressed chunk, `sizeBytes` is
+always `null`, and `r2Key` is the object's key whatever the store is.
+
+The operator turns it on with
+[`-api.snapshot-download`](server.md#quotas-and-the-request-limit); it is **off by
+default**. While it is off, and on a server without an object store or with one
+that cannot sign URLs, the route is `409 download_unavailable`. The answer does
+not say which.
+
+Before turning it on, know that whoever can read a snapshot then sees:
+
+- the endpoint host of the object store,
+- the name of the bucket,
+- the access key id the server uses, which is part of every signature (the
+  secret key is not),
+- the object keys: `chunks/<sha256>` and `manifests/<chain id>/<number>.json.zst`.
+
+The endpoint must also be reachable from where the tenants are. The URLs name it
+exactly as the server is configured, so one that only the server's own network
+can reach gives URLs that do not work.
+
+**The URLs are secrets until they expire**, one hour after the answer
+(`expiresInSeconds`). Whoever has one can read that object without an API key,
+and revoking the key that asked for it, or turning the switch off, does not end
+it. Do not log or share them. The server never logs one. A URL can stop working
+earlier when the snapshot is deleted or leaves the history and its data is
+removed.
 
 ## Run auto-stop behavior
 

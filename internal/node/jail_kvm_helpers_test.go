@@ -1878,8 +1878,15 @@ type jailKVMDirectSettings struct {
 	LazyReconnectSeconds              uint32
 	// The Phase 4 output journal bounds, as rendered.
 	OutputJournalMax, OutputJournalMaxPerSandbox uint64
+	// ConsoleLogMax is the bound of each VM's console log, as rendered.
+	ConsoleLogMax uint64
 	// MemorySnapshotsMax is Phase 5's budget, 0 (off) when not rendered.
 	MemorySnapshotsMax uint64
+	// InspectorsMax is Phase 7's inspector limit, as rendered.
+	InspectorsMax uint32
+	// VsockKickFix is Phase 7's host kernel setting (auto, present or absent),
+	// as rendered.
+	VsockKickFix string
 }
 
 // jailKVMDirectFlags is every flag the role renders and what the Direct
@@ -1911,8 +1918,12 @@ func jailKVMDirectFlags() map[string]string {
 		"-node.lazy-fetch-timeout": "required", "-node.lazy-reconnect-seconds": "required",
 		// Phase 4, always rendered.
 		"-node.output-journal-max": "required", "-node.output-journal-max-per-sandbox": "required",
+		// The bound of a VM's console log, always rendered.
+		"-node.console-log-max": "required",
 		// Phase 5, only on the attempts with a memory snapshot budget.
 		"-node.memory-snapshots-max": "optional",
+		// Phase 7, always rendered.
+		"-node.inspectors-max": "required", "-node.vsock-kick-fix": "required",
 	}
 }
 
@@ -2113,6 +2124,12 @@ func jailKVMDirectPlan(cfg jailKVMDirectConfig, facts jailKVMHostFacts) (jailKVM
 	if err := ValidateOutputJournal(s.OutputJournalMax, s.OutputJournalMaxPerSandbox); err != nil {
 		return s, fmt.Errorf("direct: %w", err)
 	}
+	if s.ConsoleLogMax, err = strconv.ParseUint(f["-node.console-log-max"], 10, 64); err != nil {
+		return s, fmt.Errorf("direct: -node.console-log-max %q", f["-node.console-log-max"])
+	}
+	if err := ValidateConsoleLogMax(s.ConsoleLogMax); err != nil {
+		return s, fmt.Errorf("direct: %w", err)
+	}
 	if v, ok := f["-node.memory-snapshots-max"]; ok {
 		budget, err := strconv.ParseUint(v, 10, 63)
 		if err != nil || budget == 0 {
@@ -2120,6 +2137,17 @@ func jailKVMDirectPlan(cfg jailKVMDirectConfig, facts jailKVMHostFacts) (jailKVM
 		}
 		s.MemorySnapshotsMax = budget
 	}
+	inspectors, err := strconv.ParseUint(f["-node.inspectors-max"], 10, 32)
+	if err != nil || inspectors > MaxInspectors {
+		return s, fmt.Errorf("direct: -node.inspectors-max %q", f["-node.inspectors-max"])
+	}
+	s.InspectorsMax = uint32(inspectors)
+	// The role always renders it; the node refuses what ValidateVsockKickFix
+	// refuses, and an empty value is no rendering of the role.
+	if v := f["-node.vsock-kick-fix"]; v == "" || ValidateVsockKickFix(v) != nil {
+		return s, fmt.Errorf("direct: -node.vsock-kick-fix %q", v)
+	}
+	s.VsockKickFix = f["-node.vsock-kick-fix"]
 	if err := n.Validate(); err != nil {
 		return s, fmt.Errorf("direct: %w", err)
 	}

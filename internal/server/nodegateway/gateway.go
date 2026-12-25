@@ -524,6 +524,11 @@ func (g *Gateway) RemoveSSHKeys(ctx context.Context, req *nodev1.RemoveSSHKeysRe
 	return g.forward(ctx, req, nodev1.NodeClient.RemoveSSHKeys)
 }
 
+// SetSSHIngress forwards to the node.
+func (g *Gateway) SetSSHIngress(ctx context.Context, req *nodev1.SetSSHIngressRequest) (*nodev1.VM, error) {
+	return g.forward(ctx, req, nodev1.NodeClient.SetSSHIngress)
+}
+
 // relayBidi forwards one bidirectional stream. The node call runs under a
 // context derived from the caller's, so a caller that goes away cancels
 // it. One goroutine pumps caller → node, in lockstep (one message

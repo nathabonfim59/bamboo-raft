@@ -175,7 +175,7 @@ func (h *generationHandlers) list(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	values, apiErr := coreParseQuery(r)
+	values, apiErr := listQuery(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
@@ -258,9 +258,15 @@ func (h *generationHandlers) latest(w http.ResponseWriter, r *http.Request) {
 // writePage runs one listing and writes it. sandboxID empty lists the whole
 // account.
 func (h *generationHandlers) writePage(w http.ResponseWriter, r *http.Request, owner uuid.UUID, query SnapshotListQuery, sandboxID string) {
+	scope, apiErr := listScope(r, true)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
 	dbQuery := db.GenerationListQuery{
 		Owner:     owner,
 		SandboxID: sandboxID,
+		Scope:     scope,
 		Limit:     query.Limit,
 		Ascending: query.Sort == SortAscending,
 	}

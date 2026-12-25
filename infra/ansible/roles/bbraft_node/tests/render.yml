@@ -12,12 +12,16 @@
     bbraft_node_binary_src: "{{ playbook_dir }}/fixtures/bbraft-node"
     bbraft_node_manage_service: false
     bbraft_node_verify_unit: true
-    bbraft_node_image_files:
+    # What must be published for the image in vars.yml, which has four
+    # artifacts. run.sh plays this again with a five-artifact image and these
+    # two overridden. They are not the role's own bbraft_node_image_files and
+    # bbraft_node_image_entries: overriding those would hide what it derives.
+    bbraft_node_expect_image_files:
       - initrd
       - kernel
       - packages.json
       - root.qcow2
-    bbraft_node_image_entries:
+    bbraft_node_expect_image_entries:
       - initrd
       - kernel
       - manifest.json
@@ -126,6 +130,9 @@
           - bbraft_node_defaults.bbraft_node_lazy_reconnect_seconds == 60
           - bbraft_node_defaults.bbraft_node_output_journal_max == 4294967296
           - bbraft_node_defaults.bbraft_node_output_journal_max_per_sandbox == 0
+          - bbraft_node_defaults.bbraft_node_console_log_max == 2097152
+          - bbraft_node_defaults.bbraft_node_inspectors_max == 4
+          - bbraft_node_defaults.bbraft_node_vsock_kick_fix == 'auto'
         fail_msg: "published images/binary/unit must default to root-owned/read-only, data private on the fresh v1 root, node.id empty, overcommit 1.0, TAP mode with no defaulted operator network or jail hardware inputs, Phase 2b TLS off with the fixed CA path, and the Phase 2 self-fence/lazy defaults in place"
         quiet: true
 
@@ -215,7 +222,7 @@
       ansible.builtin.stat:
         path: "{{ bbraft_node_image_dir }}/{{ (bbraft_node_image_specs | first).manifest.id }}/{{ item }}"
         get_checksum: true
-      loop: "{{ bbraft_node_image_files }}"
+      loop: "{{ bbraft_node_expect_image_files }}"
       register: bbraft_node_published_image_files
 
     - name: The published image version is read-only with exact entries
@@ -225,7 +232,7 @@
           - bbraft_node_published_image_dir.stat.mode == '0555'
           - (bbraft_node_published_image_files.results | selectattr('stat.exists', 'equalto', false) | list | length) == 0
           - (bbraft_node_published_image_files.results | map(attribute='stat.mode') | unique | list) == ['0444']
-        fail_msg: "the image version must be a 0555 directory with four 0444 artifacts"
+        fail_msg: "the image version must be a 0555 directory with exactly its 0444 artifacts"
         quiet: true
 
     - name: List the published image entries
@@ -236,10 +243,10 @@
         file_type: any
       register: bbraft_node_published_entries
 
-    - name: The version directory contains exactly the five fixed entries
+    - name: The version directory contains exactly the expected entries
       ansible.builtin.assert:
         that:
-          - (bbraft_node_published_entries.files | map(attribute='path') | map('basename') | sort | list) == bbraft_node_image_entries
+          - (bbraft_node_published_entries.files | map(attribute='path') | map('basename') | sort | list) == bbraft_node_expect_image_entries
         fail_msg: "the published image version contains an unexpected entry"
         quiet: true
 
@@ -318,7 +325,12 @@
           # Phase 4: the output journal bounds carry the binary's defaults.
           - "'-node.output-journal-max \"4294967296\"' in bbraft_node_unit_content"
           - "'-node.output-journal-max-per-sandbox \"0\"' in bbraft_node_unit_content"
-          - "(bbraft_node_unit_content | regex_findall('(?m)^    -[a-z]') | length) == 43"
+          - "'-node.console-log-max \"2097152\"' in bbraft_node_unit_content"
+          # Phase 7: the inspector limit carries the binary's default.
+          - "'-node.inspectors-max \"4\"' in bbraft_node_unit_content"
+          # Phase 7: the host kernel setting is auto, the binary's default.
+          - "'-node.vsock-kick-fix \"auto\"' in bbraft_node_unit_content"
+          - "(bbraft_node_unit_content | regex_findall('(?m)^    -[a-z]') | length) == 46"
           # Phase 2 off: no env file, credential or cache flag.
           - "'EnvironmentFile=' not in bbraft_node_unit_content"
           - "'LoadCredential=' not in bbraft_node_unit_content"
@@ -483,6 +495,9 @@
         bbraft_node_jail_io_write_iops: 1000
         bbraft_node_output_journal_max: 1073741824
         bbraft_node_output_journal_max_per_sandbox: 134217728
+        bbraft_node_console_log_max: 65536
+        bbraft_node_inspectors_max: 0
+        bbraft_node_vsock_kick_fix: absent
 
     - name: Re-validate and normalize the changed flag inputs
       ansible.builtin.include_role:
@@ -532,8 +547,11 @@
           - "'-node.self-fence-seconds \"0\"' in bbraft_node_optional_unit_content"
           - "'-node.output-journal-max \"1073741824\"' in bbraft_node_optional_unit_content"
           - "'-node.output-journal-max-per-sandbox \"134217728\"' in bbraft_node_optional_unit_content"
-          - "(bbraft_node_optional_unit_content | regex_findall('(?m)^    -[a-z]') | length) == 57"
-        fail_msg: "a configured node id, default image, cpu-nested choice, cpu features, overcommit ratio, management network or optional jail setting did not reach ExecStart, or the flag count is not 57"
+          - "'-node.console-log-max \"65536\"' in bbraft_node_optional_unit_content"
+          - "'-node.inspectors-max \"0\"' in bbraft_node_optional_unit_content"
+          - "'-node.vsock-kick-fix \"absent\"' in bbraft_node_optional_unit_content"
+          - "(bbraft_node_optional_unit_content | regex_findall('(?m)^    -[a-z]') | length) == 60"
+        fail_msg: "a configured node id, default image, cpu-nested choice, cpu features, overcommit ratio, management network or optional jail setting did not reach ExecStart, or the flag count is not 60"
         quiet: true
       vars:
         bbraft_node_optional_unit_content: "{{ bbraft_node_optional_unit.content | b64decode }}"
@@ -618,7 +636,7 @@
           # Phase 2b default with an object store: the node fences a lost
           # link's VMs 60 s after the last contact (default 120 s grace).
           - "'-node.self-fence-seconds \"60\"' in bbraft_node_colocated_unit"
-          - "(bbraft_node_colocated_unit | regex_findall('(?m)^    -[a-z]') | length) == 51"
+          - "(bbraft_node_colocated_unit | regex_findall('(?m)^    -[a-z]') | length) == 54"
           - "'SENTINEL-bbraft-node-s3-secret-5c9d' not in bbraft_node_colocated_unit"
         fail_msg: "a colocated Garage must render EnvironmentFile=, then LoadCredential=s3-secret-access-key:<secret file>, then Environment=BBRAFT_S3_SECRET_ACCESS_KEY_FILE=%d/..., plus one chunk-cache flag; no secret may reach the unit"
         quiet: true
@@ -753,6 +771,9 @@
         bbraft_node_chunk_cache_bytes: 8589934592
         bbraft_node_output_journal_max: 4294967296
         bbraft_node_output_journal_max_per_sandbox: 0
+        bbraft_node_console_log_max: 2097152
+        bbraft_node_inspectors_max: 4
+        bbraft_node_vsock_kick_fix: auto
 
     - name: Re-validate and render the server link TLS mode
       ansible.builtin.include_role:
@@ -796,11 +817,11 @@
           - "'LoadCredential=' not in bbraft_node_tls_unit"
           - "'-node.chunk-cache-bytes' not in bbraft_node_tls_unit"
           - "'-node.self-fence-seconds \"0\"' in bbraft_node_tls_unit"
-          - "(bbraft_node_tls_unit | regex_findall('(?m)^    (\"-|-[a-z])') | length) == 45"
+          - "(bbraft_node_tls_unit | regex_findall('(?m)^    (\"-|-[a-z])') | length) == 48"
         fail_msg: >-
           a TLS render must state -server.tls=true as one token, the installed
           CA path (not the controller source) and the server name, with the
-          plain 42-flag set (no raw port pool) plus those three
+          plain 44-flag set (no raw port pool) plus those three
         quiet: true
       vars:
         bbraft_node_tls_unit: "{{ bbraft_node_tls_files.results[0].content | b64decode }}"
@@ -899,7 +920,7 @@
           # 160 MiB: the helper's ceiling (about 148 MiB) rounded up.
           - bbraft_node_memory_unit | regex_findall('(?m)^LimitMEMLOCK=(.*)$') == ['167772160']
           - 167772160 == 160 * 1048576
-          - "(bbraft_node_memory_unit | regex_findall('(?m)^    (\"-|-[a-z])') | length) == 46"
+          - "(bbraft_node_memory_unit | regex_findall('(?m)^    (\"-|-[a-z])') | length) == 49"
         fail_msg: "a memory snapshot budget must add exactly the flag, CAP_IPC_LOCK (bound only) and LimitMEMLOCK=160 MiB"
         quiet: true
       vars:

@@ -4,7 +4,7 @@ The guest image is an Ubuntu 24.04 (noble) amd64 image for direct kernel boot:
 a kernel, an initrd and a whole-disk ext4 `root.qcow2`. It contains the
 toolchain our test jobs need (Go, Node 24, a C toolchain, Podman), an sshd
 with a per-boot ed25519 host key, and the `bbraft-guest` agent, and nothing
-else that needs a credential. The current content version is `v6` (see
+else that needs a credential. The current content version is `v7` (see
 [Pins](#pins) for what each version added); every
 version directory is immutable, so content changes bump `images/version`
 (never rebuild a published version in place).
@@ -31,7 +31,11 @@ separate `images/out-unpinned-test/` and `images/.cache-unpinned-test/`.
 
 ## Host requirements
 
-The build runs on a KVM-capable Linux host. The approved test VM base already has
+**The image is built on the host, as root; only the smoke test needs KVM.** Run
+both on a machine you can throw away. `make -C images image` installs nothing on
+it, but mkosi and the steps after it run as root there.
+
+The approved test VM base already has
 `qemu-system-x86 qemu-utils passt debootstrap squashfs-tools e2fsprogs cpio
 zstd postgresql`; the base setup adds `sudo git curl ca-certificates jq make
 xz-utils util-linux gdisk dosfstools systemd-container`. The image build adds
@@ -48,6 +52,25 @@ that interpreter via `MKOSI_INTERPRETER` (must resolve under `/usr`, matching
 mkosi's fallback rule) and preserves it across sudo; a drifted base fails
 immediately with the `python3-pefile` install hint.
 
+On a host whose tools come from a version manager or another distribution, two
+variables name what the build uses:
+
+- `MKOSI_INTERPRETER`: the system's Python, `/usr/bin/python3`. A `python3` that
+  is a shim of mise, pyenv or asdf is refused with this hint.
+- `GO`: the Go toolchain of `go.mod`. The build asks it for its GOROOT, so a
+  wrapper works too.
+
+On Arch Linux, with Go from mise:
+
+```sh
+sudo pacman -S --needed python python-pefile apt dpkg ubuntu-keyring debootstrap \
+  qemu-base qemu-img passt squashfs-tools e2fsprogs cpio zstd jq make xz \
+  gptfdisk dosfstools mtools gnupg
+sudo -v
+GO="$(mise which go)" MKOSI_INTERPRETER=/usr/bin/python3 make -C images image
+GO="$(mise which go)" make -C images smoke
+```
+
 The build deliberately does **not** use the distribution's mkosi package. It
 downloads the pinned mkosi source tarball, verifies its sha256 and runs
 `bin/mkosi` from `images/.cache/`. Nothing is installed system-wide.
@@ -62,7 +85,12 @@ and is the only part that touches `/dev/kvm` and `/dev/vhost-vsock`.
 `images/pins.sh` is the place tool and input pins live; `build.sh` asserts
 that the duplicate `Snapshot=` in `images/mkosi.conf` matches it.
 `images/version` names the output directory and the manifest id; bump it when
-content changes (current content: `ubuntu-24.04-v6`, Phase 6: the
+content changes (current content: `ubuntu-24.04-v7`, Phase 7: the fifth
+artifact `inspector.cpio.zst`, whose agent lists and reads a snapshot's files, see
+[Inspector initramfs](#inspector-initramfs), an agent that answers
+`RemoveSSHKeys` and wipes a creator's logins (see
+[Logins before a sandbox is shared](node.md#logins-before-a-sandbox-is-shared)),
+and Chromium moved to 159.0.8154.112 (`images/chromium/sums.txt`); `ubuntu-24.04-v6`, Phase 6: the
 [agent server](#agent-server) unit, `bbraft-agents` and the harness
 installers; `ubuntu-24.04-v5`, Phase 5: an agent that
 answers `PrepareSuspend` and `Resumed` and starts commands in a cgroup of their
@@ -261,6 +289,7 @@ paths:
 |---|---|
 | `kernel` | Ubuntu `vmlinuz-<kver>` for direct boot |
 | `initrd` | Ubuntu `initrd.img-<kver>`, gzip, `MODULES=most` |
+| `inspector.cpio.zst` | initramfs of the snapshot inspector, for the same `kernel` (from v7 on) |
 | `root.qcow2` | whole-disk ext4 image, no partition table, virtual size 10 GiB by default |
 | `manifest.json` | id, distribution, toolchain, disk metadata and artifact hashes |
 | `packages.json` | mkosi package manifest (JSON) for reproducibility records |
@@ -270,7 +299,7 @@ paths:
 ```json
 {
   "schemaVersion": 1,
-  "id": "ubuntu-24.04-v6",
+  "id": "ubuntu-24.04-v7",
   "features": ["desktop"],
   "createdAt": "2026-11-08T00:00:00Z",
   "sourceDateEpoch": 1735689600,
@@ -285,6 +314,7 @@ paths:
   "artifacts": {
     "kernel": {"sha256": "...", "size": 123},
     "initrd": {"sha256": "...", "size": 123},
+    "inspector.cpio.zst": {"sha256": "...", "size": 123},
     "root.qcow2": {"sha256": "...", "size": 123},
     "packages.json": {"sha256": "...", "size": 123}
   }
@@ -313,13 +343,43 @@ hash and size, that `packages.json` is JSON, and that `root.qcow2` reports
 For a test-marked image it also requires both reserved markers (the id suffix
 and `distribution.snapshot: "unpinned"`) plus a non-empty http(s)
 `distribution.mirror`; ordinary and legacy manifests are unchanged. The node
-repeats the integrity checks when it installs an image (A2).
+repeats the integrity checks when it installs an image (A2). On a machine without
+`qemu-img`, such as an Ansible controller, `--no-qemu-img` checks everything but
+the inside of `root.qcow2`.
 `make -C images check-manifests` verifies every built image directory under
 `out/` (`OUT=<dir>` overrides it, including paths containing spaces), skips a
 missing/empty/non-image output directory successfully, and stops at the first
 verify failure so a later good directory cannot mask it.
 `images/check_manifests_test.sh` reproduces both pre-fix failures with
 fixtures and rejects a non-qcow2 root.
+
+### Inspector initramfs
+
+From `ubuntu-24.04-v7` on an image has a fifth artifact, `inspector.cpio.zst`:
+the initramfs with which the node boots the image's `kernel` as a
+[snapshot inspector](node.md#snapshot-inspector). It is optional in the
+manifest, so the verifier and the node accept images with and without it, but
+the manifest and the directory must agree. `root.qcow2` knows nothing of it.
+
+`images/build_inspector.sh` makes it from the built root file system:
+
+- `/init` is the image's own `bbraft-guest`. It runs as an inspector only when
+  it is PID 1 under that name, which it never is in a sandbox.
+- `/modules` holds the kernel modules for virtio disks, vsock and ext4 with
+  everything `modules.dep` says they need, decompressed, and `/modules.list`
+  their order. A module that is neither a file of this kernel nor built into it
+  fails the build.
+- `/proc`, `/sys`, `/dev`, `/base` and `/snap` are empty mount points. There is
+  no shell and no other program.
+
+The same inputs give the same bytes: sorted names, owner `0:0`, fixed modes,
+every time `SOURCE_DATE_EPOCH`, one compression thread.
+`images/build_inspector_test.sh` checks that, the module order and the failure
+on a missing module.
+
+A `bbraft-node` from before v7 knows four artifacts only: it logs `image failed
+verification; skipping` for such an image and starts without it. Upgrade the
+node binary before you install the image, or together with it.
 
 ## Disk and root growth
 
@@ -507,7 +567,7 @@ The image ships `openssh-server`, `openssh-client` (for `ssh-keygen` and
   from Linux Mint's archive (suite `zena` = Mint 22.3, component `upstream`;
   Mint 22 is built on Ubuntu 24.04, so the libraries match) into
   `/opt/chromium`. `images/chromium/sums.txt` pins it: version
-  `159.0.8154.58~linuxmint1+mint22.3` (built 2026-12-08), the file name, its
+  `159.0.8154.112~linuxmint1+mint22.3`, the file name, its
   sha256 and the archive key's fingerprint
   (`302F0738F465C1535761F965A6616109451BBBF2`, "Linux Mint Repository Signing
   Key", confirmed from the keyserver and from Mint's `linuxmint-keyring`).
@@ -531,6 +591,21 @@ The image ships `openssh-server`, `openssh-client` (for `ssh-keygen` and
   source is added to the image. `images/chromium_fetch.sh pin chromium` (on a
   build machine) does the same checks and prints the line to commit, the
   package's `Depends`, its launcher script and its maintainer scripts.
+- **A pin outlives the archive only through a copy.** Mint's pool keeps the newest
+  build alone, so the pin of a release tag stops working within days. The build
+  therefore looks for the pinned bytes in its cache first, then in a mirror
+  (`MIRROR` in `sums.txt`, or `CHROMIUM_MIRROR`: the URL of a directory, `file://`
+  included, that holds `<sha256>.deb`), and only then in the archive. The sha256 in
+  `sums.txt` was checked against the signed index when the pin was made and
+  decides for every source, so a mirror needs no trust. To make a copy while the
+  archive still has the build, and to use it later:
+
+  ```sh
+  images/chromium_fetch.sh mirror /srv/chromium
+  CHROMIUM_MIRROR=file:///srv/chromium make -C images image
+  ```
+
+  Without a copy, move the pin as the message says and build the image from that.
 - **Maintainer scripts.** The build runs none. Reviewed: the `postinst` makes
   `chrome-sandbox` root-owned and setuid (4555) and the trigger is `ldconfig`.
   We do **not** replicate the setuid: the build deletes `chrome-sandbox` and
@@ -816,6 +891,11 @@ The test-only mode adds `BBRAFT_IMAGE_TEST_UNPINNED`,
   the name, calls `sethostname(2)` and rewrites `/etc/hostname` atomically;
   `systemd-hostnamed` reads `/etc/hostname` and the kernel hostname, so
   `hostnamectl` reports the new name without further work.
+- AF_VSOCK port 10790 is reserved, and nothing in an image may listen on it. The
+  node connects to it when a guest falls silent after its VM was paused: the
+  guest's kernel refuses each connection, and those answers get it heard again
+  ([A guest that falls silent](node.md#a-guest-that-falls-silent-after-a-pause)).
+  The smoke test fails when something listens there.
 - `virtio_balloon` is loaded at boot (`modules-load.d/bbraft.conf`); with
   `CONFIG_PAGE_REPORTING` the host reclaims memory the guest has freed. The
   build's kernel check requires both.
@@ -1021,6 +1101,31 @@ large-disk temporary directory for both `TMPDIR` and `GOTMPDIR`
 (`KVM_TMP`, default `$HOME/.bbk`) to stay clear of tmpfs and the 107-byte
 Unix socket path limit even after `t.TempDir`'s per-test suffix and the VM
 work directory. `review` remains usable on its own.
+
+## Publishing an image
+
+An image is large, needs root to build and is not the same bit for bit when it is
+built again, so a release can carry the one that was tested. `images/pack.sh` packs
+a built directory, in parts that a GitHub release accepts, and uploads nothing:
+
+```sh
+images/pack.sh images/out/ubuntu-24.04-v7 /srv/release
+images/chromium_fetch.sh mirror /srv/release     # the pinned Chromium, for those who build
+```
+
+Who publishes the files passes on Ubuntu's packages and Chromium: their licence
+texts are in the image under `/usr/share/doc`, and `packages.json` lists every
+package with its version.
+
+To use a packed image, download its files into an empty directory and:
+
+```sh
+sha256sum -c bbraft-image_ubuntu-24.04-v7.sha256
+cat bbraft-image_ubuntu-24.04-v7.tar.zst* | tar --zstd -xf -
+images/verify.sh --no-qemu-img ubuntu-24.04-v7    # from a checkout
+```
+
+Then name the directory in `bbraft_node_images`.
 
 ## Test-only unpinned archive mode
 

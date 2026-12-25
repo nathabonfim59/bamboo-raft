@@ -126,10 +126,17 @@ func (m *Manager) SnapshotVM(ctx context.Context, req *nodev1.SnapshotVMRequest)
 		v.mu.Unlock()
 		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not ready", v.id)
 	}
+	// A cut without a freeze asks nothing of the guest: it is the way to
+	// snapshot one that does not answer.
+	freeze := req.Freeze == nil || req.GetFreeze()
+	if freeze && v.unthawed != nil {
+		v.mu.Unlock()
+		return nil, errUnthawed(v.id)
+	}
 	job := liveCut{
 		v: v, proc: v.process, guest: v.client, meta: v.meta,
 		qmp: cmpQMP(v.snapshotClient, qmpOf(v.process)),
-		req: req, freeze: req.Freeze == nil || req.GetFreeze(), trace: trace,
+		req: req, freeze: freeze, trace: trace,
 	}
 	// Published after the deleting check under the same lock: a DeleteVM
 	// either set deleting first (and the check above refused) or finds this
@@ -329,8 +336,8 @@ func (m *Manager) snapshotLive(ctx context.Context, c *liveCut) (*nodev1.Generat
 
 // cutLive freezes the guest (unless the request says not to), runs the cut
 // transaction, proves the same freeze lease held through it and thaws. It
-// returns the cut time. A guest whose thaw cannot be proven is marked
-// FAILED, as for a Phase 1 snapshot.
+// returns the cut time. A guest whose thaw cannot be proven settles or makes
+// the VM FAILED (snapshotFailed), as for a Phase 1 snapshot.
 func (m *Manager) cutLive(ctx context.Context, c *liveCut) (time.Time, error) {
 	transaction := func(ctx context.Context) error { return cutTransaction(ctx, c.qmp, true) }
 	if !c.freeze {
@@ -347,15 +354,10 @@ func (m *Manager) cutLive(ctx context.Context, c *liveCut) (time.Time, error) {
 		if cleanupErr := m.cleanupSnapshot(c.v, c.proc, nil, c.guest, run); cleanupErr != nil {
 			cause = errors.Join(cause, cleanupErr)
 		}
-		if snapshotRuntimeUnsafe(run) {
-			if markErr := m.markSnapshotRuntimeFailed(c.v, cause); markErr != nil {
-				cause = errors.Join(cause, markErr)
-			}
-		}
-		return time.Time{}, cause
+		return time.Time{}, m.snapshotFailed(c.v, c.guest, run, cause)
 	}
 	c.trace.at(snapStepFreeze)
-	if err := m.freezeSnapshotAttempt(ctx, c.guest, run); err != nil {
+	if err := m.firstSnapshotFreeze(ctx, c.guest, run); err != nil {
 		return fail(fmt.Errorf("freeze guest: %w", err))
 	}
 	c.trace.at(snapStepCut)

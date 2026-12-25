@@ -415,9 +415,9 @@ func (m *Manager) prepareCgroup(ctx context.Context, spec LaunchSpec, record Rec
 	return m.writeRecord(record, *own)
 }
 
-// ownFiles gives the per-VM uid the pinned control directory, serial log and
-// writable overlay. Read-only backing layers, kernel and initrd stay as the
-// caller opened them.
+// ownFiles gives the per-VM uid the pinned control directory and writable
+// overlay. The console log stays the node's, which alone writes it. Read-only
+// backing layers, kernel and initrd stay as the caller opened them.
 func (m *Manager) ownFiles(ctx context.Context, spec LaunchSpec, record Record) error {
 	if err := m.step(ctx, stageOwnFiles); err != nil {
 		return err
@@ -430,9 +430,6 @@ func (m *Manager) ownFiles(ctx context.Context, spec LaunchSpec, record Record) 
 	}
 	if err := spec.SerialLog.Chmod(0o600); err != nil {
 		return fmt.Errorf("jailer: protect serial log: %w", err)
-	}
-	if err := m.chownFile(spec.SerialLog, record.UID); err != nil {
-		return fmt.Errorf("jailer: own serial log: %w", err)
 	}
 	if spec.Lazy {
 		if err := m.ownLazySocket(spec, record.UID); err != nil {
@@ -497,6 +494,10 @@ type helperConfig struct {
 	// RLIMIT_CORE 0 before the credential drop (memory is bounded by the
 	// birth cgroup's memory.max).
 	Tool bool `json:"tool,omitzero"`
+	// LogBytes, set for an inspector only, becomes RLIMIT_FSIZE, with
+	// RLIMIT_CORE 0 (see InspectorLogBytes). Zero leaves both as inherited:
+	// a VM's QEMU writes its overlay, which no file size limit may cut.
+	LogBytes uint64 `json:"logBytes,omitzero"`
 }
 
 // spawn starts the blocked same-PID helper. Child fds 3..3+len(Files)-1 are
@@ -528,6 +529,9 @@ func (m *Manager) spawn(spec LaunchSpec, record Record, devices privateDevices, 
 		cfg.KVMRdev = devices.KVM
 	} else {
 		cfg.Tool = true
+	}
+	if record.Kind == KindInspector {
+		cfg.LogBytes = InspectorLogBytes
 	}
 	configFile, err := helperConfigFile(cfg)
 	if err != nil {

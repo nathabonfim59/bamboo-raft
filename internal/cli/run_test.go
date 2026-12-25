@@ -99,6 +99,8 @@ func (f *runTestAPI) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		f.serveAttach(w, r)
 	case r.Method == http.MethodGet && path == execInfoPath:
 		f.serveInfo(w, r)
+	case r.Method == http.MethodGet && strings.HasPrefix(path, api.PathSandboxes+"/") && strings.HasSuffix(path, "/usage"):
+		f.serveUsage(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(path, api.PathSandboxes+"/"):
 		f.serveGet(w, r)
 	case r.Method == http.MethodDelete && strings.Contains(path, "/commands/"):
@@ -158,6 +160,21 @@ func (f *runTestAPI) serveGet(w http.ResponseWriter, r *http.Request) {
 		sandbox.Error = f.sandboxError
 	}
 	cliTestWriteJSON(f.t, w, http.StatusOK, api.NewSandboxInfoResponse(sandbox))
+}
+
+// serveUsage answers GET /api/v1/sandboxes/{id}/usage as a server without a
+// price does.
+func (f *runTestAPI) serveUsage(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, api.PathSandboxes+"/"), "/usage")
+	f.mu.Lock()
+	f.requestLog = append(f.requestLog, "usage")
+	sandboxType := f.sandboxType
+	f.mu.Unlock()
+	cliTestWriteJSON(f.t, w, http.StatusOK, api.SandboxUsageResponse{
+		SuccessBase: api.SuccessBase{OK: true, Type: api.TypeSandboxUsage},
+		SandboxID:   id, SandboxType: sandboxType, BillingMultiplier: 1,
+		Since: time.Now(), Until: time.Now(), Seconds: 1, Running: true,
+	})
 }
 
 // serveCommand answers POST /api/v1/sandboxes/{id}/commands.
@@ -676,7 +693,7 @@ func TestRunCreatesReadyRunsAndDeletes(t *testing.T) {
 	if got := env.stdout.String(); got != "héllo\n" {
 		t.Fatalf("stdout = %q, want raw command output", got)
 	}
-	summary := fmt.Sprintf("exit 0 · 0m 0s · small · $0 · %s deleted", cliTestSandboxID)
+	summary := fmt.Sprintf("exit 0 · 0m 0s · small · $0 (no price set) · %s deleted", cliTestSandboxID)
 	if !strings.HasSuffix(env.stderr.String(), summary+"\n") {
 		t.Fatalf("stderr = %q, want summary %q last", env.stderr.String(), summary)
 	}
@@ -736,7 +753,7 @@ func TestRunCreatesReadyRunsAndDeletes(t *testing.T) {
 	if fake.operationRequestCount() != 2 {
 		t.Fatalf("operation polls = %d, want pending -> processing -> completed", fake.operationRequestCount())
 	}
-	wantSequence := []string{"info", "create", "get", "get", "command", "delete", "operation", "operation"}
+	wantSequence := []string{"info", "create", "get", "get", "command", "usage", "delete", "operation", "operation"}
 	if got := fake.sequence(); !slices.Equal(got, wantSequence) {
 		t.Fatalf("request sequence = %v, want %v", got, wantSequence)
 	}
@@ -1973,7 +1990,7 @@ func TestRunNoDuplicateSummaryOnFailures(t *testing.T) {
 		if len(lines) != 1 || !strings.HasPrefix(lines[0], "exit 1 ·") {
 			t.Fatalf("summary = %v, want one exit 1 line matching the process status", lines)
 		}
-		if count := strings.Count(env.stderr.String(), " · $0 · "); count != 1 {
+		if count := strings.Count(env.stderr.String(), " · $0 (no price set) · "); count != 1 {
 			t.Fatalf("summary count = %d, want 1; stderr=%q", count, env.stderr.String())
 		}
 		if !strings.Contains(env.stderr.String(), "deleted") || strings.Contains(env.stderr.String(), "not deleted") {
@@ -1992,7 +2009,7 @@ func TestRunNoDuplicateSummaryOnFailures(t *testing.T) {
 		if status := env.run(t, "run", "--timeout", "30", "--", "true"); status != 7 {
 			t.Fatalf("exit status = %d, want the remote 7", status)
 		}
-		if count := strings.Count(env.stderr.String(), " · $0 · "); count != 1 {
+		if count := strings.Count(env.stderr.String(), " · $0 (no price set) · "); count != 1 {
 			t.Fatalf("summary count = %d, want 1; stderr=%q", count, env.stderr.String())
 		}
 		if !strings.Contains(env.stderr.String(), "blocked") {
@@ -2044,19 +2061,19 @@ func TestRunWriteSummaryFormatting(t *testing.T) {
 	}{
 		{
 			name: "minutes", code: 0, elapsed: 125 * time.Second, disp: runDeleted,
-			want: "exit 0 · 2m 5s · small · $0 · " + cliTestSandboxID + " deleted\n",
+			want: "exit 0 · 2m 5s · small · $0 (no price set) · " + cliTestSandboxID + " deleted\n",
 		},
 		{
 			name: "subsecond", code: 0, elapsed: 500 * time.Millisecond, disp: runDeleted,
-			want: "exit 0 · 0m 0s · small · $0 · " + cliTestSandboxID + " deleted\n",
+			want: "exit 0 · 0m 0s · small · $0 (no price set) · " + cliTestSandboxID + " deleted\n",
 		},
 		{
 			name: "kept", code: 0, elapsed: 61 * time.Second, disp: runKept,
-			want: "exit 0 · 1m 1s · small · $0 · " + cliTestSandboxID + " kept\n",
+			want: "exit 0 · 1m 1s · small · $0 (no price set) · " + cliTestSandboxID + " kept\n",
 		},
 		{
 			name: "not deleted", code: 1, elapsed: 61 * time.Second, disp: runNotDeleted,
-			want: "exit 1 · 1m 1s · small · $0 · " + cliTestSandboxID + " not deleted\n",
+			want: "exit 1 · 1m 1s · small · $0 (no price set) · " + cliTestSandboxID + " not deleted\n",
 		},
 	}
 	for _, tc := range cases {
@@ -2066,7 +2083,7 @@ func TestRunWriteSummaryFormatting(t *testing.T) {
 				opts: Options{Stdout: &stdout, Stderr: &stderr},
 				out:  &Output{Stdout: &stdout, Stderr: &stderr},
 			}
-			if app.runWriteSummary(tc.code, tc.elapsed, "small", cliTestSandboxID, tc.disp) {
+			if app.runWriteSummary(tc.code, tc.elapsed, "small", cliTestSandboxID, tc.disp, runCost{read: true}) {
 				t.Fatal("summary write failed")
 			}
 			if got := stderr.String(); got != tc.want {
@@ -2084,7 +2101,7 @@ func TestRunWriteSummaryFormatting(t *testing.T) {
 			opts: Options{Stdout: &stdout, Stderr: &stderr},
 			out:  &Output{Stdout: &stdout, Stderr: &stderr, ExplicitJSON: true},
 		}
-		if app.runWriteSummary(7, 90*time.Second, "xlarge", cliTestSandboxID, runNotDeleted) {
+		if app.runWriteSummary(7, 90*time.Second, "xlarge", cliTestSandboxID, runNotDeleted, runCost{read: true}) {
 			t.Fatal("summary write failed")
 		}
 		lines := cliTestJSONLines(t, &stdout)

@@ -20,6 +20,12 @@ package db
 // # Locks
 //
 // Every writing transaction starts with [setLockTimeoutTx] (10 s per lock wait).
+// An organization's environments are written under [lockEnvironmentWriterTx] too:
+// the org's row, FOR KEY SHARE, before everything else, which [Store.DeleteOrg]
+// takes FOR UPDATE, and then the writer's org_members row, FOR SHARE, which a
+// change of their role or their removal waits for. The start of a sandbox takes
+// the same two rows in the same order ([lockMemberCapTx]) and sandbox rows after
+// them, as a delete here does.
 // There are two levels of lock, always taken in this order, never the other way:
 //
 //	L1  the account's environments lock: pg_advisory_xact_lock of
@@ -53,9 +59,11 @@ package db
 // Foreign keys take locks too. Inserting an environment, a repository or a
 // credential takes FOR KEY SHARE on the account's row, and inserting a version
 // takes it on its environment's row. Those wait only for a transaction that
-// holds the row FOR UPDATE or deletes it; nothing takes the account row FOR
-// UPDATE (the admissions lock it FOR NO KEY UPDATE, see lockQuotaTx, which does
-// not conflict with a key share). L2 is FOR NO KEY UPDATE for the same reason:
+// holds the row FOR UPDATE or deletes it. Only an org's row is ever taken FOR
+// UPDATE, by the changes of the org itself (UpdateOrg, DeleteOrg), which lock no
+// environment and wait for none (the admissions lock the account row FOR NO KEY
+// UPDATE, see lockQuotaTx, which does not conflict with a key share). L2 is FOR
+// NO KEY UPDATE for the same reason:
 // the version insert of our own transaction, and the key share of a later
 // reference to the environment, never wait for it. No function here touches a
 // sandbox row, a job or an event, and nothing here is called with one locked: an
@@ -122,6 +130,10 @@ type Environment struct {
 
 	LatestVersionID     uuid.UUID
 	LatestVersionNumber int
+
+	// Access says which members of the org may use an org's environment; the
+	// zero value for a personal one.
+	Access ResourceAccess
 }
 
 // EnvironmentVersion is the metadata of one version: no contents, only their
@@ -175,6 +187,10 @@ type EnvironmentEdit struct {
 	Config func(*environments.Config) error
 	// Always writes a version even when Config changed nothing.
 	Always bool
+	// Access, when set, changes who in the org may use the environment. It is
+	// refused (an [*AccessError]) for a personal environment and for a list the
+	// org cannot take. It writes no version.
+	Access *ResourceAccessUpdate
 }
 
 // EnvironmentEditResult is what an edit left.
@@ -320,7 +336,8 @@ func (s *Store) openConfig(v EnvironmentVersion, sealed sealedConfig) (environme
 }
 
 const environmentColumns = `e.id, e.owner_id, e.name, e.is_default, e.safety_answered_at, e.created_at, e.updated_at,
-	e.deleted_at, v.id, v.number`
+	e.deleted_at, v.id, v.number, e.access_restricted,
+	ARRAY(SELECT m.account_id::text FROM environment_access_members m WHERE m.environment_id = e.id ORDER BY m.account_id)`
 
 // environmentFrom joins an environment with its latest version. Do not combine
 // it with a row lock: after a lock wait the latest version would be the one of
@@ -330,10 +347,22 @@ const environmentFrom = ` FROM environments e
 	              WHERE environment_id = e.id ORDER BY number DESC LIMIT 1) v ON true`
 
 func scanEnvironment(row scanner) (Environment, error) {
-	var e Environment
-	err := row.Scan(&e.ID, &e.OwnerID, &e.Name, &e.IsDefault, &e.SafetyAnsweredAt, &e.CreatedAt, &e.UpdatedAt,
-		&e.DeletedAt, &e.LatestVersionID, &e.LatestVersionNumber)
-	return e, err
+	var (
+		e       Environment
+		members []string
+	)
+	if err := row.Scan(&e.ID, &e.OwnerID, &e.Name, &e.IsDefault, &e.SafetyAnsweredAt, &e.CreatedAt, &e.UpdatedAt,
+		&e.DeletedAt, &e.LatestVersionID, &e.LatestVersionNumber, &e.Access.Restricted, &members); err != nil {
+		return e, err
+	}
+	for _, raw := range members {
+		id, err := uuid.Parse(raw)
+		if err != nil {
+			return e, fmt.Errorf("db: parse a listed member: %w", err)
+		}
+		e.Access.Members = append(e.Access.Members, id)
+	}
+	return e, nil
 }
 
 const versionColumns = `id, environment_id, owner_id, number, safe_for_third_parties, pass_github, pass_secrets,
@@ -372,6 +401,62 @@ func listEnvironmentsQ(ctx context.Context, q environmentRows, owner uuid.UUID) 
 		return nil, fmtError("list environments", err)
 	}
 	return out, nil
+}
+
+// lockEnvironmentOwnerTx holds an organization that owns environments against
+// its deletion until the transaction ends, and refuses a deleted one with
+// [ErrNotOrgMember]: it has no members left, and nothing may be written for it
+// again. For a person it does nothing; org says which it is. Call it before any
+// other lock.
+func lockEnvironmentOwnerTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID) (org bool, _ error) {
+	err := tx.QueryRow(ctx, `SELECT kind = $2 FROM accounts WHERE id = $1 FOR KEY SHARE`, owner, AccountKindOrg).Scan(&org)
+	if err != nil {
+		return false, errNoRows("lock the owner of environments", err)
+	}
+	if !org {
+		return false, nil
+	}
+	// A statement of its own: it sees what a deletion that held the row
+	// committed.
+	var members bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM org_members WHERE org_id = $1)`, owner).Scan(&members); err != nil {
+		return true, fmtError("check the organization that owns environments", err)
+	}
+	if !members {
+		return true, ErrNotOrgMember
+	}
+	return true, nil
+}
+
+// lockEnvironmentWriterTx is [lockEnvironmentOwnerTx] for a change that actor, a
+// person, makes to the owner's environments. An organization's are changed by its
+// owner and admins only: anyone else is refused with [ErrOrgRole], and who is no
+// member with [ErrNotOrgMember]. The role is read under a lock that lasts until
+// the transaction ends, so a change of it is either seen here or waits. A
+// person's environments are changed by nobody else ([ErrNotFound]).
+func lockEnvironmentWriterTx(ctx context.Context, tx pgx.Tx, actor, owner uuid.UUID) error {
+	org, err := lockEnvironmentOwnerTx(ctx, tx, owner)
+	if err != nil {
+		return err
+	}
+	if !org {
+		if actor != owner {
+			return ErrNotFound
+		}
+		return nil
+	}
+	var role string
+	err = tx.QueryRow(ctx, `SELECT role FROM org_members WHERE org_id = $1 AND account_id = $2 FOR SHARE`, owner, actor).Scan(&role)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrNotOrgMember
+	}
+	if err != nil {
+		return fmtError("lock the role of who writes an environment", err)
+	}
+	if !OrgRole(role).Manages() {
+		return ErrOrgRole
+	}
+	return nil
 }
 
 // lockEnvironmentsTx takes L1 for the owner.
@@ -503,10 +588,14 @@ func (s *Store) ensureBaseTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID) er
 	return err
 }
 
-// ensureBase makes sure the account has an environment, in a transaction of its own.
+// ensureBase makes sure the account has an environment, in a transaction of its
+// own. It asks for no role: a plain member's read or start may be the first.
 func (s *Store) ensureBase(ctx context.Context, owner uuid.UUID) error {
 	return s.runTx(ctx, "ensure base environment", func(ctx context.Context, tx pgx.Tx) error {
 		if err := setLockTimeoutTx(ctx, tx); err != nil {
+			return err
+		}
+		if _, err := lockEnvironmentOwnerTx(ctx, tx, owner); err != nil {
 			return err
 		}
 		if err := lockEnvironmentsTx(ctx, tx, owner); err != nil {
@@ -587,14 +676,28 @@ func (s *Store) EnvironmentAny(ctx context.Context, owner, id uuid.UUID) (Enviro
 // safeForThirdParties off, no contents. An account without an environment gets
 // `base` first. The name is checked with [environments.ValidateName]
 // (a *[environments.ValidationError]); a name another environment that is not
-// deleted has is [ErrNameTaken].
+// deleted has is [ErrNameTaken]. The owner is a person, who writes it; for an
+// organization's see [Store.CreateEnvironmentAs].
 func (s *Store) CreateEnvironment(ctx context.Context, owner uuid.UUID, name string) (Environment, error) {
+	return s.CreateEnvironmentAs(ctx, owner, owner, name, nil)
+}
+
+// CreateEnvironmentAs is [Store.CreateEnvironment] on behalf of actor, who must be
+// the owner, or an owner or admin of the organization that is
+// ([ErrOrgRole], [ErrNotOrgMember]). A non-nil access is the access list of an
+// organization's environment, set in the same transaction, so it is never open to
+// more members than asked for. A refused list is an [*AccessError] and creates
+// nothing.
+func (s *Store) CreateEnvironmentAs(ctx context.Context, actor, owner uuid.UUID, name string, access *ResourceAccessUpdate) (Environment, error) {
 	if err := environments.ValidateName(name); err != nil {
 		return Environment{}, err
 	}
 	var out Environment
 	err := s.runTx(ctx, "create environment", func(ctx context.Context, tx pgx.Tx) error {
 		if err := setLockTimeoutTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockEnvironmentWriterTx(ctx, tx, actor, owner); err != nil {
 			return err
 		}
 		if err := lockEnvironmentsTx(ctx, tx, owner); err != nil {
@@ -605,19 +708,43 @@ func (s *Store) CreateEnvironment(ctx context.Context, owner uuid.UUID, name str
 		}
 		var err error
 		out, err = s.createEnvironmentTx(ctx, tx, owner, name, false)
-		return err
+		if err != nil || access == nil {
+			return err
+		}
+		if err := setAccessTx(ctx, tx, environmentAccess, owner, out.ID, *access); err != nil {
+			return err
+		}
+		out, err = scanEnvironment(tx.QueryRow(ctx, `SELECT `+environmentColumns+environmentFrom+` WHERE e.id = $1`, out.ID))
+		if err != nil {
+			return fmtError("read environment", err)
+		}
+		return nil
 	})
-	return out, err
+	if err != nil {
+		return Environment{}, err
+	}
+	return out, nil
 }
 
 // DeleteEnvironment soft-deletes an environment and returns it, DeletedAt set. Its
 // versions stay: sandboxes are pinned to them. The only environment of the
 // account is refused with [ErrLastEnvironment] and the default one with
-// [ErrEnvironmentIsDefault]; a deleted or foreign one is [ErrNotFound].
+// [ErrEnvironmentIsDefault]; a deleted or foreign one is [ErrNotFound]. The owner
+// is a person, who deletes it; for an organization's see
+// [Store.DeleteEnvironmentAs].
 func (s *Store) DeleteEnvironment(ctx context.Context, owner, id uuid.UUID) (Environment, error) {
+	return s.DeleteEnvironmentAs(ctx, owner, owner, id)
+}
+
+// DeleteEnvironmentAs is [Store.DeleteEnvironment] on behalf of actor (see
+// [Store.CreateEnvironmentAs]).
+func (s *Store) DeleteEnvironmentAs(ctx context.Context, actor, owner, id uuid.UUID) (Environment, error) {
 	var out Environment
 	err := s.runTx(ctx, "delete environment", func(ctx context.Context, tx pgx.Tx) error {
 		if err := setLockTimeoutTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockEnvironmentWriterTx(ctx, tx, actor, owner); err != nil {
 			return err
 		}
 		if err := lockEnvironmentsTx(ctx, tx, owner); err != nil {
@@ -667,9 +794,16 @@ func (s *Store) DeleteEnvironment(ctx context.Context, owner, id uuid.UUID) (Env
 // and must not do I/O. Its error is returned unchanged and nothing is written. A
 // refused configuration is a *[environments.ValidationError], and a repository
 // that is not one of the owner's is one on "repositories[i].repositoryId". A
-// deleted or foreign environment is [ErrNotFound].
+// deleted or foreign environment is [ErrNotFound]. The owner is a person, who
+// writes it; for an organization's see [Store.ChangeEnvironmentAs].
 func (s *Store) ChangeEnvironment(ctx context.Context, owner, id uuid.UUID, fn func(*environments.Config) error) (EnvironmentVersion, error) {
-	res, err := s.EditEnvironment(ctx, owner, id, EnvironmentEdit{Config: fn, Always: true})
+	return s.ChangeEnvironmentAs(ctx, owner, owner, id, fn)
+}
+
+// ChangeEnvironmentAs is [Store.ChangeEnvironment] on behalf of actor (see
+// [Store.CreateEnvironmentAs]).
+func (s *Store) ChangeEnvironmentAs(ctx context.Context, actor, owner, id uuid.UUID, fn func(*environments.Config) error) (EnvironmentVersion, error) {
+	res, err := s.EditEnvironmentAs(ctx, actor, owner, id, EnvironmentEdit{Config: fn, Always: true})
 	return res.Version, err
 }
 
@@ -677,8 +811,15 @@ func (s *Store) ChangeEnvironment(ctx context.Context, owner, id uuid.UUID, fn f
 // new default, a recorded safety answer and a configuration edit succeed or fail
 // together. See the lock order in the file header: a rename or a new default
 // takes the account's lock first; an edit of the configuration alone takes only
-// the environment's row.
+// the environment's row. The owner is a person, who writes it; for an
+// organization's see [Store.EditEnvironmentAs].
 func (s *Store) EditEnvironment(ctx context.Context, owner, id uuid.UUID, edit EnvironmentEdit) (EnvironmentEditResult, error) {
+	return s.EditEnvironmentAs(ctx, owner, owner, id, edit)
+}
+
+// EditEnvironmentAs is [Store.EditEnvironment] on behalf of actor (see
+// [Store.CreateEnvironmentAs]).
+func (s *Store) EditEnvironmentAs(ctx context.Context, actor, owner, id uuid.UUID, edit EnvironmentEdit) (EnvironmentEditResult, error) {
 	if edit.Name != nil {
 		if err := environments.ValidateName(*edit.Name); err != nil {
 			return EnvironmentEditResult{}, err
@@ -687,6 +828,9 @@ func (s *Store) EditEnvironment(ctx context.Context, owner, id uuid.UUID, edit E
 	var res EnvironmentEditResult
 	err := s.runTx(ctx, "edit environment", func(ctx context.Context, tx pgx.Tx) error {
 		if err := setLockTimeoutTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockEnvironmentWriterTx(ctx, tx, actor, owner); err != nil {
 			return err
 		}
 		var err error
@@ -705,7 +849,8 @@ func (s *Store) EditEnvironment(ctx context.Context, owner, id uuid.UUID, edit E
 // that lock and then edited, so that a request that makes another environment
 // the default or deletes this one cannot slip in between. The edit's Name and
 // MakeDefault are refused ([ErrInvalidEdit]): they name an environment. The
-// result says which one was edited.
+// result says which one was edited. It is for a person's own environments: an
+// organization's is refused ([ErrNotOrgMember]).
 func (s *Store) EditDefaultEnvironment(ctx context.Context, owner uuid.UUID, edit EnvironmentEdit) (EnvironmentEditResult, error) {
 	if edit.Name != nil || edit.MakeDefault || edit.RefuseUnsetDefault {
 		return EnvironmentEditResult{}, ErrInvalidEdit
@@ -713,6 +858,9 @@ func (s *Store) EditDefaultEnvironment(ctx context.Context, owner uuid.UUID, edi
 	var res EnvironmentEditResult
 	err := s.runTx(ctx, "edit default environment", func(ctx context.Context, tx pgx.Tx) error {
 		if err := setLockTimeoutTx(ctx, tx); err != nil {
+			return err
+		}
+		if err := lockEnvironmentWriterTx(ctx, tx, owner, owner); err != nil {
 			return err
 		}
 		if err := lockEnvironmentsTx(ctx, tx, owner); err != nil {
@@ -786,6 +934,12 @@ func (s *Store) editEnvironmentTx(ctx context.Context, tx pgx.Tx, owner, id uuid
 	if edit.AnswerSafety {
 		if _, err := tx.Exec(ctx, `UPDATE environments SET safety_answered_at = now() WHERE id = $1`, id); err != nil {
 			return res, fmtError("record safety answer", err)
+		}
+		changed = true
+	}
+	if edit.Access != nil {
+		if err := setAccessTx(ctx, tx, environmentAccess, owner, id, *edit.Access); err != nil {
+			return res, err
 		}
 		changed = true
 	}

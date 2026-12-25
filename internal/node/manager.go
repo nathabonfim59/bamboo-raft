@@ -217,16 +217,30 @@ type Config struct {
 	// OutputJournalMaxPerSandbox bounds one sandbox's share of it. Zero means
 	// a quarter; never above OutputJournalMax.
 	OutputJournalMaxPerSandbox uint64
+	// ConsoleLogMax bounds the disk space of each VM's serial console log, in
+	// bytes, both of its files together. Zero uses DefaultConsoleLogMax;
+	// otherwise MinConsoleLogMax..MaxConsoleLogMax.
+	ConsoleLogMax uint64
 	// MemorySnapshotsMax bounds the disk space of the memory snapshots this
 	// node keeps, in bytes (Phase 5). Zero turns memory snapshots off
 	// (InfoResponse.memory_snapshots false).
 	MemorySnapshotsMax uint64
+	// InspectorsMax is how many snapshot inspectors (Phase 7) the node holds
+	// at once, at most MaxInspectors. Zero turns them off.
+	InspectorsMax uint32
+	// VsockKickFix says whether the host kernel has Linux commit bb52825eddec
+	// (host_kernel.go): "auto" or empty reads it from the kernel release,
+	// "present" and "absent" are the operator's word. New rejects the rest.
+	VsockKickFix string
+	// kernelRelease replaces uname -r; tests only, nil in production.
+	kernelRelease func() (string, error)
 
 	// Log receives structured diagnostics. Never guest data.
 	Log *slog.Logger
 	// Launcher starts QEMU. nil uses the real launcher.
 	Launcher Launcher
-	// GuestDialer dials the guest agent. nil uses AF_VSOCK on GuestPort.
+	// GuestDialer dials the guest agent. nil uses AF_VSOCK on GuestPort, and
+	// can also wake a guest that fell silent after a pause (RingFillPort).
 	GuestDialer GuestDialer
 	// Imager creates qcow2 files. nil uses the host qemu-img. It is a test
 	// seam; the node always passes nil.
@@ -244,6 +258,10 @@ type Config struct {
 	JailToolBinary string
 	// JailIO bounds each VM's disk IO (cgroup io.max).
 	JailIO jailer.IOLimits
+	// JailScratch owns the scratch of inspector attempts: the reclaimer that
+	// is also the Jailer's policy. It is borrowed like Jailer. nil: the node
+	// has no inspectors.
+	JailScratch *JailReclaimer
 	// HostCPU is the admitted host CPU fact set the startup probe proved,
 	// carried into every jailed launch so the CPU option cannot drift.
 	HostCPU *qemu.HostCPU
@@ -255,6 +273,9 @@ type Config struct {
 	jailVsock     func() (*os.File, error)
 	jailCleanup   time.Duration
 	jailStopGrace time.Duration
+	// consoleConnect replaces connectConsole, the attach to a VM's console
+	// socket (console.go); tests only, nil in production.
+	consoleConnect consoleConnect
 	// toolSelfCheck is a test seam replacing the startup qemu-img
 	// self-check (see toolSelfCheckFor).
 	toolSelfCheck toolSelfCheckFunc
@@ -287,6 +308,11 @@ type Config struct {
 	// afterSnapshotFreeze stages guest-agent restart after Freeze but before
 	// Pause in real KVM recovery tests.
 	afterSnapshotFreeze func(context.Context) error
+	// snapshotSettle replaces snapshotSettleBound (snapshot_settle.go), and
+	// beforeSettleGiveUp runs when a settle's time is over, before it takes the
+	// VM's lock; tests only. Zero uses the production value.
+	snapshotSettle     time.Duration
+	beforeSettleGiveUp func()
 	// lazyQMP replaces the QMP connection a lazy restore's hydration drives;
 	// tests only.
 	lazyQMP func(VMProcess) lazyQMP
@@ -323,6 +349,9 @@ type Config struct {
 	// resumeGuestBound replaces the constant resumeGuestBound when positive;
 	// unit tests shorten it. Unexported: production keeps the constant.
 	resumeGuestBound time.Duration
+	// inspectorTick replaces the constant inspectorTick when positive; tests
+	// only.
+	inspectorTick time.Duration
 }
 
 // Manager implements nodev1.NodeServer. Its lifetime is independent of any
@@ -352,6 +381,11 @@ type Manager struct {
 	// portStreams counts the open OpenPort streams of every VM, bounded by
 	// Config.PortStreams.
 	portStreams atomic.Int64
+	// ringFillTotal counts the fills of a guest's vsock ring (ring_fill.go).
+	ringFillTotal atomic.Uint64
+	// ringFillCapped counts the times a silent guest was not filled because its
+	// VM had had its fills for the hour (ring_fill.go, admitRingFill).
+	ringFillCapped atomic.Uint64
 
 	// beforePersist is a test hook used to stage the watcher/Delete race. It
 	// runs while v.mu is held, immediately before a durable failure write.
@@ -385,6 +419,10 @@ type Manager struct {
 	// guest's success and the check that its session is still live, with the
 	// VM's environment lock held; tests only.
 	beforeEnvOpen func(v *vm)
+	// beforeSSHIngressNet stages the window in a SetSSHIngress between its
+	// state check (and, for a close, the record) and the network's change,
+	// with the VM's environment lock held; tests only.
+	beforeSSHIngressNet func(v *vm, closed bool)
 	// afterReady fires after the terminal READY transition returns from
 	// runBoot, where a late ready-write used to race a concurrent stop;
 	// tests only.
@@ -412,6 +450,8 @@ type Manager struct {
 	jailVsock     func() (*os.File, error)
 	jailCleanup   time.Duration
 	jailStopGrace time.Duration
+	// consoleConnect is Config.consoleConnect: nil in production.
+	consoleConnect consoleConnect
 	// maintQuit is a test seam for the clean-exit wait of a maintenance
 	// session after QMP quit (maintQuitTimeout when zero).
 	maintQuit time.Duration
@@ -516,8 +556,11 @@ type Manager struct {
 	findProcess func(meta storage.VMMeta) (*pinnedProc, error)
 	verifyProc  func(ctx context.Context, pinned *pinnedProc, meta storage.VMMeta) (*qmp.Client, error)
 
-	mu          sync.Mutex
-	vms         map[string]*vm
+	mu  sync.Mutex
+	vms map[string]*vm
+	// inspectors are the snapshot inspectors by the server's id (inspector.go),
+	// booting and ending ones included: each holds capacity and a CID.
+	inspectors  map[string]*inspector
 	snapshots   map[string]storage.Snapshot
 	snapshotOps map[string]*snapshotOperation
 	quarantined map[string]struct{}
@@ -682,6 +725,14 @@ type vm struct {
 	// seen deleting false, cleared when it ends. DeleteVM cancels it before
 	// waiting for the gate; the snapshot tears its cut down and returns.
 	snapCancel context.CancelCauseFunc
+	// unthawed is set while the guest is not proven thawed after a failed
+	// snapshot (snapshot_settle.go): the settle clears it, and
+	// detachGuestLocked, since it is about that guest. Guarded by vm.mu.
+	unthawed *unthawedGuest
+	// ringFills are the times of the last hour's fills of the guest's vsock
+	// ring (ring_fill.go), ringFillTotal counts all of them. Guarded by vm.mu.
+	ringFills     []time.Time
+	ringFillTotal uint64
 
 	capacityHeld bool
 	// fleeceGiB is the disk a live snapshot's fleece image holds in
@@ -711,6 +762,11 @@ type vm struct {
 	// (CreateVM, StartVM), read by the boot when it sets up the network.
 	// Guarded by vm.mu.
 	holdIngress bool
+
+	// consoleDone is closed once nothing writes to the console log for the
+	// latest QEMU any more (console.go); nil before the first. Guarded by
+	// vm.mu.
+	consoleDone <-chan struct{}
 
 	// captures are the captured commands that are not left to a follower
 	// (output.go). Guarded by vm.mu.
@@ -768,6 +824,12 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 		}
 		for _, ref := range report.Retained {
 			cfg.Log.Warn("node: image tool attempt retained; its target stays held", "tool", ref.SandboxID, "attempt", ref.Attempt)
+		}
+		// No inspector outlives its node process, whatever this one's
+		// configuration says about inspectors.
+		if err := settleInspectors(ctx, jail, cfg.JailScratch); err != nil {
+			store.Close()
+			return nil, err
 		}
 	}
 	images, err := store.VerifyImages(ctx)
@@ -896,6 +958,7 @@ func New(ctx context.Context, cfg Config) (*Manager, error) {
 	m.jailVsock = cfg.jailVsock
 	m.jailCleanup = cfg.jailCleanup
 	m.jailStopGrace = cfg.jailStopGrace
+	m.consoleConnect = cfg.consoleConnect
 	m.lazyQMP = cfg.lazyQMP
 	m.lazyChown = cfg.lazyChown
 	m.lazyReopenWait = cmp.Or(cfg.lazyReopenWait, lazyReopenWait)
@@ -1025,11 +1088,17 @@ func normalizeConfig(cfg *Config) error {
 	if cfg.SnapshotCleanupTimeout <= 0 {
 		cfg.SnapshotCleanupTimeout = DefaultSnapshotCleanupTimeout
 	}
+	if cfg.snapshotSettle <= 0 {
+		cfg.snapshotSettle = snapshotSettleBound
+	}
 	if cfg.SnapshotFreeFloor == 0 {
 		cfg.SnapshotFreeFloor = DefaultSnapshotFreeFloor
 	}
 	if s := cfg.SelfFenceSeconds; s != 0 && (s < MinSelfFenceSeconds || s > MaxSelfFenceSeconds) {
 		return fmt.Errorf("node: SelfFenceSeconds %d is outside 0 or %d..%d", s, MinSelfFenceSeconds, MaxSelfFenceSeconds)
+	}
+	if err := ValidateVsockKickFix(cfg.VsockKickFix); err != nil {
+		return fmt.Errorf("node: %w", err)
 	}
 	if err := normalizeLazyConfig(cfg); err != nil {
 		return err
@@ -1039,6 +1108,12 @@ func normalizeConfig(cfg *Config) error {
 	}
 	if err := normalizeOutput(cfg); err != nil {
 		return err
+	}
+	if err := normalizeConsole(cfg); err != nil {
+		return err
+	}
+	if cfg.InspectorsMax > MaxInspectors {
+		return fmt.Errorf("node: InspectorsMax %d is above %d", cfg.InspectorsMax, MaxInspectors)
 	}
 	if cfg.Jailer != nil || cfg.jail != nil {
 		// A jailed manager never detects or execs QEMU itself: the version
@@ -1130,8 +1205,8 @@ func normalizePhase3(cfg *Config) error {
 // Register adds the manager to a gRPC server.
 func (m *Manager) Register(s *grpc.Server) { nodev1.RegisterNodeServer(s, m) }
 
-// Shutdown stops boot workers and watchers, closes guest connections and
-// releases the data-directory lock. Running VMs keep running so the next node
+// Shutdown stops boot workers and watchers, deletes every inspector, closes
+// guest connections and releases the data-directory lock. Running VMs keep running so the next node
 // process can adopt them; a boot that never reached READY is cleaned up.
 func (m *Manager) Shutdown(ctx context.Context) error {
 	m.mu.Lock()
@@ -1362,6 +1437,13 @@ func (m *Manager) Info(context.Context, *nodev1.InfoRequest) (*nodev1.InfoRespon
 		CacheEpoch:       m.drops.recorded(),
 		Assign:           true,
 		FileSearch:       true,
+		Logins:           true,
+		SshIngress:       true,
+	}
+	info.HostKernel, info.VsockKickFix = m.hostKernelReport()
+	info.RingFills, info.RingFillsCapped = m.ringFillTotal.Load(), m.ringFillCapped.Load()
+	if m.inspectorsEnabled() {
+		info.Inspector, info.InspectorsMax = true, m.cfg.InspectorsMax
 	}
 	// Disk use is never hidden: snapshots kept while the capability is off
 	// (memory_start.go) still count.
@@ -1385,13 +1467,16 @@ func (m *Manager) imageFor(requested string) (storage.Image, error) {
 }
 
 // allocCIDLocked returns the first CID in the configured range not used by a
-// known VM and not the host's own local CID. Every VM keeps its CID,
+// known VM or inspector and not the host's own local CID. Every VM keeps its CID,
 // including FAILED records whose disk is preserved, so a live QEMU can never
 // collide with a new one. m.mu must be held.
 func (m *Manager) allocCIDLocked() (uint32, bool) {
-	used := make(map[uint32]struct{}, len(m.vms))
+	used := make(map[uint32]struct{}, len(m.vms)+len(m.inspectors))
 	for _, v := range m.vms {
 		used[v.meta.VsockCID] = struct{}{}
+	}
+	for _, ins := range m.inspectors {
+		used[ins.cid] = struct{}{}
 	}
 	for cid := m.cfg.MinCID; ; cid++ {
 		if _, ok := used[cid]; !ok && cid != m.excludedCID {
@@ -1514,19 +1599,20 @@ func storageResources(r *nodev1.Resources) storage.Resources {
 // cloneVM renders the RPC view of v with v.mu held.
 func (v *vm) cloneVM() *nodev1.VM {
 	vm := &nodev1.VM{
-		SandboxId:       v.meta.SandboxID,
-		State:           v.state,
-		Image:           v.meta.Image,
-		FromSnapshot:    v.meta.FromSnapshot,
-		Resources:       resourcesOf(v.meta.Resources).proto(),
-		CreatedAtUnixMs: v.meta.CreatedAtUnixMs,
-		Error:           v.errMsg,
-		StartedAtUnixMs: v.meta.StartedAtUnixMs,
-		FromManifest:    v.meta.FromManifest,
-		Hydration:       hydrationOf(v.meta),
-		Health:          v.healthLocked(),
-		FencedAtUnixMs:  v.meta.FencedAtUnixMs,
-		Pool:            v.meta.Pool,
+		SandboxId:        v.meta.SandboxID,
+		State:            v.state,
+		Image:            v.meta.Image,
+		FromSnapshot:     v.meta.FromSnapshot,
+		Resources:        resourcesOf(v.meta.Resources).proto(),
+		CreatedAtUnixMs:  v.meta.CreatedAtUnixMs,
+		Error:            v.errMsg,
+		StartedAtUnixMs:  v.meta.StartedAtUnixMs,
+		FromManifest:     v.meta.FromManifest,
+		Hydration:        hydrationOf(v.meta),
+		Health:           v.healthLocked(),
+		FencedAtUnixMs:   v.meta.FencedAtUnixMs,
+		Pool:             v.meta.Pool,
+		SshIngressClosed: v.meta.SSHIngressClosed,
 	}
 	if v.state == nodev1.VMState_VM_STATE_READY {
 		vm.PublishedPorts = v.ports.listLocked()

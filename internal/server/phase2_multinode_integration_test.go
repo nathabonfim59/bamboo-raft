@@ -303,7 +303,8 @@ func (e *m2exitEnv) waitSandboxReady(key, id string) {
 			return false
 		}
 		if got.Sandbox.State == "error" {
-			e.t.Fatalf("sandbox %s is in error: %v", id, got.Sandbox.Error)
+			ServerFlakeLogJobs(e.t, e.store, id)
+			e.t.Fatalf("sandbox %s is in error: %s", id, derefString(got.Sandbox.Error))
 		}
 		if got.Sandbox.State != "ready" && got.Sandbox.State != "idle" {
 			return false

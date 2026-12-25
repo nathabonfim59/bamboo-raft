@@ -152,6 +152,21 @@ func TestPrepareFleeceBadTemplateRecreated(t *testing.T) {
 				t.Fatal(err)
 			}
 		},
+		// A link to a template that would pass every check. It is relative:
+		// os.Root refuses an absolute one whatever the open does.
+		"relative symlink": func(t *testing.T, s *Store, name string) {
+			f, err := os.Create(filepath.Join(s.dataDir, phase2Dir, "other.qcow2"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			if err := fleeceWriteHeader(f, size, ""); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink("other.qcow2", filepath.Join(s.dataDir, name)); err != nil {
+				t.Fatal(err)
+			}
+		},
 	}
 	for name, plant := range tests {
 		t.Run(name, func(t *testing.T) {

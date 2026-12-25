@@ -57,6 +57,10 @@ type APIKey struct {
 	ParentKeyID *uuid.UUID
 	// Grandfathered marks a key that existed before scoped keys.
 	Grandfathered bool
+	// Suspended reports that the key's account or org is suspended. Only the
+	// authentication lookups, [Store.APIKeyByDigest] and [Store.APIKeyByID],
+	// set it.
+	Suspended bool
 }
 
 // Revoked reports whether the key was revoked.
@@ -106,16 +110,17 @@ func scanAPIKey(row scanner) (APIKey, error) {
 	return k, nil
 }
 
-// EnsureAccount returns the account named name, creating it on first use.
-// It is idempotent and safe to run at every server start for each configured
-// owner.
+// EnsureAccount returns the personal account named name, creating it on first
+// use. Names are unique among personal accounts only: an org of the same name
+// is another account. It is idempotent and safe to run at every server start
+// for each configured owner.
 func (s *Store) EnsureAccount(ctx context.Context, name string) (Account, error) {
 	if _, err := s.pool.Exec(ctx,
-		`INSERT INTO accounts (id, name) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING`,
+		`INSERT INTO accounts (id, name) VALUES ($1, $2) ON CONFLICT (name) WHERE kind = 'personal' DO NOTHING`,
 		uuid.NewV7(), name); err != nil {
 		return Account{}, fmtError("ensure account", err)
 	}
-	row := s.pool.QueryRow(ctx, `SELECT `+accountCols+` FROM accounts WHERE name = $1`, name)
+	row := s.pool.QueryRow(ctx, `SELECT `+accountCols+` FROM accounts WHERE name = $1 AND kind = 'personal'`, name)
 	a, err := scanAccount(row)
 	if err != nil {
 		return Account{}, errNoRows("ensure account select", err)

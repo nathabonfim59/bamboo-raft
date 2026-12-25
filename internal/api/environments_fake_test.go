@@ -35,6 +35,9 @@ type envFakeStore struct {
 	envs  []*envFakeEnv
 	repos map[uuid.UUID]db.Repository
 	creds map[uuid.UUID]bool
+	// orgs are the owners that are organizations: only their environments take
+	// an access list. The fake does not check that a listed id is a member.
+	orgs map[uuid.UUID]bool
 
 	// err, when set, fails every call; it echoes the input like a driver may.
 	err error
@@ -163,6 +166,45 @@ func (s *envFakeStore) CreateEnvironment(_ context.Context, owner uuid.UUID, nam
 	return s.create(owner, name, false).e, nil
 }
 
+// CreateEnvironmentAs and the other writes on behalf of a person: the role check
+// is the database's and is tested there.
+func (s *envFakeStore) CreateEnvironmentAs(ctx context.Context, _, owner uuid.UUID, name string, update *db.ResourceAccessUpdate) (db.Environment, error) {
+	if update == nil {
+		return s.CreateEnvironment(ctx, owner, name)
+	}
+	access, err := s.nextAccess(owner, db.ResourceAccess{}, *update)
+	if err != nil {
+		return db.Environment{}, err
+	}
+	env, err := s.CreateEnvironment(ctx, owner, name)
+	if err != nil {
+		return db.Environment{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	created, err := s.find(owner, env.ID, false)
+	if err != nil {
+		return db.Environment{}, err
+	}
+	created.e.Access = access
+	return created.e, nil
+}
+
+// nextAccess is what update leaves of current, or the database's refusal.
+func (s *envFakeStore) nextAccess(owner uuid.UUID, current db.ResourceAccess, update db.ResourceAccessUpdate) (db.ResourceAccess, error) {
+	switch {
+	case !s.orgs[owner]:
+		return current, &db.AccessError{Reason: "only an organization's resources have an access list"}
+	case !update.Restricted && update.Members != nil && len(*update.Members) > 0:
+		return current, &db.AccessError{Reason: "members needs restricted to be true"}
+	case !update.Restricted:
+		return db.ResourceAccess{}, nil
+	case update.Members != nil:
+		return db.ResourceAccess{Restricted: true, Members: slices.Clone(*update.Members)}, nil
+	}
+	return db.ResourceAccess{Restricted: true, Members: current.Members}, nil
+}
+
 func (s *envFakeStore) DeleteEnvironment(_ context.Context, owner, id uuid.UUID) (db.Environment, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -181,6 +223,14 @@ func (s *envFakeStore) DeleteEnvironment(_ context.Context, owner, id uuid.UUID)
 	}
 	e.e.DeletedAt = new(coreCompatTime)
 	return e.e, nil
+}
+
+func (s *envFakeStore) DeleteEnvironmentAs(ctx context.Context, _, owner, id uuid.UUID) (db.Environment, error) {
+	return s.DeleteEnvironment(ctx, owner, id)
+}
+
+func (s *envFakeStore) EditEnvironmentAs(ctx context.Context, _, owner, id uuid.UUID, edit db.EnvironmentEdit) (db.EnvironmentEditResult, error) {
+	return s.EditEnvironment(ctx, owner, id, edit)
 }
 
 func (s *envFakeStore) EditEnvironment(_ context.Context, owner, id uuid.UUID, edit db.EnvironmentEdit) (db.EnvironmentEditResult, error) {
@@ -256,6 +306,13 @@ func (s *envFakeStore) editLocked(owner, id uuid.UUID, edit db.EnvironmentEdit) 
 	if edit.AnswerSafety {
 		work.e.SafetyAnsweredAt = new(coreCompatTime)
 	}
+	if edit.Access != nil {
+		access, err := s.nextAccess(owner, work.e.Access, *edit.Access)
+		if err != nil {
+			return db.EnvironmentEditResult{}, err
+		}
+		work.e.Access = access
+	}
 	if edit.Config != nil {
 		latest := work.versions[len(work.versions)-1]
 		after := latest.cfg.Clone()
@@ -298,7 +355,7 @@ func (s *envFakeStore) editLocked(owner, id uuid.UUID, edit db.EnvironmentEdit) 
 	return res, nil
 }
 
-func (s *envFakeStore) ChangeEnvironment(ctx context.Context, owner, id uuid.UUID, fn func(*environments.Config) error) (db.EnvironmentVersion, error) {
+func (s *envFakeStore) ChangeEnvironmentAs(ctx context.Context, _, owner, id uuid.UUID, fn func(*environments.Config) error) (db.EnvironmentVersion, error) {
 	res, err := s.EditEnvironment(ctx, owner, id, db.EnvironmentEdit{Config: fn, Always: true})
 	return res.Version, err
 }

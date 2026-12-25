@@ -148,9 +148,10 @@ func guestCallFailure(guestID uint64, code codes.Code, msg string) *nodev1.Guest
 }
 
 // startSessionWorkLocked starts the per-session work of s (the guest-calls
-// keeper, the health prober and the followers of command output). Every site that publishes READY
-// calls it right after enterReadyLocked or rearmReadyLocked, with v.mu held;
-// it never blocks. A nil s (rearm started nothing) is a no-op.
+// keeper, the health prober, the followers of command output and, for a guest
+// not proven thawed after a snapshot, the settle). Every site that publishes
+// READY calls it right after enterReadyLocked or rearmReadyLocked, with v.mu
+// held; it never blocks. A nil s (rearm started nothing) is a no-op.
 func (m *Manager) startSessionWorkLocked(s *readySession) {
 	if s == nil {
 		return
@@ -158,6 +159,9 @@ func (m *Manager) startSessionWorkLocked(s *readySession) {
 	m.goSessionWork(func() { m.keepGuestCalls(s) })
 	m.goSessionWork(func() { m.probeHealth(s) })
 	m.goSessionWork(func() { m.followSession(s) })
+	if s.vm.unthawed != nil {
+		m.goSessionWork(func() { m.settleThaw(s) })
+	}
 }
 
 // goSessionWork runs f on Manager.wg unless shutdown already waits for it:

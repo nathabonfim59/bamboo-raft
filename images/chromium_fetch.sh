@@ -4,10 +4,18 @@
 #   chromium_fetch.sh pin PACKAGE...        print the sums.txt lines for the
 #                                           archive's current PACKAGEs (run once
 #                                           on a build machine, review, commit)
+#   chromium_fetch.sh mirror DIR            put a copy of every pinned .deb into DIR,
+#                                           named as MIRROR wants it
 #   chromium_fetch.sh install ROOT CACHE    verify and unpack into ROOT/opt/chromium
 #
-# The chain, every step fail-closed: the archive key must have the pinned
-# fingerprint; Release must verify against it; Release must name the
+# What is unpacked is always the file whose sha256 sums.txt pins; where the bytes
+# come from only decides whether they are available. In order: CACHE; the mirror
+# (MIRROR in sums.txt, or CHROMIUM_MIRROR), a directory that holds
+# <sha256>.deb; the archive. The archive keeps only its newest build, so a pin
+# outlives it only through a copy.
+#
+# The chain of the archive, every step fail-closed: the archive key must have
+# the pinned fingerprint; Release must verify against it; Release must name the
 # Packages index (and its hash must match the download); the index's entry for
 # each pinned package must agree with sums.txt; the .deb's sha256 must equal
 # the pinned one. Only then dpkg-deb -x unpacks the payload. No maintainer
@@ -29,6 +37,7 @@ suite=$(key SUITE)
 component=$(key COMPONENT)
 key_url=$(key KEY_URL)
 key_fpr=$(key KEY_FPR)
+mirror=${CHROMIUM_MIRROR:-$(key MIRROR)}
 for v in repo suite component; do
 	[ -n "${!v}" ] || die "$lock has no ${v^^}="
 done
@@ -51,12 +60,16 @@ fetch() { # URL FILE
 
 # verify_archive DIR: leaves DIR/Packages (the verified index) behind.
 verify_archive() {
-	local d=$1 got
+	local d=$1 got gh=$1/gnupg
+	# gpg gets a home of its own. The caller's may say use-keyboxd (new homes of
+	# recent GnuPG do), and then the key goes to that daemon instead of pin.kbx.
+	mkdir -m 700 "$gh" && : >"$gh/common.conf" || die "cannot create $gh"
 	fetch "$key_url" "$d/key.bin"
-	gpg --batch --no-default-keyring --keyring "$d/pin.kbx" --import "$d/key.bin" 2>/dev/null ||
-		die "the archive key does not import"
-	got=$(gpg --batch --no-default-keyring --keyring "$d/pin.kbx" --list-keys --with-colons 2>/dev/null |
+	GNUPGHOME=$gh gpg --batch --no-default-keyring --keyring "$d/pin.kbx" --import "$d/key.bin" 2>"$d/import.log" ||
+		die "the archive key does not import: $(tr '\n' ' ' <"$d/import.log")"
+	got=$(GNUPGHOME=$gh gpg --batch --no-default-keyring --keyring "$d/pin.kbx" --list-keys --with-colons 2>/dev/null |
 		awk -F: '$1 == "fpr" { print toupper($10) }')
+	GNUPGHOME=$gh gpgconf --kill all 2>/dev/null || :
 	printf '%s\n' "$got" | grep -qx "${key_fpr^^}" ||
 		die "the archive key's fingerprint is not the pinned ${key_fpr^^} (got: $(printf '%s' "$got" | tr '\n' ' '))"
 	fetch "$repo/dists/$suite/Release" "$d/Release"
@@ -81,6 +94,51 @@ entry() {
 		  if (p == pkg && (ver == "" || v == ver)) { print; print ""; if (ver != "") exit } }' "$work/Packages"
 }
 field() { sed -n "s/^$1: //p" | head -n 1; } # one field of one stanza on stdin
+
+is_pinned() { # FILE SHA256
+	[ -f "$1" ] && printf '%s  %s\n' "$2" "$1" | sha256sum -c --status
+}
+
+# from_mirror SHA256 DEB: the mirror's copy, when it has the pinned bytes.
+# Anything else is a notice and the archive is asked.
+from_mirror() {
+	local url=${mirror%/}/$1.deb
+	[ -n "$mirror" ] || return 1
+	if ! curl -fsSL --retry 3 --connect-timeout 20 --max-time 900 -o "$2.part" "$url"; then
+		printf 'chromium_fetch: the mirror has no %s; asking the archive\n' "$url" >&2
+	elif ! is_pinned "$2.part" "$1"; then
+		printf 'chromium_fetch: %s is not the pinned file; asking the archive\n' "$url" >&2
+	else
+		mv -f "$2.part" "$2"
+		return 0
+	fi
+	rm -f "$2.part"
+	return 1
+}
+
+# from_archive NAME VERSION FILENAME SHA256 DEB: the signed archive's file.
+from_archive() {
+	local stanza
+	[ -f "$work/Packages" ] || verify_archive "$work"
+	stanza=$(entry "$1" "$2")
+	[ -n "$stanza" ] || die "the pinned $1 $2 is gone from the archive; run chromium_fetch.sh pin $1 and review, or set CHROMIUM_MIRROR to a directory or URL that holds $4.deb"
+	[ "$(printf '%s\n' "$stanza" | field Filename)" = "$3" ] || die "DEB $1: Filename differs from the index"
+	[ "$(printf '%s\n' "$stanza" | field SHA256)" = "$4" ] || die "DEB $1: the pinned sha256 differs from the signed index"
+	fetch "$repo/$3" "$5.part"
+	is_pinned "$5.part" "$4" || {
+		rm -f "$5.part"
+		die "sha256 mismatch for $3 (want $4); nothing was installed"
+	}
+	mv -f "$5.part" "$5"
+}
+
+# obtain NAME VERSION FILENAME SHA256 DEB: DEB is the pinned file afterwards.
+obtain() {
+	if [ -z "$4" ] || [ "${#4}" -ne 64 ]; then
+		die "DEB $1: no recorded sha256"
+	fi
+	is_pinned "$5" "$4" || from_mirror "$4" "$5" || from_archive "$@"
+}
 
 mode=${1:-}
 shift || :
@@ -124,34 +182,32 @@ pin)
 		rm -rf "$work/ctl" "$work/p.deb"
 	done
 	;;
+mirror)
+	[ $# -eq 1 ] || die "usage: chromium_fetch.sh mirror DIR"
+	debs=$(sed -n 's/^DEB=//p' "$lock")
+	[ -n "$debs" ] || die "$lock pins no .deb (no DEB= line)"
+	mkdir -p "$1"
+	while read -r name version filename sum; do
+		obtain "$name" "$version" "$filename" "$sum" "$1/$sum.deb"
+		printf '%s  %s\n' "$sum" "$sum.deb"
+	done <<<"$debs"
+	;;
 install)
 	[ $# -eq 2 ] || die "usage: chromium_fetch.sh install ROOT CACHE"
 	root=$1
 	cache=$2
 	debs=$(sed -n 's/^DEB=//p' "$lock")
 	[ -n "$debs" ] || die "$lock pins no .deb (no DEB= line): run 'chromium_fetch.sh pin' on a build machine and commit the lines"
-	verify_archive "$work"
+	# Every file is here and verified before the image root is touched.
+	mkdir -p "$cache"
+	while read -r name version filename sum; do
+		obtain "$name" "$version" "$filename" "$sum" "$cache/$(basename -- "$filename")"
+	done <<<"$debs"
 	dest=$root/opt/chromium
 	rm -rf "${dest:?}"
 	install -d -m 0755 "$dest"
-	mkdir -p "$cache"
 	while read -r name version filename sum; do
-		if [ -z "$sum" ] || [ "${#sum}" -ne 64 ]; then
-			die "DEB $name: no recorded sha256"
-		fi
-		stanza=$(entry "$name" "$version")
-		[ -n "$stanza" ] || die "the pinned $name $version is gone from the archive; run chromium_fetch.sh pin $name and review"
-		[ "$(printf '%s\n' "$stanza" | field Filename)" = "$filename" ] || die "DEB $name: Filename differs from the index"
-		[ "$(printf '%s\n' "$stanza" | field SHA256)" = "$sum" ] || die "DEB $name: the pinned sha256 differs from the signed index"
 		deb=$cache/$(basename -- "$filename")
-		if ! { [ -f "$deb" ] && printf '%s  %s\n' "$sum" "$deb" | sha256sum -c --status; }; then
-			fetch "$repo/$filename" "$deb.part"
-			printf '%s  %s\n' "$sum" "$deb.part" | sha256sum -c --status || {
-				rm -f "$deb.part"
-				die "sha256 mismatch for $filename (want $sum); nothing was installed"
-			}
-			mv -f "$deb.part" "$deb"
-		fi
 		mkdir "$work/ctl"
 		dpkg-deb -e "$deb" "$work/ctl"
 		for sc in preinst postinst prerm postrm; do
@@ -159,7 +215,7 @@ install)
 				die "DEB $name has a $sc script and sums.txt MAINTAINER_SCRIPTS is not 'reviewed'"
 			fi
 		done
-		printf '%s\n' "$stanza" | field Depends >>"$work/depends"
+		dpkg-deb -f "$deb" Depends >>"$work/depends"
 		printf '%s\n' "$name" >>"$work/own"
 		rm -rf "$work/ctl"
 		dpkg-deb -x "$deb" "$dest"
@@ -212,6 +268,6 @@ install)
 	install -D -m 0644 "$dest/usr/share/doc/chromium/copyright" "$root/usr/share/doc/chromium/copyright"
 	;;
 *)
-	die "usage: chromium_fetch.sh pin PACKAGE... | install ROOT CACHE"
+	die "usage: chromium_fetch.sh pin PACKAGE... | mirror DIR | install ROOT CACHE"
 	;;
 esac

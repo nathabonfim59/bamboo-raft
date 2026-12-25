@@ -60,24 +60,37 @@ func TestKmsgText(t *testing.T) {
 }
 
 func TestPickAgent(t *testing.T) {
-	const name = "bbraft-guest"
+	const (
+		name     = "bbraft-guest"
+		unit     = "0::/system.slice/bbraft-guest.service"
+		agent    = unit + "/agent\n" // where the agent moves itself
+		commands = unit + "/commands\n"
+		server   = "0::/system.slice/bbraft-agent-server.service\n"
+		desktop  = "0::/system.slice/bbraft-desktop-stream.service\n"
+	)
 	cases := []struct {
 		name  string
 		procs []procInfo
 		want  int
 		fail  string // substring of the error
 	}{
-		{"the agent alone", []procInfo{{612, 1, name}}, 612, ""},
+		{"the agent alone", []procInfo{{612, 1, name, agent}}, 612, ""},
+		{"an agent that could not move itself", []procInfo{{612, 1, name, unit + "\n"}}, 612, ""},
 		// /proc lists "1042" before "612": the file helper is the same binary,
 		// a child of the agent, and must not be taken for it.
-		{"file helper listed first", []procInfo{{1042, 612, name}, {612, 1, name}}, 612, ""},
-		{"file helper only", []procInfo{{1042, 612, name}}, 0, "no "},
-		{"nothing", []procInfo{{5, 1, "sshd"}}, 0, "no "},
-		{"two children of init", []procInfo{{612, 1, name}, {700, 1, name}}, 0, "more than one"},
+		{"file helper listed first", []procInfo{{1042, 612, name, agent}, {612, 1, name, agent}}, 612, ""},
+		{"file helper only", []procInfo{{1042, 612, name, agent}}, 0, "no "},
+		{"nothing", []procInfo{{5, 1, "sshd", ""}}, 0, "no "},
+		{"two in the unit", []procInfo{{612, 1, name, agent}, {700, 1, name, agent}}, 0, "more than one"},
+		// Three units of the image run the binary, all children of pid 1.
+		{"three units", []procInfo{{473, 1, name, server}, {474, 1, name, agent}, {480, 1, name, desktop}}, 474, ""},
+		{"the other units only", []procInfo{{473, 1, name, server}, {480, 1, name, desktop}}, 0, "no "},
+		{"a user's process left to init", []procInfo{{474, 1, name, agent}, {900, 1, name, commands}}, 474, ""},
+		{"cgroup unreadable", []procInfo{{474, 1, name, "(no such process)\n"}}, 0, "no "},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := pickAgent(tc.procs, name)
+			got, err := pickAgent(tc.procs, name, "bbraft-guest.service")
 			if tc.fail != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.fail) {
 					t.Fatalf("pickAgent = %d, %v; want an error with %q", got, err, tc.fail)
@@ -88,6 +101,24 @@ func TestPickAgent(t *testing.T) {
 				t.Fatalf("pickAgent = %d, %v; want %d", got, err, tc.want)
 			}
 		})
+	}
+}
+
+func TestParseSend(t *testing.T) {
+	got, err := parseSend("send 4294967295 24 262144 700")
+	want := sendArgs{port: 4294967295, conns: 24, bytes: 262144, delay: 700 * time.Millisecond}
+	if err != nil || got != want {
+		t.Fatalf("parseSend = %+v, %v; want %+v", got, err, want)
+	}
+	for _, bad := range []string{
+		"", "send", "send 1 2 3", "send 1 2 3 4 5", "sent 1 2 3 4",
+		"send 0 1 1 1", "send 1 0 1 1", "send 1 1 0 1", "send 1 1 1 0",
+		"send 4294967296 1 1 1", "send 1 65 1 1", "send 1 1 1048577 1", "send 1 1 1 10001",
+		"send -1 1 1 1", "send x 1 1 1",
+	} {
+		if got, err := parseSend(bad); err == nil {
+			t.Errorf("parseSend(%q) = %+v, want an error", bad, got)
+		}
 	}
 }
 

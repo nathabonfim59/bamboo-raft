@@ -284,6 +284,10 @@ func (w *Worker) reconcileFailedProvision(ctx context.Context, job db.Job) {
 			return
 		}
 		sbx.State = db.StateError
+		// The row says only provision_failed: this is the record of why,
+		// written once, with the transition. LastError is one of the server's
+		// fixed reasons, never an error's text.
+		w.log.Warn("provision gave up", "sandbox", sandboxID, "attempts", job.Attempts, "reason", job.LastError)
 	}
 	if sbx.State != db.StateError {
 		return

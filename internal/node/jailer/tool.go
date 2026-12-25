@@ -749,6 +749,11 @@ func (m *Manager) finishTool(ctx, run context.Context, spec ToolSpec, child *Chi
 // the release. Anything unverifiable, and any in-process tool whose sole
 // waiter has not reaped it, is retained.
 func (m *Manager) SettleTools(ctx context.Context) (ToolReport, error) {
+	return m.settleKind(ctx, KindTool)
+}
+
+// settleKind settles every record of kind with settleToolLocked.
+func (m *Manager) settleKind(ctx context.Context, kind string) (ToolReport, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.root == nil {
@@ -757,25 +762,25 @@ func (m *Manager) SettleTools(ctx context.Context) (ToolReport, error) {
 	m.initMaps()
 	var report ToolReport
 	for _, record := range m.sortedRecordsLocked() {
-		if record.Kind != KindTool {
+		if record.Kind != kind {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return report, context.Cause(ctx)
 		}
 		if err := m.settleToolLocked(ctx, record); err != nil {
-			m.log.Warn("jailer: tool attempt retained", "tool", record.SandboxID, "error", err)
+			m.log.Warn("jailer: "+kind+" attempt retained", kind, record.SandboxID, "error", err)
 			report.Retained = append(report.Retained, record.Ref())
 			// A canceled or expired call is a failed call, not a report.
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return report, fmt.Errorf("jailer: settle tools: %w", errors.Join(context.Cause(ctx), err))
+				return report, fmt.Errorf("jailer: settle %ss: %w", kind, errors.Join(context.Cause(ctx), err))
 			}
 			continue
 		}
 		report.Settled = append(report.Settled, record.Ref())
 	}
 	if err := ctx.Err(); err != nil {
-		return report, fmt.Errorf("jailer: settle tools: %w", context.Cause(ctx))
+		return report, fmt.Errorf("jailer: settle %ss: %w", kind, context.Cause(ctx))
 	}
 	return report, nil
 }

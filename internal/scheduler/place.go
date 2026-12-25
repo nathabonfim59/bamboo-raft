@@ -390,6 +390,8 @@ func createParams(req AdmitRequest, nodeID string) db.CreateSandboxParams {
 	p := db.CreateSandboxParams{
 		ID:               req.ID,
 		Owner:            req.Owner,
+		CreatedBy:        req.CreatedBy,
+		Visibility:       req.Visibility,
 		MachineType:      req.MachineType,
 		Name:             req.Name,
 		Labels:           req.Labels,

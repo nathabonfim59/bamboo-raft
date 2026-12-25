@@ -20,7 +20,7 @@ import (
 // change runs one single-item change and writes the version it made. variable is
 // the name an audit record carries, "" for kinds that have none.
 func (h *EnvironmentHandlers) change(w http.ResponseWriter, r *http.Request, owner, id uuid.UUID, kind, variable string, fn func(*environments.Config) error) {
-	version, err := h.store.ChangeEnvironment(r.Context(), owner, id, fn)
+	version, err := h.store.ChangeEnvironmentAs(r.Context(), environmentWriter(r, owner), owner, id, fn)
 	if err != nil {
 		h.fail(w, r, "change environment", err)
 		return

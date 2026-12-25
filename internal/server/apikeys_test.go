@@ -41,6 +41,9 @@ type apiKeyTestStore struct {
 	lookupErr  error
 	recordErr  error
 	ensureKeys func(accountID uuid.UUID, name, prefix string, digest [32]byte) (db.APIKey, error)
+	// orgs are the orgs every person of this store is a member of.
+	orgs   map[uuid.UUID]db.OrgMembership
+	orgErr error
 }
 
 func newAPIKeyTestStore() *apiKeyTestStore {
@@ -140,6 +143,19 @@ func (s *apiKeyTestStore) RecordKeyUse(_ context.Context, uses map[uuid.UUID]db.
 	}
 	s.recorded = append(s.recorded, uses)
 	return nil
+}
+
+func (s *apiKeyTestStore) PersonOrg(_ context.Context, _, org uuid.UUID) (db.OrgMembership, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.orgErr != nil {
+		return db.OrgMembership{}, s.orgErr
+	}
+	m, ok := s.orgs[org]
+	if !ok {
+		return db.OrgMembership{}, db.ErrNotFound
+	}
+	return m, nil
 }
 
 // put stores key under the digest of secret, with a fresh id and public id
@@ -676,7 +692,7 @@ func TestAPIKeyCheckKey(t *testing.T) {
 				id = uuid.NewV7().String()
 			}
 			store.lookupErr = tc.fail
-			err := a.CheckKey(t.Context(), id)
+			err := a.CheckKey(t.Context(), id, key.AccountID.String())
 			switch {
 			case tc.fail != nil:
 				if err == nil || errors.Is(err, auth.ErrKeyRevoked) || errors.Is(err, auth.ErrKeyExpired) {

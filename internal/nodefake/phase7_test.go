@@ -25,7 +25,7 @@ func TestDisablePhase7(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Inspector || info.FileSearch || info.Logins || info.InspectorsMax != 0 {
+	if info.Inspector || info.FileSearch || info.Logins || info.InspectorsMax != 0 || info.SshIngress {
 		t.Errorf("Info reports Phase 7: %v", info)
 	}
 	id := ids.Sandbox()
@@ -78,6 +78,10 @@ func TestDisablePhase7(t *testing.T) {
 			_, err := c.RemoveSSHKeys(ctx, &nodev1.RemoveSSHKeysRequest{SandboxId: id})
 			return err
 		},
+		"SetSSHIngress": func() error {
+			_, err := c.SetSSHIngress(ctx, &nodev1.SetSSHIngressRequest{SandboxId: id})
+			return err
+		},
 	} {
 		if got := status.Code(call()); got != codes.Unimplemented {
 			t.Errorf("%s: %v, want UNIMPLEMENTED", name, got)
@@ -98,6 +102,76 @@ func TestDisablePhase7(t *testing.T) {
 	if _, err := c.StatFile(ctx, &nodev1.StatFileRequest{SandboxId: id, Path: ".netrc"}); err != nil {
 		t.Errorf("an old node wiped .netrc: %v", err)
 	}
+}
+
+// TestDisableSSHIngress checks the fake as a Phase 7 node from before
+// SetSSHIngress: the rest of Phase 7 is there, ssh_ingress is not, the RPC is
+// UNIMPLEMENTED and VMs report open.
+func TestDisableSSHIngress(t *testing.T) {
+	fake := nodefake.New("fake-p7-ingress-off", t.TempDir())
+	fake.DisableSSHIngress = true
+	c := serveFake(t, fake)
+	ctx := t.Context()
+	info, err := c.Info(ctx, &nodev1.InfoRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.SshIngress || !info.Logins {
+		t.Errorf("Info: ssh_ingress %t, logins %t; want only the logins", info.SshIngress, info.Logins)
+	}
+	id := ids.Sandbox()
+	if _, err := c.CreateVM(ctx, &nodev1.CreateVMRequest{SandboxId: id}); err != nil {
+		t.Fatal(err)
+	}
+	for _, open := range []bool{false, true} {
+		if _, err := c.SetSSHIngress(ctx, &nodev1.SetSSHIngressRequest{SandboxId: id, Open: open}); status.Code(err) != codes.Unimplemented {
+			t.Errorf("SetSSHIngress(open %t): %v, want UNIMPLEMENTED", open, err)
+		}
+	}
+	vm, err := c.GetVM(ctx, &nodev1.GetVMRequest{SandboxId: id})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vm.SshIngressClosed {
+		t.Error("a VM of an old node reports a closed ingress")
+	}
+}
+
+// TestSSHIngressKeptAndEnded: the fake keeps a closed ingress across
+// RestartNode and CrashNode, and DeleteVM ends it: the same sandbox_id
+// created again starts open.
+func TestSSHIngressKeptAndEnded(t *testing.T) {
+	fake := nodefake.New("fake-p7-ingress", t.TempDir())
+	c := serveFake(t, fake)
+	ctx := t.Context()
+	id := ids.Sandbox()
+	if _, err := c.CreateVM(ctx, &nodev1.CreateVMRequest{SandboxId: id}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SetSSHIngress(ctx, &nodev1.SetSSHIngressRequest{SandboxId: id}); err != nil {
+		t.Fatal(err)
+	}
+	closed := func(when string, want bool) {
+		t.Helper()
+		vm, err := c.GetVM(ctx, &nodev1.GetVMRequest{SandboxId: id})
+		if err != nil {
+			t.Fatalf("%s: %v", when, err)
+		}
+		if vm.SshIngressClosed != want {
+			t.Errorf("%s: ssh_ingress_closed %t, want %t", when, vm.SshIngressClosed, want)
+		}
+	}
+	fake.RestartNode()
+	closed("after RestartNode", true)
+	fake.CrashNode()
+	closed("after CrashNode", true)
+	if _, err := c.DeleteVM(ctx, &nodev1.DeleteVMRequest{SandboxId: id}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateVM(ctx, &nodev1.CreateVMRequest{SandboxId: id}); err != nil {
+		t.Fatal(err)
+	}
+	closed("after DeleteVM and CreateVM", false)
 }
 
 // TestGuestIgnoresWipe: a guest that predates the wipe applies the rest and

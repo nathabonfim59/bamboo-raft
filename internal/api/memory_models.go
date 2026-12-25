@@ -7,6 +7,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"slices"
 	"time"
 
 	"uuid"
@@ -52,7 +53,8 @@ type SuspendedCommand struct {
 
 // SandboxMemoryResponse is the answer of GET and DELETE .../memory. Every
 // member is always present; SuspendedCommands is always an array: the open
-// commands of the sandbox while it has a snapshot, empty otherwise.
+// commands of the sandbox while it has a snapshot, empty otherwise. Those that
+// began while only the sandbox's creator could use it show to the creator alone.
 type SandboxMemoryResponse struct {
 	SuccessBase
 	SandboxID         string             `json:"sandboxId"`
@@ -133,6 +135,9 @@ func (h *lifecycleHandlers) memoryAnswer(w http.ResponseWriter, r *http.Request,
 			apierr.WriteError(w, r, apiErr)
 		}
 		return
+	}
+	if !readsPrivate(r.Context()) {
+		view.SuspendedCommands = slices.DeleteFunc(view.SuspendedCommands, func(c db.SuspendedCommand) bool { return c.Private })
 	}
 	apierr.Write(w, http.StatusOK, TypeSandboxMemory, newSandboxMemoryResponse(sandboxID, view))
 }

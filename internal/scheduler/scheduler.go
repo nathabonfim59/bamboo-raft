@@ -213,8 +213,11 @@ func New(opts Options) (*Scheduler, error) {
 // layer. ID must be a fresh ids.Sandbox value; env is plaintext input only
 // and never leaves this call except sealed inside the database.
 type AdmitRequest struct {
-	ID          string
-	Owner       uuid.UUID
+	ID    string
+	Owner uuid.UUID
+	// CreatedBy is the person creating the sandbox; Owner is its wallet.
+	CreatedBy   uuid.UUID
+	Visibility  db.SandboxVisibility
 	MachineType string
 	Name        string
 	Labels      map[string]string
@@ -482,6 +485,8 @@ func (s *Scheduler) admitRestore(ctx, callerCtx context.Context, req AdmitReques
 	res, err := s.store.CreateSandbox(ctx, db.CreateSandboxParams{
 		ID:               req.ID,
 		Owner:            req.Owner,
+		CreatedBy:        req.CreatedBy,
+		Visibility:       req.Visibility,
 		MachineType:      req.MachineType,
 		Name:             req.Name,
 		Labels:           req.Labels,

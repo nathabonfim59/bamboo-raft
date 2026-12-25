@@ -23,7 +23,9 @@ import (
 // within [db.OpenTicketWindow] of its issue and only for the view it was
 // issued for and its current epoch, and answers with the ticket as a host-only
 // session cookie. The cookie admits every later request, WebSocket included,
-// with no window, until the view's epoch moves.
+// with no window, until the view's epoch moves or the person the ticket was
+// issued to may no longer use the sandbox. An open request is checked again
+// while it lasts (watch.go).
 //
 // The old form, a ?_token query, is refused on these hosts, so a stale link
 // never ends in an open page without a gate.
@@ -115,61 +117,65 @@ func viewKindOf(kind routeKind) db.ViewKind {
 }
 
 // admitView reports whether r may reach the desktop or browser view route of
-// host. When it may not, admitView has already answered.
-func (s *Server) admitView(w http.ResponseWriter, r *http.Request, host hostTarget, route db.EdgeRoute) bool {
+// host. When it may not, admitView has already answered. An admitted request
+// comes with the watch that ends it once the ticket's person loses the view, or,
+// on a public view, once the view is no longer public.
+func (s *Server) admitView(w http.ResponseWriter, r *http.Request, host hostTarget, route db.EdgeRoute) (bool, watchSpec) {
 	if route.Public {
-		return true
+		return true, s.publicWatch(host.kind, host.subdomain, host.routeKey())
 	}
 	if rest, _ := splitQueryToken(r.URL.RawQuery); rest != r.URL.RawQuery {
 		writePage(w, http.StatusGone, pageOldLink)
-		return false
+		return false, watchSpec{}
 	}
 	if r.URL.Path == openPath {
 		s.openView(w, r, host)
-		return false
+		return false, watchSpec{}
 	}
 	_, cookies := splitNamedCookie(r.Header.Values("Cookie"), s.viewCookieName(r))
 	for _, value := range cookies {
-		ok, err := s.ticketAdmits(r, host, value, false)
+		found, ok, err := s.ticketAdmits(r, host, value, false)
 		if err != nil {
 			writePage(w, http.StatusServiceUnavailable, pageUnavailable)
-			return false
+			return false, watchSpec{}
 		}
 		if ok {
-			return s.admitOriginScheme(w, r, host.subdomain, s.viewScheme(r))
+			return s.admitOriginScheme(w, r, host.subdomain, s.viewScheme(r)), s.viewWatch(host.kind, found)
 		}
 	}
 	if browserNavigation(r) {
 		writeBootstrap(w, r)
-		return false
+		return false, watchSpec{}
 	}
 	writePage(w, http.StatusUnauthorized, pagePrivate)
-	return false
+	return false, watchSpec{}
 }
 
 // ticketAdmits reports whether ticket belongs to the view of host and to its
-// current epoch and, when opening, was issued no more than the window ago. A
-// store failure other than an unknown ticket is returned.
-func (s *Server) ticketAdmits(r *http.Request, host hostTarget, ticket string, opening bool) (bool, error) {
+// current epoch, whether its person may still use the sandbox (the store
+// answers an unknown ticket otherwise) and, when opening, whether it was issued
+// no more than the window ago. A store failure other than an unknown ticket is
+// returned.
+func (s *Server) ticketAdmits(r *http.Request, host hostTarget, ticket string, opening bool) (db.OpenTicket, bool, error) {
 	sum := sha256.Sum256([]byte(ticket))
 	found, err := s.routes.EdgeOpenTicket(r.Context(), host.subdomain, sum[:])
 	switch {
 	case errors.Is(err, db.ErrNotFound):
-		return false, nil
+		return db.OpenTicket{}, false, nil
 	case err != nil:
 		if r.Context().Err() == nil {
 			// Not the error: database errors can carry connection details.
 			s.logger.Warn("edge: ticket lookup failed", "host", r.Host)
 		}
-		return false, err
+		return db.OpenTicket{}, false, err
 	}
 	if found.Kind != viewKindOf(host.kind) || !found.Current {
-		return false, nil
+		return db.OpenTicket{}, false, nil
 	}
 	if opening && s.now().Sub(found.IssuedAt) > db.OpenTicketWindow {
-		return false, nil
+		return db.OpenTicket{}, false, nil
 	}
-	return true, nil
+	return found, true, nil
 }
 
 // openView answers the request of the bootstrap page: it exchanges a ticket
@@ -189,7 +195,7 @@ func (s *Server) openView(w http.ResponseWriter, r *http.Request, host hostTarge
 		writePage(w, http.StatusUnauthorized, pageViewExpired)
 		return
 	}
-	ok, err := s.ticketAdmits(r, host, ticket, true)
+	_, ok, err := s.ticketAdmits(r, host, ticket, true)
 	switch {
 	case err != nil:
 		writePage(w, http.StatusServiceUnavailable, pageUnavailable)

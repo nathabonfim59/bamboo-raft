@@ -74,6 +74,9 @@ const (
 	reasonScrubFailed            = "scrub_failed"
 	reasonEnvironmentUnsupported = "environment_unsupported"
 	reasonEnvironmentTooLarge    = "environment_too_large"
+	// reasonLoginsNotWiped: the node or the guest agent is too old to remove the
+	// logins that the sandbox's creator left, so nobody else gets in.
+	reasonLoginsNotWiped = "logins_not_wiped"
 )
 
 // environmentStore is the part of [Store] that puts environments in force. Every
@@ -112,6 +115,9 @@ var (
 	// errBootedAnew means that the VM is READY in another boot than the one the
 	// environment was applied to.
 	errBootedAnew = errors.New("lifecycle: the VM booted again during its start")
+	// errLoginsNotWiped means that the call that had to wipe the creator's logins
+	// did not say it did.
+	errLoginsNotWiped = errors.New("lifecycle: the creator's logins were not wiped")
 )
 
 // environmentBoot is one boot, as the job that made it sees it.
@@ -152,13 +158,17 @@ type bootOptions struct {
 }
 
 // bootOptions asks the node what it can do, before anything boots. A sandbox that
-// needs the feature on a node that lost it is an [environmentError].
+// needs the feature on a node that lost it is an [environmentError], and so is one
+// that waits for a wipe on a node that would ignore it.
 func (w *Worker) bootOptions(ctx context.Context, client NodeClient, sbx db.Sandbox) (bootOptions, error) {
 	ictx, cancel := context.WithTimeout(ctx, w.cleanupTimeout)
 	defer cancel()
 	info, err := client.Info(ictx, &nodev1.InfoRequest{})
 	if err != nil {
 		return bootOptions{}, err
+	}
+	if sbx.WipesLogins() && !info.GetLogins() {
+		return bootOptions{}, &environmentError{reasonLoginsNotWiped}
 	}
 	if info.GetEnvironment() {
 		return bootOptions{feature: true}, nil
@@ -177,23 +187,36 @@ func (w *Worker) bootOptions(ctx context.Context, client NodeClient, sbx db.Sand
 	return bootOptions{env: env}, nil
 }
 
+// cleanedDisk tells a start's last transaction what the start removed from the
+// disk.
+type cleanedDisk struct {
+	// scrubbed: everything another environment left.
+	scrubbed bool
+	// wiped: the logins its creator left.
+	wiped bool
+}
+
+func (c cleanedDisk) and(a appliedEnvironment) cleanedDisk {
+	return cleanedDisk{scrubbed: c.scrubbed || a.scrubbed, wiped: c.wiped || a.wiped}
+}
+
 // startEnvironment puts the sandbox's environment in force in the boot b and
-// opens its ingress. scrubbed tells the path's last transaction that the disk is
-// clean of everything another environment left.
+// opens its ingress.
 //
 // Its error is an [environmentError] (end the start with that reason),
 // errStartSuperseded, errBootEnded, or a [RetryError] with the VM left as it is.
-func (w *Worker) startEnvironment(ctx, opCtx context.Context, b environmentBoot) (scrubbed bool, _ error) {
+func (w *Worker) startEnvironment(ctx, opCtx context.Context, b environmentBoot) (cleanedDisk, error) {
+	none := cleanedDisk{}
 	if b.fromMemory && db.StartingState(b.sbx.State) {
 		err := w.memoryEnvironment(ctx, opCtx, &b)
 		if !errors.Is(err, errBootedAnew) {
-			return false, err
+			return none, err
 		}
 		// The VM booted again under the resume and lost its RAM: the
 		// ordinary start follows.
 		w.log.Info("VM booted again during its start", "sandbox", b.sbx.ID)
 		if b.vm, err = w.readyVM(ctx, opCtx, b); err != nil {
-			return false, err
+			return none, err
 		}
 		b.fromMemory = false
 	}
@@ -203,63 +226,64 @@ func (w *Worker) startEnvironment(ctx, opCtx context.Context, b environmentBoot)
 		// above, unless its VM lost its RAM and booted the disk; a repair
 		// (a ready sandbox) is no boot.
 		if err := w.beginAIBoot(ctx, b); err != nil {
-			return false, err
+			return none, err
 		}
 	}
 	if !b.feature {
 		// Its variables are the VM's own, nothing is held.
 		setup, err := w.beginSetup(ctx, opCtx, b)
 		if err != nil {
-			return false, err
+			return none, err
 		}
 		if err := w.recordEnvironment(ctx, b, db.EnvironmentRecord{Delivery: db.EnvDeliveryVM}); err != nil {
-			return false, err
+			return none, err
 		}
 		applied := appliedEnvironment{delivery: db.EnvDeliveryVM}
 		if setup.cloning() {
 			if err := w.runClones(ctx, opCtx, setup, applied); err != nil {
-				return false, err
+				return none, err
 			}
 		}
-		return false, w.writeSetupFiles(ctx, opCtx, setup, applied)
+		return none, w.writeSetupFiles(ctx, opCtx, setup, applied)
 	}
 	for range environmentRounds {
-		scrubbed, err := w.environmentRound(ctx, opCtx, &b)
+		cleaned, err := w.environmentRound(ctx, opCtx, &b)
 		if !errors.Is(err, errBootedAnew) {
-			return scrubbed, err
+			return cleaned, err
 		}
 		w.log.Info("VM booted again during its start", "sandbox", b.sbx.ID)
 		if b.vm, err = w.readyVM(ctx, opCtx, b); err != nil {
-			return false, err
+			return none, err
 		}
 	}
-	return false, retry("vm keeps rebooting", w.backoff(b.job.Attempts))
+	return none, retry("vm keeps rebooting", w.backoff(b.job.Attempts))
 }
 
-func (w *Worker) environmentRound(ctx, opCtx context.Context, b *environmentBoot) (scrubbed bool, _ error) {
+func (w *Worker) environmentRound(ctx, opCtx context.Context, b *environmentBoot) (cleanedDisk, error) {
+	none := cleanedDisk{}
 	setup, err := w.beginSetup(ctx, opCtx, *b)
 	if err != nil {
-		return false, err
+		return none, err
 	}
 	applied, err := w.applyEnvironment(ctx, opCtx, b)
 	if err != nil {
-		return false, err
+		return none, err
 	}
-	scrubbed = applied.scrubbed
+	cleaned := none.and(applied)
 	if setup.cloning() {
 		if err := w.runClones(ctx, opCtx, setup, applied); err != nil {
-			return false, err
+			return none, err
 		}
 		// The secret files inside the repositories were left out so far.
 		if applied, err = w.applyEnvironment(ctx, opCtx, b); err != nil {
-			return false, err
+			return none, err
 		}
-		scrubbed = scrubbed || applied.scrubbed
+		cleaned = cleaned.and(applied)
 	}
 	if err := w.writeSetupFiles(ctx, opCtx, setup, applied); err != nil {
-		return false, err
+		return none, err
 	}
-	return scrubbed, w.openIngress(ctx, opCtx, *b, applied)
+	return cleaned, w.openIngress(ctx, opCtx, *b, applied)
 }
 
 // appliedEnvironment is the set in force.
@@ -267,6 +291,7 @@ type appliedEnvironment struct {
 	revision uint64
 	delivery db.EnvDelivery
 	scrubbed bool
+	wiped    bool
 	// callEnv are the variables to send with each call, for an old guest.
 	callEnv map[string]string
 }
@@ -340,13 +365,19 @@ func (w *Worker) applyEnvironment(ctx, opCtx context.Context, b *environmentBoot
 			if err := w.recordEnvironment(ctx, *b, record); err != nil {
 				return appliedEnvironment{}, err
 			}
-			applied := appliedEnvironment{revision: plan.Revision, delivery: record.Delivery, scrubbed: plan.Scrub}
+			// With a wipe callApply only succeeds on the answer that it was done.
+			applied := appliedEnvironment{revision: plan.Revision, delivery: record.Delivery, scrubbed: plan.Scrub, wiped: plan.Wipe}
 			if record.Delivery == db.EnvDeliveryCall {
 				applied.callEnv = plan.Env
 			}
 			return applied, nil
 		}
 
+		if errors.Is(err, errLoginsNotWiped) {
+			w.log.Warn("the node or the guest agent cannot wipe the creator's logins; the sandbox does not start",
+				"sandbox", b.sbx.ID, "revision", plan.Revision)
+			return appliedEnvironment{}, &environmentError{reasonLoginsNotWiped}
+		}
 		code := status.Code(err)
 		if code == codes.FailedPrecondition || code == codes.NotFound {
 			return appliedEnvironment{}, w.bootLost(ctx, opCtx, *b)
@@ -457,7 +488,9 @@ func (w *Worker) storeFailure(b environmentBoot, err error, reason string) error
 }
 
 // callApply is one ApplyEnvironment with contents. A guest agent that predates it
-// gets the scrub through Exec and no secret file.
+// gets the scrub through Exec and no secret file. The wipe of a creator's logins
+// has no such replacement: anything but the answer that it was done is
+// errLoginsNotWiped.
 func (w *Worker) callApply(ctx context.Context, b environmentBoot, plan db.EnvironmentPlan, paths []string) (db.EnvironmentRecord, error) {
 	actx, cancel := context.WithTimeout(ctx, b.applyLimits(w).try)
 	defer cancel()
@@ -466,12 +499,13 @@ func (w *Worker) callApply(ctx context.Context, b environmentBoot, plan db.Envir
 		return db.EnvironmentRecord{}, err
 	}
 	req := &nodev1.ApplyEnvironmentRequest{
-		SandboxId:      b.sbx.ID,
-		Revision:       plan.Revision,
-		Env:            plan.Env,
-		Scrub:          plan.Scrub,
-		ScrubPaths:     paths,
-		GitCredentials: plan.GitCredentials,
+		SandboxId:         b.sbx.ID,
+		Revision:          plan.Revision,
+		Env:               plan.Env,
+		Scrub:             plan.Scrub,
+		ScrubPaths:        paths,
+		GitCredentials:    plan.GitCredentials,
+		WipeCreatorLogins: plan.Wipe,
 	}
 	for _, f := range plan.Files {
 		req.Files = append(req.Files, &nodev1.SecretFile{Path: f.Path, Contents: []byte(f.Contents)})
@@ -479,6 +513,8 @@ func (w *Worker) callApply(ctx context.Context, b environmentBoot, plan db.Envir
 	resp, err := b.client.ApplyEnvironment(actx, req)
 	record := db.EnvironmentRecord{Revision: plan.Revision, Delivery: db.EnvDeliveryApplied}
 	switch {
+	case plan.Wipe && (status.Code(err) == codes.Unimplemented || err == nil && !resp.GetWiped()):
+		return record, errLoginsNotWiped
 	case status.Code(err) == codes.Unimplemented:
 		record.Delivery = db.EnvDeliveryCall
 		record.Results = append(notSupported(plan), plan.LeftOut...)
@@ -544,9 +580,19 @@ func skipReason(r nodev1.SkipReason) string {
 	}
 }
 
-// openIngress ends the hold of the boot that applied was put in force in.
+// openIngress ends the hold of the boot that applied was put in force in. Every
+// start and repair of a held VM comes through here, so this is where the SSH keys
+// of people who may not use the sandbox go, and the SSH ingress of a suspended
+// account is closed, before anyone gets in.
 func (w *Worker) openIngress(ctx, opCtx context.Context, b environmentBoot, applied appliedEnvironment) error {
+	warned := false
 	for try := 1; ; try++ {
+		if err := w.removeKeysBeforeOpen(ctx, opCtx, b); err != nil {
+			return err
+		}
+		if err := w.setSSHIngressBeforeOpen(ctx, opCtx, b, &warned); err != nil {
+			return err
+		}
 		err := w.store.CheckOpenIngress(ctx, b.claim(w), b.sbx.OwnerID, b.sbx.ID, b.sbx.LifecycleGeneration, applied.revision)
 		if err != nil {
 			return w.storeFailure(b, err, "ingress check failed")

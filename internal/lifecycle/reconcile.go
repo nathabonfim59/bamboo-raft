@@ -33,6 +33,8 @@ import (
 //     and is deleted;
 //   - a kept memory snapshot whose VM is missing or holds no memory, or
 //     another one, is erased (reconcileMemory);
+//   - a running sandbox with an SSH key that must go, or a raw port that must be
+//     taken back or published, gets one sandbox.access job (access.go);
 //   - any other unknown VM id is preserved and logged, never deleted on a guess;
 //   - a live provisioning sandbox is left to its job.
 //
@@ -106,10 +108,14 @@ func (w *Worker) reconcileNodeVMs(ctx context.Context, node db.Node) {
 		byID[sbx.ID] = sbx
 	}
 	seen := make(map[string]bool, len(vms))
+	var ingressClosed []string // for reconcileAccess
 	for _, vm := range vms {
 		id := vm.GetSandboxId()
 		if id == "" {
 			continue
+		}
+		if vm.GetSshIngressClosed() {
+			ingressClosed = append(ingressClosed, id)
 		}
 		if evicted[id] {
 			continue // an orphaned copy, never this node's sandbox VM
@@ -178,6 +184,7 @@ func (w *Worker) reconcileNodeVMs(ctx context.Context, node db.Node) {
 		}
 		w.reconcileBrokenReady(ctx, sbx)
 	}
+	w.reconcileAccess(ctx, node, ingressClosed)
 }
 
 // reconcilePoolVM checks a ready pool row against its VM: a VM that is not

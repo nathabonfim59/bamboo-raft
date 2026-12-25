@@ -40,8 +40,8 @@
 #     preflight build image helpers+baseline services node sandbox
 #   features (a failure is counted and the run goes on):
 #     host-private host-public host-hide rename origin-rule desktop desktop-rfb
-#     raw-port raw-port-udp forward forward-reverse guest-calls throughput
-#     concurrency webhooks webhook-rotate webhook-hydrated webhook-error
+#     raw-port raw-port-udp forward forward-reverse desktop-forward guest-calls
+#     throughput concurrency webhooks webhook-rotate webhook-hydrated webhook-error
 #     webhook-crash failfast quotas health ip-limit migration-rehearsal vite
 #     acme kept-disk validate-api-v1-live secret-scan
 #   delete-all+leaks
@@ -68,11 +68,11 @@
 # By hand: health +360 (the bounce polls 60+60 and 75+165), kept-disk +300 (the store outage wait).
 #   preflight 120*, build 900*, image 1800*, helpers+baseline 300*, services 300, node 420, sandbox 540
 #   host-private 120, host-public 120, host-hide 120, rename 120, origin-rule 120, desktop 240, desktop-rfb 180
-#   raw-port 300, raw-port-udp 240, forward 120, forward-reverse 120, guest-calls 120, throughput 120
+#   raw-port 300, raw-port-udp 240, forward 120, forward-reverse 120, desktop-forward 420, guest-calls 120, throughput 120
 #   concurrency 120, webhooks 1140, webhook-rotate 1260, webhook-hydrated 780, webhook-error 1740
 #   webhook-crash 480, failfast 120, quotas 300, health 540+, ip-limit 120, migration-rehearsal 120, vite 1980
 #   acme 720, kept-disk 2520+, secret-scan 120, delete-all+leaks 420
-#   total of the stages above: 18900 s
+#   total of the stages above: 19320 s
 
 set -euo pipefail
 set -E
@@ -145,7 +145,7 @@ E2E3_STAGES=(
   stage_p3_host_private stage_p3_host_public stage_p3_host_hide stage_p3_rename
   stage_p3_origin_rule stage_p3_desktop stage_p3_desktop_rfb stage_p3_raw_port
   stage_p3_raw_port_udp stage_p3_forward stage_p3_forward_reverse
-  stage_p3_guest_calls stage_p3_throughput stage_p3_concurrency
+  stage_p3_desktop_forward stage_p3_guest_calls stage_p3_throughput stage_p3_concurrency
   stage_p3_webhooks stage_p3_webhook_rotate stage_p3_webhook_hydrated
   stage_p3_webhook_error stage_p3_webhook_crash stage_p3_failfast
   stage_p3_quotas stage_p3_health stage_p3_ip_limit
@@ -666,7 +666,7 @@ e2e3_forward_get() {
 
 # The CLI itself, not the sudo wrapper in front of it (whose argv starts
 # differently).
-e2e3_forward_pids() { pgrep -u "$(id -u)" -f "^${B:-/nonexistent} forward "; }
+e2e3_forward_pids() { pgrep -u "$(id -u)" -f "^${B:-/nonexistent} (forward|desktop|browser) "; }
 
 # e2e3_forward_start LOG REMOTE LOCAL [--reverse] starts `bbraft forward` for the
 # main sandbox and sets fwd_pid. --remote is always the sandbox's port, --local
@@ -1756,6 +1756,47 @@ stage_p3_forward_reverse() {
   e2e3_forward_interrupt "$log"
   e2e2_poll 20 e2e3_reverse_closed || e2e_fail "port $E2E3_REVERSE_PORT is still open in the sandbox after bbraft forward exited"
   echo "a process in the sandbox reached the client-side service; SIGINT: status 0, and the sandbox's port closed"
+  e2e_pass
+}
+
+# e2e3_view_forward VIEW: `bbraft VIEW --forward` starts the view and serves it on
+# the client's loopback: noVNC's page, and through its WebSocket the bytes of the
+# VNC server itself. No URL of the edge and no ticket is involved.
+e2e3_view_page() {
+  e2e_client curl -fsS --max-time 5 "http://127.0.0.1:$E2E3_FORWARD_PORT/vnc.html" 2>/dev/null | grep -qi novnc
+}
+e2e3_view_forward() {
+  local log=$work/logs/$1-forward.log
+  ! e2e3_view_page || e2e_fail "something answers on the local port before bbraft $1 --forward runs"
+  e2e_cli "$1" "$main_id" --forward --local "$E2E3_FORWARD_PORT" --wait 3m --json >"$log" 2>&1 &
+  fwd_pid=$!
+  e2e2_poll 200 e2e3_view_page || e2e_fail "no noVNC page through bbraft $1 --forward: $(tail -3 "$log" | e2e_redact)"
+  head -1 "$log" | jq -e --arg id "$main_id" --arg view "$1" --arg url "http://127.0.0.1:$E2E3_FORWARD_PORT/vnc.html?autoconnect=1&resize=remote" \
+    '.event == "view" and .id == $id and .view == $view and .url == $url' >/dev/null ||
+    e2e_fail "bbraft $1 --forward announced something else: $(head -1 "$log" | e2e_redact)"
+  e2e3_forward_announced "$log" false "$E2E3_FORWARD_PORT"
+  e2e_client python3 -c '
+import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 15)
+s.sendall(b"GET /websockify HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+          b"Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: binary\r\n\r\n")
+got = b""
+while b"RFB 003.008\n" not in got:
+    piece = s.recv(4096)
+    if not piece:
+        sys.exit("the connection ended after %d bytes: %r" % (len(got), got[:80]))
+    got += piece
+sys.exit(0 if got.startswith(b"HTTP/1.1 101 ") else "no 101: %r" % got[:80])
+' "$E2E3_FORWARD_PORT" || e2e_fail "no RFB banner through bbraft $1 --forward"
+  e2e3_forward_interrupt "$log"
+  ! e2e3_view_page || e2e_fail "the local port still answers after bbraft $1 --forward exited"
+}
+stage_p3_desktop_forward() {
+  e2e_stage "desktop-forward"
+  trap e2e3_forward_kill EXIT
+  e2e3_view_forward desktop
+  e2e3_view_forward browser
+  echo "desktop and browser: noVNC's page and the RFB 003.008 banner through SSH; SIGINT ended each with status 0"
   e2e_pass
 }
 

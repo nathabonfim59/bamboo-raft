@@ -20,6 +20,8 @@ const (
 	KindStarts Kind = "starts"
 	// KindActive is the active sandbox cap.
 	KindActive Kind = "active_sandboxes"
+	// KindMember is the active sandbox cap of one member of an org.
+	KindMember Kind = "member_active_sandboxes"
 	// KindSnapshots is the saved snapshot cap.
 	KindSnapshots Kind = "saved_snapshots"
 	// KindMachineType is a size the profile does not allow.

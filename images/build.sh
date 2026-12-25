@@ -5,6 +5,7 @@
 #
 #   images/out/<version>/kernel
 #   images/out/<version>/initrd
+#   images/out/<version>/inspector.cpio.zst
 #   images/out/<version>/root.qcow2
 #   images/out/<version>/manifest.json
 #   images/out/<version>/packages.json
@@ -217,6 +218,13 @@ preflight_mkosi_python() {
 	[ -n "$candidate" ] ||
 		die "host Python '$requested' not found; install the Ubuntu packages python3 and python3-pefile"
 	resolved=$(readlink -f -- "$candidate")
+	# A version manager's shim is a link to the manager, which picks the
+	# interpreter by the name it was called with: the resolved file is not one.
+	case "$(basename -- "$resolved")" in
+	mise | pyenv | asdf | rtx)
+		die "host Python '$candidate' is a shim of a version manager ($resolved), not an interpreter; name the system's Python: MKOSI_INTERPRETER=/usr/bin/python3"
+		;;
+	esac
 	case "$resolved" in
 	/usr/*) ;;
 	*)
@@ -224,7 +232,7 @@ preflight_mkosi_python() {
 		;;
 	esac
 	if ! "$resolved" -c 'import pefile' >/dev/null 2>&1; then
-		die "host Python ($resolved) cannot import pefile; install the Ubuntu package python3-pefile"
+		die "host Python ($resolved) cannot import pefile; install the Ubuntu package python3-pefile (Arch: python-pefile), or name another interpreter with MKOSI_INTERPRETER"
 	fi
 	MKOSI_INTERPRETER=$resolved
 	export MKOSI_INTERPRETER
@@ -276,13 +284,24 @@ print_host_qemu_version() {
 print_host_qemu_version qemu-system-x86_64
 print_host_qemu_version qemu-img
 
+# BEGIN GUEST VERSION
+# What `bbraft-guest -version` in the image reports, as the Makefile does it for
+# the other programs. It is read here, before sudo: git refuses a repository
+# that belongs to another user.
+BBRAFT_BUILD_VERSION=${BBRAFT_BUILD_VERSION:-$(git -C "$repo_root" describe --tags --always --dirty 2>/dev/null || echo dev)}
+case "$BBRAFT_BUILD_VERSION" in
+*[!0-9A-Za-z._+-]*) die "BBRAFT_BUILD_VERSION '$BBRAFT_BUILD_VERSION' may hold only letters, digits, '.', '_', '+' and '-'" ;;
+esac
+export BBRAFT_BUILD_VERSION
+# END GUEST VERSION
+
 # Re-exec through passwordless sudo when invoked by the normal build user.
 # The lead runs `make -C images image` in test VMs, where sudo is
 # passwordless; anything else gets an explicit error instead of a prompt.
 if [ "$(id -u)" -ne 0 ]; then
 	if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
 		exec sudo -n \
-			--preserve-env=BBRAFT_IMAGE_OUT,BBRAFT_IMAGE_CACHE,BBRAFT_IMAGE_VERSION,BBRAFT_IMAGE_DISK_GIB,BBRAFT_IMAGE_TEST_UNPINNED,BBRAFT_IMAGE_TEST_OUT,BBRAFT_IMAGE_TEST_CACHE,SOURCE_DATE_EPOCH,BBRAFT_BUILD_START,GO,MKOSI_INTERPRETER,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy \
+			--preserve-env=BBRAFT_IMAGE_OUT,BBRAFT_IMAGE_CACHE,BBRAFT_IMAGE_VERSION,BBRAFT_IMAGE_DISK_GIB,BBRAFT_IMAGE_TEST_UNPINNED,BBRAFT_IMAGE_TEST_OUT,BBRAFT_IMAGE_TEST_CACHE,SOURCE_DATE_EPOCH,BBRAFT_BUILD_START,BBRAFT_BUILD_VERSION,GO,MKOSI_INTERPRETER,CHROMIUM_MIRROR,HTTP_PROXY,HTTPS_PROXY,NO_PROXY,http_proxy,https_proxy,no_proxy \
 			-- "$0" "$@"
 	fi
 	die "must build as root (root.qcow2 keeps uid 1000 ownership): run with sudo or set up passwordless sudo; see docs/guest-image.md"
@@ -298,7 +317,7 @@ umask 022
 need() {
 	command -v "$1" >/dev/null 2>&1 || die "missing host tool '$1'; install the packages listed in docs/guest-image.md"
 }
-for tool in curl sha256sum tar xz python3 mkfs.ext4 e2fsck qemu-img jq git apt-get dpkg chroot gpg gpgv dpkg-deb; do
+for tool in curl sha256sum tar xz python3 mkfs.ext4 e2fsck qemu-img jq git apt-get dpkg chroot gpg gpgv dpkg-deb cpio zstd gzip; do
 	need "$tool"
 done
 python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)' ||
@@ -391,13 +410,14 @@ install -d -m 0755 "$root/usr/local/bin" "$root/usr/local/sbin"
 # host Go and copied in, so the image does not need a Go module cache.
 [ -d "$repo_root/cmd/bbraft-guest" ] ||
 	die "cmd/bbraft-guest is missing; A1.1 must land before building an image"
-printf 'images/build: building bbraft-guest\n' >&2
+printf 'images/build: building bbraft-guest %s\n' "$BBRAFT_BUILD_VERSION" >&2
 (
 	cd "$repo_root"
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOTOOLCHAIN=local \
 		GOMODCACHE="$cache/go-mod" GOCACHE="$cache/go-build" \
 		"$GO" build \
 		-trimpath -buildvcs=false \
+		-ldflags "-X github.com/nathabonfim59/bamboo-raft/internal/version.Version=$BBRAFT_BUILD_VERSION" \
 		-o "$root/usr/local/bin/bbraft-guest" ./cmd/bbraft-guest
 )
 chmod 0755 "$root/usr/local/bin/bbraft-guest"
@@ -576,6 +596,9 @@ stage="$staging_root/$image_version"
 mkdir -p "$stage"
 install -m 0644 "$kernel" "$stage/kernel"
 install -m 0644 "$initrd" "$stage/initrd"
+# The snapshot inspector boots this kernel with its own initramfs: the same
+# guest binary as PID 1 and the few modules it needs from this very tree.
+"$script_dir/build_inspector.sh" "$root" "$kver" "$root/usr/local/bin/bbraft-guest" "$stage/inspector.cpio.zst"
 qemu-img convert -f raw -O qcow2 -o cluster_size=65536 "$raw" "$stage/root.qcow2"
 qemu-img check "$stage/root.qcow2" >/dev/null || die "qemu-img check failed"
 
@@ -594,10 +617,12 @@ cp "$mkosi_manifest" "$stage/packages.json"
 created_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 sha_kernel=$(sha256sum "$stage/kernel" | cut -d' ' -f1)
 sha_initrd=$(sha256sum "$stage/initrd" | cut -d' ' -f1)
+sha_inspector=$(sha256sum "$stage/inspector.cpio.zst" | cut -d' ' -f1)
 sha_root=$(sha256sum "$stage/root.qcow2" | cut -d' ' -f1)
 sha_packages=$(sha256sum "$stage/packages.json" | cut -d' ' -f1)
 size_kernel=$(stat -c %s "$stage/kernel")
 size_initrd=$(stat -c %s "$stage/initrd")
+size_inspector=$(stat -c %s "$stage/inspector.cpio.zst")
 size_root=$(stat -c %s "$stage/root.qcow2")
 size_packages=$(stat -c %s "$stage/packages.json")
 podman_version=$("$script_dir/dpkg_version.sh" "$root/var/lib/dpkg/status" podman) ||
@@ -622,6 +647,7 @@ jq -n \
 	--argjson build_duration "$build_duration" \
 	--arg sha_kernel "$sha_kernel" --argjson size_kernel "$size_kernel" \
 	--arg sha_initrd "$sha_initrd" --argjson size_initrd "$size_initrd" \
+	--arg sha_inspector "$sha_inspector" --argjson size_inspector "$size_inspector" \
 	--arg sha_root "$sha_root" --argjson size_root "$size_root" \
 	--arg sha_packages "$sha_packages" --argjson size_packages "$size_packages" \
 	'{
@@ -654,6 +680,7 @@ jq -n \
 		artifacts: {
 			kernel: { sha256: $sha_kernel, size: $size_kernel },
 			initrd: { sha256: $sha_initrd, size: $size_initrd },
+			"inspector.cpio.zst": { sha256: $sha_inspector, size: $size_inspector },
 			"root.qcow2": { sha256: $sha_root, size: $size_root },
 			"packages.json": { sha256: $sha_packages, size: $size_packages }
 		}
@@ -679,7 +706,7 @@ else
 fi
 (
 	cd "$dest"
-	sha256sum kernel initrd root.qcow2 manifest.json packages.json
+	sha256sum kernel initrd inspector.cpio.zst root.qcow2 manifest.json packages.json
 )
 
 # Artifacts belong to the invoking user, not root.

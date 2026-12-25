@@ -332,6 +332,10 @@ func TestKVMSnapshotLiveFrozenView(t *testing.T) {
 	if st, err := k.m.store.ReadPhase2(id); err != nil || st.SnapshotInProgress || st.FullScanNext {
 		t.Fatalf("phase 2 state %+v, %v", st, err)
 	}
+	// Without it the next generation scans the whole disk, and nothing says so.
+	if key, _, ok, err := k.m.store.LastManifest(id); err != nil || !ok || key != g1.GetManifestKey() {
+		t.Fatalf("local last manifest = %q, %t, %v; want %s", key, ok, err, g1.GetManifestKey())
+	}
 	bitmapKVMHealthy(t, "after two cuts", bitmapKVMRead(t, k.m, id))
 }
 
@@ -435,17 +439,4 @@ func TestKVMSnapshotStoppedThenStart(t *testing.T) {
 			t.Fatalf("%s in gen 2: sha %s, want %s", name, got, want)
 		}
 	}
-}
-
-// TestKVMSnapshotConformance runs nodetest's Phase 2 snapshot and restore
-// groups against the real node (TestKVMConformanceDirect runs them with the
-// rest of the suite).
-func TestKVMSnapshotConformance(t *testing.T) {
-	k := snapvmKVMSetup(t)
-	nodetest.Run(t, k.client, nodetest.Options{
-		BootTimeout: 2 * time.Minute,
-		FenceWatch:  2 * time.Minute,
-		Phase1:      nodetest.Phase1{Stop: true},
-		Phase2:      nodetest.Phase2{Snapshots: true, Store: k.store},
-	})
 }

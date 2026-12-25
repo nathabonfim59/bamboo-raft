@@ -340,6 +340,8 @@ func e2eOperation(method, p string) (opID string, doc e2eDoc, signed bool, class
 				return "resume", e2eDocAPI, false, "api", id
 			case len(parts) == 2 && parts[1] == "sshkey" && method == http.MethodPost:
 				return "sshKey", e2eDocAPI, false, "api", id
+			case len(parts) == 2 && parts[1] == "usage" && method == http.MethodGet:
+				return "usage", e2eDocAPI, false, "api", id
 			case len(parts) == 3 && parts[1] == "stops" && method == http.MethodGet:
 				return "getStop", e2eDocAPI, false, "api", id
 			case len(parts) == 3 && parts[1] == "commands" && method == http.MethodGet:

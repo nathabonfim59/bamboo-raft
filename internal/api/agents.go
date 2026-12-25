@@ -95,7 +95,7 @@ type AgentStore interface {
 	AgentSandboxIsCopy(ctx context.Context, owner uuid.UUID, sandboxID string) (bool, error)
 	EnqueueAgentInterrupt(ctx context.Context, owner uuid.UUID, sandboxID, conversationID string) (string, error)
 	PutAgentSettings(ctx context.Context, in db.AgentSettings) error
-	AgentActivityOf(ctx context.Context, owner uuid.UUID, now time.Time) (db.AgentActivity, error)
+	AgentActivityOf(ctx context.Context, owner uuid.UUID, scope db.SandboxScope, now time.Time) (db.AgentActivity, error)
 }
 
 var _ AgentStore = (*db.Store)(nil)
@@ -421,7 +421,14 @@ func (h *AgentHandlers) prompt(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	settings, err := h.store.AgentSettingsOf(ctx, owner)
+	// The defaults are the person's who prompts, also in an org's sandbox: an
+	// org has none.
+	person, apiErr := corePerson(r)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	settings, err := h.store.AgentSettingsOf(ctx, person)
 	if err != nil {
 		h.agentFail(w, r, "read agent settings", err)
 		return

@@ -153,7 +153,9 @@ func (h *Hosting) visiblePorts(ctx context.Context, owner uuid.UUID, sandbox db.
 	if !h.enabled() {
 		return nil, "", nil
 	}
-	rows, err := h.store.HostedPorts(ctx, owner, sandbox.ID)
+	// A token that a loss of access retired gets its successor here, so the
+	// URLs written from these rows work.
+	rows, err := h.store.RenewHostedPortTokens(ctx, owner, sandbox.ID, h.tokenHash(owner, sandbox.ID))
 	if err != nil {
 		return nil, "", err
 	}

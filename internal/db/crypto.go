@@ -203,8 +203,8 @@ func decodeEnv(plain []byte) (map[string]string, error) {
 }
 
 // DecryptSandboxEnvForNode decrypts a sandbox's env for node CreateVM
-// dispatch only. It is the single decrypt path: ordinary sandbox reads and
-// API responses never see plaintext env.
+// dispatch only. Ordinary sandbox reads and API responses never see a plaintext
+// value: [Store.SandboxVariableNames] gives them the names alone.
 func (s *Store) DecryptSandboxEnvForNode(ctx context.Context, owner uuid.UUID, sandboxID string) (map[string]string, error) {
 	var sealed []byte
 	err := s.pool.QueryRow(ctx,

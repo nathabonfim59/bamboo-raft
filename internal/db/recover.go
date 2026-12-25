@@ -112,8 +112,8 @@ func (s *Store) recordJobEvent(ctx context.Context, op string, kind JobKind, job
 			return err
 		}
 		tag, err := tx.Exec(ctx, `
-			INSERT INTO sandbox_events (sandbox_id, owner_id, type, data)
-			SELECT s.id, s.owner_id, $3, $4::jsonb
+			INSERT INTO sandbox_events (sandbox_id, owner_id, type, data, private)
+			SELECT s.id, s.owner_id, $3, $4::jsonb, `+recordsPrivateSQL+`
 			FROM sandboxes s
 			WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL`,
 			sandboxID, owner, e.Type, e.Data)

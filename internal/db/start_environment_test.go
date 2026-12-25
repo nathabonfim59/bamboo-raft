@@ -1016,7 +1016,7 @@ func TestStartReads(t *testing.T) {
 		t.Fatalf("another account's call env: %v", err)
 	}
 	labels, err := f.s.EnvironmentLabels(ctx, f.own, []uuid.UUID{f.dev.ID, f.base.ID})
-	if err != nil || labels[f.dev.ID] != (db.EnvironmentLabel{Name: "dev", Number: f.dev.Number}) || len(labels) != 2 {
+	if err != nil || labels[f.dev.ID] != (db.EnvironmentLabel{EnvironmentID: f.dev.EnvironmentID, Name: "dev", Number: f.dev.Number}) || len(labels) != 2 {
 		t.Fatalf("labels %v, %v", labels, err)
 	}
 	// The environment goes; the sandbox keeps its version, without a name.

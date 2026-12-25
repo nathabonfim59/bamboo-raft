@@ -16,6 +16,9 @@
 // allowed to create databases. Connection-string errors are never echoed: pgx
 // embeds the DSN in parse errors and it may carry a password.
 //
+// With BBRAFT_TEST_REQUIRE_ALL=1 a server whose max_connections is too low for
+// the suite is a failure too, at the first test that asks for a database.
+//
 // It is imported only by tests.
 package dbtest
 
@@ -130,7 +133,58 @@ func serverConfig(t testing.TB) *pgxpool.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if os.Getenv("BBRAFT_TEST_REQUIRE_ALL") == "1" {
+		requireConnections(t, cfg.ConnConfig)
+	}
 	return cfg
+}
+
+// requiredConnections is the least max_connections that
+// BBRAFT_TEST_REQUIRE_ALL=1 accepts. The tests that run whole server roles take
+// far more than PostgreSQL's 100 between them, and short of connections they
+// fail at random. Only this package's own test changes it.
+var requiredConnections = 300
+
+// serverLimit is max_connections of the server, once it has been read.
+var serverLimit struct {
+	sync.Mutex
+	value int
+}
+
+// requireConnections ends t when the server allows fewer connections than the
+// suite needs. The failure holds the two numbers and nothing of the URL.
+func requireConnections(t testing.TB, server *pgx.ConnConfig) {
+	t.Helper()
+	serverLimit.Lock()
+	defer serverLimit.Unlock()
+	if serverLimit.value == 0 {
+		limit, err := maxConnections(server)
+		if err != nil {
+			t.Fatal("dbtest: read max_connections: ", describe(err))
+		}
+		serverLimit.value = limit
+	}
+	if serverLimit.value < requiredConnections {
+		t.Fatal(fmt.Errorf("dbtest: PostgreSQL's max_connections is %d, the tests need at least %d "+
+			"(BBRAFT_TEST_REQUIRE_ALL=1; on a throwaway test machine run "+
+			"sh scripts/test-db-connections.sh --test-machine; see docs/server.md, Testing)",
+			serverLimit.value, requiredConnections))
+	}
+}
+
+// maxConnections reads max_connections on a connection of its own.
+func maxConnections(server *pgx.ConnConfig) (int, error) {
+	// Not a test's context: the answer is for every test of the process.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	conn, err := pgx.ConnectConfig(ctx, server.Copy())
+	if err != nil {
+		return 0, errConnect
+	}
+	defer conn.Close(context.WithoutCancel(ctx))
+	var limit int
+	err = conn.QueryRow(ctx, "SELECT current_setting('max_connections')::int").Scan(&limit)
+	return limit, err
 }
 
 // Open returns a migrated Store in a database of its own, which is dropped at

@@ -22,6 +22,17 @@
       {{ (not bbraft_node_installed_binary.stat.exists) or
          ((bbraft_node_installed_binary.stat.checksum | default('')) != bbraft_node_binary_sha256) }}
 
+- name: Preview the binary replacement
+  ansible.builtin.debug:
+    msg: >-
+      {{ bbraft_node_binary_path }} would be
+      {{ 'replaced (installed sha256 ' ~ (bbraft_node_installed_binary.stat.checksum | default('unknown')) ~ ', '
+         if bbraft_node_installed_binary.stat.exists else 'installed (' }}wanted
+      sha256 {{ bbraft_node_binary_sha256 }}), and bbraft-node restarted
+  when:
+    - ansible_check_mode
+    - bbraft_node_binary_needs_install | bool
+
 # Every candidate is written to a unique staging file in the same directory,
 # checked against the expected sha256, owner, group and mode on the target, and
 # only then renamed over the installed binary. A source swapped after

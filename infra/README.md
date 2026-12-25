@@ -31,6 +31,10 @@ In the repository root:
 make configure   # also installs the build tools; Ansible's collections go into ansible/.collections
 ```
 
+The pinned ansible-core needs Python 3.13 or newer on this machine, not on the
+hosts. mise brings one; without mise, `uv venv --python 3.13` does, also where the
+distribution's Python is older.
+
 Inside `infra/ansible`, mise puts `ansible` and `ansible-playbook` on the
 `PATH` (with mise activated in your shell; otherwise prefix commands with
 `mise exec --`).

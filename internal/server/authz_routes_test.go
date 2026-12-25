@@ -44,9 +44,24 @@ func TestAuthzStacks(t *testing.T) {
 	protectedMux := http.NewServeMux()
 	protectedMux.HandleFunc("GET "+api.PathSandbox, ok)
 	rootMux := http.NewServeMux()
-	protectedStack, guarded := authzStacks(bearer, api.AuthzRoutes(), protectedMux, rootMux)
-	rootMux.Handle("/api/v1/", protectedStack)
-	rootMux.Handle("GET "+api.PathInfo, guarded(http.HandlerFunc(ok)))
+	// The access step needs the identity the bearer stack sets: a stand-in that
+	// refuses a request without one proves it runs inside the stack.
+	access := func(_ string, _ authz.Rule, next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, ok := auth.IdentityFrom(r.Context()); !ok {
+				apierr.WriteError(w, r, apierr.New(http.StatusUnauthorized, apierr.CodeUnauthorized, "unauthorized"))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+	routes := api.AuthzRoutes()
+	protectedStack, guardRoot := authzStacks(bearer, routes, access, protectedMux, rootMux)
+	root := authz.NewRecorder(rootMux)
+	root.Wrap(routes, guardRoot)
+	root.Mount("/api/v1/", protectedStack)
+	root.HandleFunc("GET "+api.PathInfo, ok)
+	root.HandleFunc("PUT "+api.UploadReceiverPath, ok)
 	handler := safeDefaults(rootMux)
 
 	sandbox := "/api/v1/sandboxes/" + ids.Sandbox()
@@ -64,6 +79,7 @@ func TestAuthzStacks(t *testing.T) {
 		{"protected route, no actions", http.MethodGet, sandbox, "", http.StatusForbidden, apierr.CodeAPIKeyActionForbidden},
 		{"root route, its action", http.MethodGet, api.PathInfo, "account.read", http.StatusNoContent, ""},
 		{"root route, another action", http.MethodGet, api.PathInfo, "sandbox.read", http.StatusForbidden, apierr.CodeAPIKeyActionForbidden},
+		{"root route, public", http.MethodPut, strings.ReplaceAll(api.UploadReceiverPath, "{token}", "sample"), "", http.StatusNoContent, ""},
 		{"unknown path, scoped key", http.MethodGet, "/api/v1/nowhere", "exec", http.StatusNotFound, apierr.CodeNotFound},
 		{"wrong method, scoped key", http.MethodDelete, sandbox, "exec", http.StatusMethodNotAllowed, "method_not_allowed"},
 	}
@@ -137,11 +153,11 @@ func TestRunAuthzRouteTable(t *testing.T) {
 func TestRunAuthzRefusesRouteWithoutRule(t *testing.T) {
 	env := newRunEnv(t)
 	options := env.options()
-	options.APIHooks.RegisterUploads = func(mux authz.Mux, bearer func(http.Handler) http.Handler, _ UploadDeps) error {
+	options.APIHooks.RegisterUploads = func(mux authz.Mux, _ UploadDeps) error {
 		// The two upload routes the hook replaces have rules; the third has none.
-		mux.Handle("POST "+api.UploadsPath, bearer(http.NotFoundHandler()))
+		mux.Handle("POST "+api.UploadsPath, http.NotFoundHandler())
 		mux.Handle("PUT "+api.UploadReceiverPath, http.NotFoundHandler())
-		mux.Handle("GET /api/bbraft/unruled", bearer(http.NotFoundHandler()))
+		mux.Handle("GET /api/bbraft/unruled", http.NotFoundHandler())
 		return nil
 	}
 	cfg := *env.cfg

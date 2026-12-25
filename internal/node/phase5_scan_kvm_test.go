@@ -18,8 +18,13 @@ package node
 // or a suspend that kept no memory, or a start not from memory. A void run
 // proves nothing either way.
 //
+// The memory helper is the real bbraft-node, whose path is BBRAFT_TEST_NODE_BIN
+// (scanNodeBinEnv; needed where the run has the swap part). A helper of this test
+// binary starts with whatever the package's tests import: it was so large once
+// that its save passed the node's deadline under the scan's pressure.
+//
 //	sudo env BBRAFT_TEST_KVM=1 BBRAFT_TEST_IMAGE_DIR=<image collection> PATH="$PATH" \
-//		./node.test -test.run '^TestKVMMemoryScan$' -test.v -test.timeout 30m
+//		BBRAFT_TEST_NODE_BIN=<bbraft-node> ./node.test -test.run '^TestKVMMemoryScan$' -test.v -test.timeout 30m
 //
 // Mutations, each a separate run with BBRAFT_TEST_MEMORY_SCAN_MUTATION
 // (scanMutationEnv, read only by this test binary), assert that the search
@@ -28,7 +33,7 @@ package node
 //	in-process  the stream is sealed and opened in the node process
 //	            (Config.memoryRun = memTestHelper): key copies in the node's
 //	            memory after the save and after the load.
-//	no-mlock    the helper skips mlockall: needs a binary built with
+//	no-mlock    the helper skips mlockall: needs both binaries built with
 //	            -tags bbraft_mutation_nomlock; key copies or markers in the
 //	            swap file, under lighter pressure than the scan's own (an
 //	            unlocked helper under full pressure misses the node's save
@@ -117,6 +122,12 @@ const (
 	// reaches the swap once the lock is gone; the scan keeps full pressure.
 	scanReclaimLightAmount = "64M"
 	scanReclaimLightPause  = 500 * time.Millisecond
+	// scanReclaimLightBurst writes come scanReclaimLightBurstPause apart after a
+	// helper started, before the light pause: a load is over in about a second,
+	// and one write at its start found nothing of it in memory yet. Writes that
+	// close for the whole of a save make it pass the deadline.
+	scanReclaimLightBurst      = 3
+	scanReclaimLightBurstPause = 100 * time.Millisecond
 	// scanReclaimTimeout bounds one memory.reclaim write, made by a child
 	// process the loop kills at the bound (a fatal signal ends the kernel's
 	// reclaim loop): one write of 1G blocked for minutes, on an empty cgroup
@@ -128,6 +139,9 @@ const (
 	scanEnvSleep = "sleep 86401"
 )
 
+// scanNodeBinEnv is the path of the bbraft-node that is the memory helper.
+const scanNodeBinEnv = "BBRAFT_TEST_NODE_BIN"
+
 // scanNodeConfig is the JSON a re-executed scan node gets.
 type scanNodeConfig struct {
 	DataDir  string `json:"dataDir"`
@@ -136,7 +150,7 @@ type scanNodeConfig struct {
 	Ready    string `json:"ready"`
 	Mutation string `json:"mutation,omitempty"`
 	// HelperExe, when set, is memhelper.Spec.Executable: the script that
-	// moves the helper into its own cgroup before it execs this binary.
+	// moves the helper into its own cgroup before it execs bbraft-node.
 	HelperExe string `json:"helperExe,omitempty"`
 }
 
@@ -458,6 +472,9 @@ func TestKVMMemoryScan(t *testing.T) {
 	e := &scanEnv{mutation: scanMutation(t), since: time.Now().Add(-2 * time.Second)}
 	e.uid, e.gid = kvmNetTestUser(t)
 	swapPart := e.mutation == "" || e.mutation == scanMutNoMlock
+	if swapPart && os.Getenv(scanNodeBinEnv) == "" {
+		t.Fatalf("TestKVMMemoryScan needs %s, the bbraft-node whose memory helper it searches for", scanNodeBinEnv)
+	}
 	if swapPart {
 		// Before anything is touched: a foreign swap fails the test and
 		// stays as it is.
@@ -881,7 +898,7 @@ func (e *scanEnv) setupCgroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	e.pressure = &scanPressure{dir: helper, amount: scanReclaimAmount}
 	if e.mutation == scanMutNoMlock {
-		e.pressure.amount, e.pressure.pause = scanReclaimLightAmount, scanReclaimLightPause
+		e.pressure.amount, e.pressure.pause, e.pressure.burst = scanReclaimLightAmount, scanReclaimLightPause, scanReclaimLightBurst
 	}
 	t.Logf("pressure: memory.reclaim %s, then a pause of %v", e.pressure.amount, e.pressure.pause)
 	done := make(chan struct{})
@@ -950,6 +967,7 @@ type scanPressure struct {
 	dir    string
 	amount string        // per memory.reclaim write
 	pause  time.Duration // after each write; 0: back to back
+	burst  int           // the first writes of a helper's life, scanReclaimLightBurstPause apart
 
 	mu       sync.Mutex
 	helpers  map[int]bool
@@ -1031,9 +1049,11 @@ func (p *scanPressure) watch(ctx context.Context) {
 // reclaim asks the kernel to push the cgroup's pages out while a helper
 // lives in it, one bounded write at a time (scanReclaimTimeout).
 func (p *scanPressure) reclaim(ctx context.Context) {
+	writes := 0 // while the present helper lives
 	for ctx.Err() == nil {
 		pids, err := p.procs()
 		if err != nil || len(pids) == 0 {
+			writes = 0
 			select {
 			case <-ctx.Done():
 			case <-time.After(scanReclaimEvery):
@@ -1065,10 +1085,14 @@ func (p *scanPressure) reclaim(ctx context.Context) {
 		default:
 			p.note(fmt.Sprintf("memory.reclaim: %v: %s", err, strings.TrimSpace(string(out))))
 		}
-		if p.pause > 0 {
+		writes++
+		if pause := p.pause; pause > 0 {
+			if writes <= p.burst {
+				pause = scanReclaimLightBurstPause
+			}
 			select {
 			case <-ctx.Done():
-			case <-time.After(p.pause):
+			case <-time.After(pause):
 			}
 		}
 	}
@@ -1165,9 +1189,11 @@ func (e *scanEnv) startNode(t *testing.T, imageDir string) nodev1.NodeClient {
 		Socket: filepath.Join(userDir, "node.sock"), Ready: filepath.Join(userDir, "ready"),
 	}
 	if e.cgroup != "" {
+		helper := filepath.Join(e.work, "bbraft-node")
+		scanCopyFile(t, os.Getenv(scanNodeBinEnv), helper, 0o755)
 		cfg.HelperExe = filepath.Join(e.work, "helper.sh")
 		script := fmt.Sprintf("#!/bin/sh\n# The memory helper, moved into its own cgroup first.\necho $$ > %s || exit 97\nexec %s \"$@\"\n",
-			filepath.Join(e.cgroup, "helper", "cgroup.procs"), exe)
+			filepath.Join(e.cgroup, "helper", "cgroup.procs"), helper)
 		if err := os.WriteFile(cfg.HelperExe, []byte(script), 0o755); err != nil {
 			t.Fatal(err)
 		}

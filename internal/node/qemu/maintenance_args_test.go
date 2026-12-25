@@ -34,7 +34,7 @@ func TestMaintenanceArgs(t *testing.T) {
 			"file.filename=/proc/self/fd/5,file.cache.direct=off,file.cache.no-flush=off",
 		"-blockdev", "driver=qcow2,node-name=rootdisk,lazy-refcounts=off,backing=base,file.driver=file," +
 			"file.node-name=rootfile,file.filename=/proc/self/fd/6,file.cache.direct=off,file.cache.no-flush=off",
-		"-chardev", "file,id=serial0,path=/serial.log,append=on",
+		"-chardev", "null,id=serial0",
 		"-serial", "chardev:serial0",
 		"-qmp", "unix:/control/qmp.sock,server=on,wait=off",
 		"-display", "none",
@@ -101,7 +101,7 @@ func TestPlainMaintenanceArgs(t *testing.T) {
 		"-initrd", filepath.Join(cfg.ImageDir, "initrd"),
 		"-blockdev", "driver=qcow2,node-name=rootdisk,lazy-refcounts=off,file.driver=file,file.node-name=rootfile," +
 			"file.filename=" + cfg.DiskPath + ",file.cache.direct=off,file.cache.no-flush=off",
-		"-chardev", "file,id=serial0,path=" + cfg.SerialPath() + ",append=on",
+		"-chardev", "null,id=serial0",
 		"-serial", "chardev:serial0",
 		"-qmp", "unix:" + cfg.QMPPath() + ",server=on,wait=off",
 		"-display", "none",

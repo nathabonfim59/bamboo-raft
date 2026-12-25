@@ -53,9 +53,9 @@ const (
 	maxSSHHostKeyBytes = 64 << 10
 )
 
-// sshInstaller holds the state AddSSHKey needs besides the file operations:
-// a gate that serializes read-merge-rewrite cycles (so concurrent and
-// duplicate calls cannot lose each other's key) and the configured host
+// sshInstaller holds what AddSSHKey and RemoveSSHKeys need besides the file
+// operations: a gate that serializes read-merge-rewrite cycles (so concurrent
+// and duplicate calls cannot lose each other's key) and the configured host
 // public key path.
 type sshInstaller struct {
 	gate        sshGate
@@ -360,7 +360,7 @@ func (s *Service) writeAuthorizedKeys(ctx context.Context, content []byte) error
 		abortCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), uploadAbortTimeout)
 		defer cancel()
 		if err := up.abort(abortCtx); err != nil {
-			s.log.Warn("AddSSHKey abort cleanup failed", "err", err)
+			s.log.Warn("authorized_keys abort cleanup failed", "err", err)
 		}
 	}()
 	for chunk := range slices.Chunk(content, maxUploadChunk) {

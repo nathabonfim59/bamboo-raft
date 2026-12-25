@@ -8,8 +8,8 @@ import (
 )
 
 // jailerMaintArgs renders the supported maintenance argv for spec: the VM
-// form of jailerArgs without any -device, -netdev or -object, with -S and the
-// maintenance -name marker.
+// form of jailerArgs without any -device, -netdev or -object, with -S, the
+// maintenance -name marker and a console nobody reads.
 func jailerMaintArgs(spec LaunchSpec, qcow []bool) []string {
 	vm := jailerArgs(spec, qcow)
 	out := []string{"-S"}
@@ -23,6 +23,8 @@ func jailerMaintArgs(spec LaunchSpec, qcow []bool) []string {
 				continue
 			case "-name":
 				value = MaintenanceName(spec.SandboxID)
+			case "-chardev":
+				value = "null,id=serial0"
 			}
 			out = append(out, option, value)
 			continue
@@ -109,7 +111,9 @@ func TestValidateMaintenanceArgs(t *testing.T) {
 			"driver=qcow2,node-name=disk1,file.driver=file,file.node-name=file1,file.filename=/proc/self/fd/6,backing=stored/base"), reason: "backing"},
 		{name: "unsupported option", args: append(slices.Clone(base), "-monitor", "stdio"), reason: "unsupported QEMU argument"},
 		{name: "full VM argv", args: vm.Args, reason: "unsupported -name value"},
-		{name: "full VM argv with the marker and -S", args: append(jailerArgvReplace(jailerArgs(spec, []bool{false}), "-name", 0, MaintenanceName(jailerArgvID)), "-S"), reason: "is not allowed"},
+		{name: "full VM argv with the marker and -S", args: append(jailerArgvReplace(jailerArgvReplace(jailerArgs(spec, []bool{false}),
+			"-name", 0, MaintenanceName(jailerArgvID)), "-chardev", 0, "null,id=serial0"), "-S"), reason: "is not allowed"},
+		{name: "guest console socket", args: jailerArgvReplace(base, "-chardev", 0, "socket,id=serial0,path=/control/tty.sock,server=on,wait=off"), reason: "unsupported -chardev value"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -150,7 +154,9 @@ func TestVMSpecRefusesMaintenanceForms(t *testing.T) {
 	}{
 		{name: "VM form with -S", args: append(slices.Clone(vm.Args), "-S")},
 		{name: "maintenance argv", args: maint, reason: "unsupported -name value"},
-		{name: "maintenance argv with VM name", args: maintVMName, reason: "-device is missing"},
+		{name: "maintenance argv with VM name", args: maintVMName, reason: `unsupported -chardev value "null,id=serial0"`},
+		{name: "maintenance argv with VM name and console", args: jailerArgvReplace(maintVMName, "-chardev", 0,
+			"socket,id=serial0,path=/control/tty.sock,server=on,wait=off"), reason: "-device is missing"},
 		{name: "no netdev", args: jailerArgvRemove(vm.Args, "-netdev"), reason: "-netdev is missing"},
 		{name: "no virtio-blk", args: jailerArgvDrop(vm.Args, "-device", "virtio-blk-pci,drive=disk0,write-cache=on,werror=stop,rerror=stop"), reason: "virtio-blk-pci is missing"},
 	}

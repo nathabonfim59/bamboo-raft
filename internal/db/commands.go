@@ -149,6 +149,9 @@ type CommandRecord struct {
 	// even after the sandbox moved. "" only on records older than the column,
 	// none of which was captured.
 	NodeID string
+	// Private: it ran, at least in part, while only the sandbox's creator could
+	// use the sandbox. Nobody else reads it, or its output.
+	Private bool
 }
 
 // AllocateCommandParams is one detached start. Env is deliberately absent:
@@ -236,7 +239,8 @@ func (obs CommandObservation) Cleaned() CommandObservation {
 const commandRecordCols = `id, owner_id, sandbox_id, process_id, mode, command,
 	cwd, status, pid, exit_code, signal, started_at, finished_at, stdout_bytes,
 	stderr_bytes, output_truncated, log_path, err_log_path, created_at, updated_at,
-	captured, node_status, stored_stdout, stored_stderr, output_complete_at, node_id`
+	captured, node_status, stored_stdout, stored_stderr, output_complete_at, node_id,
+	private`
 
 // commandRecordColsQualified is [commandRecordCols] for reads that join the
 // sandbox row, where the column names would otherwise be ambiguous.
@@ -245,7 +249,7 @@ const commandRecordColsQualified = `r.id, r.owner_id, r.sandbox_id, r.process_id
 	r.started_at, r.finished_at, r.stdout_bytes, r.stderr_bytes,
 	r.output_truncated, r.log_path, r.err_log_path, r.created_at, r.updated_at,
 	r.captured, r.node_status, r.stored_stdout, r.stored_stderr, r.output_complete_at,
-	r.node_id`
+	r.node_id, r.private`
 
 func scanCommandRecord(row scanner) (CommandRecord, error) {
 	var (
@@ -260,7 +264,7 @@ func scanCommandRecord(row scanner) (CommandRecord, error) {
 		&rec.Signal, &rec.StartedAt, &rec.FinishedAt, &rec.StdoutBytes,
 		&rec.StderrBytes, &rec.OutputTruncated, &rec.LogPath, &rec.ErrLogPath,
 		&rec.CreatedAt, &rec.UpdatedAt, &rec.Captured, &nodeStatus,
-		&rec.StoredStdout, &rec.StoredStderr, &rec.OutputCompleteAt, &nodeID)
+		&rec.StoredStdout, &rec.StoredStderr, &rec.OutputCompleteAt, &nodeID, &rec.Private)
 	if err != nil {
 		return CommandRecord{}, err
 	}
@@ -412,11 +416,11 @@ func insertCommandTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, owner uuid.UUI
 	}
 	rec, err := scanCommandRecord(tx.QueryRow(ctx, `
 		INSERT INTO command_records (
-			id, owner_id, sandbox_id, process_id, mode, command, cwd, status, captured, node_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, 'starting', $8, $9)
+			id, owner_id, sandbox_id, process_id, mode, command, cwd, status, captured, node_id, private)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, 'starting', $8, $9, $10)
 		RETURNING `+commandRecordCols,
 		ids.New("cmd_", 12), owner, p.SandboxID, processID, string(p.Mode),
-		command, cwd, p.Captured, sbx.NodeID))
+		command, cwd, p.Captured, sbx.NodeID, sbx.recordsPrivate()))
 	if err != nil {
 		return CommandRecord{}, fmtError("insert command record", err)
 	}

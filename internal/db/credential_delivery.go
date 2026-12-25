@@ -25,7 +25,9 @@ package db
 // that uses the profile gets one sandbox.environment job with Credentials set
 // (the lifecycle role applies the pinned version again, with the profile as it
 // is then), unless it already has such a job queued. A running one does not
-// count: its plan may predate the change. The account's room for live
+// count: its plan may predate the change. A person's profile also reaches the
+// sandboxes they made in an organization from an environment of their own
+// (pinLoginsSQL); such a job is the organization's. The wallet's room for live
 // environment jobs ([MaxLiveEnvironmentJobs]) bounds the jobs; a sandbox left
 // out for lack of room gets the change at its next start. A stopped sandbox
 // whose variables were applied gets a higher environment revision, so that a
@@ -130,11 +132,11 @@ func ownNames(sets ...map[string]string) func(string) bool {
 }
 
 // credentialRedeliveryUses selects, for $1 (owner) and $2 (profile), the
-// sandboxes of the owner whose pinned version delivers from the profile.
+// sandboxes whose pinned version is the owner's and delivers from the profile.
 const credentialRedeliveryUses = `
 	FROM sandboxes s
-	JOIN environment_versions v ON v.id = s.environment_version_id AND v.owner_id = s.owner_id
-	WHERE s.owner_id = $1 AND s.deleted_at IS NULL AND NOT s.no_env
+	JOIN environment_versions v ON v.id = s.environment_version_id
+	WHERE v.owner_id = $1 AND s.deleted_at IS NULL AND NOT s.no_env AND ` + pinLoginsSQL + `
 	  AND (v.pass_agents_credentials AND NOT v.safe_for_third_parties
 	       OR v.proxy_ai_credentials AND v.safe_for_third_parties)
 	  AND (v.credential_profile_id = $2 OR (v.credential_profile_id IS NULL AND EXISTS (
@@ -168,7 +170,7 @@ func queueCredentialRedeliveryTx(ctx context.Context, tx pgx.Tx, owner, profile 
 	}
 	out.Stopped = int(tag.RowsAffected())
 
-	rows, err := tx.Query(ctx, `SELECT s.id, s.node_id, s.lifecycle_generation `+credentialRedeliveryUses+`
+	rows, err := tx.Query(ctx, `SELECT s.id, s.owner_id, s.node_id, s.lifecycle_generation `+credentialRedeliveryUses+`
 		AND s.state = ANY ($3::text[]) AND s.node_id IS NOT NULL ORDER BY s.id`,
 		owner, profile, statesToStrings(upgradeLiveStates))
 	if err != nil {
@@ -176,11 +178,12 @@ func queueCredentialRedeliveryTx(ctx context.Context, tx pgx.Tx, owner, profile 
 	}
 	type live struct {
 		id, node   string
+		wallet     uuid.UUID
 		generation int64
 	}
 	sandboxes, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (live, error) {
 		var l live
-		return l, row.Scan(&l.id, &l.node, &l.generation)
+		return l, row.Scan(&l.id, &l.wallet, &l.node, &l.generation)
 	})
 	if err != nil {
 		return out, fmtError("read sandboxes of a credential profile", err)
@@ -188,15 +191,16 @@ func queueCredentialRedeliveryTx(ctx context.Context, tx pgx.Tx, owner, profile 
 	if len(sandboxes) == 0 {
 		return out, nil
 	}
-	// The room of the account is read and used under the lock that upgrades
-	// take too (queueLiveTx).
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':environment-jobs:' || $1::text, 0))`,
-		owner.String()); err != nil {
-		return out, fmtError("lock environment jobs", err)
-	}
 	ids := make([]string, len(sandboxes))
+	wallets := make([]uuid.UUID, len(sandboxes))
 	for i, l := range sandboxes {
-		ids[i] = l.id
+		ids[i], wallets[i] = l.id, l.wallet
+	}
+	// The room of a wallet is read and used under the lock that upgrades take
+	// too (queueLiveTx).
+	room, err := environmentJobRoomTx(ctx, tx, wallets)
+	if err != nil {
+		return out, err
 	}
 	queuedRows, err := tx.Query(ctx, `
 		SELECT DISTINCT sandbox_id FROM jobs
@@ -209,28 +213,24 @@ func queueCredentialRedeliveryTx(ctx context.Context, tx pgx.Tx, owner, profile 
 	if err != nil {
 		return out, fmtError("read queued credential jobs", err)
 	}
-	var liveJobs int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM jobs
-		WHERE owner_id = $1 AND kind = $2 AND state IN ('queued', 'running')`, owner, JobEnvironment).Scan(&liveJobs); err != nil {
-		return out, fmtError("count live environment jobs", err)
-	}
-	room := max(MaxLiveEnvironmentJobs-liveJobs, 0)
-	var jobIDs, jobSandboxes, payloads []string
+	var jobIDs, jobOwners, jobSandboxes, payloads []string
 	for _, l := range sandboxes {
+		wallet := l.wallet.String()
 		switch {
 		case slices.Contains(queued, l.id):
 			out.Joined++
 			continue
-		case room == 0:
+		case room[wallet] == 0:
 			out.Skipped++
 			continue
 		}
-		room--
+		room[wallet]--
 		payload, err := marshalJobPayload(EnvironmentPayload{NodeID: l.node, Generation: l.generation, Credentials: true})
 		if err != nil {
 			return out, fmtError("encode job payload", err)
 		}
 		jobIDs = append(jobIDs, uuid.NewV7().String())
+		jobOwners = append(jobOwners, wallet)
 		jobSandboxes = append(jobSandboxes, l.id)
 		payloads = append(payloads, payload)
 	}
@@ -239,9 +239,9 @@ func queueCredentialRedeliveryTx(ctx context.Context, tx pgx.Tx, owner, profile 
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO jobs (id, kind, owner_id, sandbox_id, payload, max_attempts)
-		SELECT u.job::uuid, $1, $2, u.sandbox, u.payload::jsonb, 1
-		FROM unnest($3::text[], $4::text[], $5::text[]) AS u(job, sandbox, payload)`,
-		JobEnvironment, owner, jobIDs, jobSandboxes, payloads); err != nil {
+		SELECT u.job::uuid, $1, u.owner::uuid, u.sandbox, u.payload::jsonb, 1
+		FROM unnest($2::text[], $3::text[], $4::text[], $5::text[]) AS u(owner, job, sandbox, payload)`,
+		JobEnvironment, jobOwners, jobIDs, jobSandboxes, payloads); err != nil {
 		return out, fmtError("enqueue credential jobs", err)
 	}
 	if _, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, JobsChannel, string(JobEnvironment)); err != nil {

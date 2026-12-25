@@ -277,7 +277,7 @@ func TestLocalLoginFlappingIsRateLimited(t *testing.T) {
 				env.set()
 			}
 			vars, _ := env.load()
-			e.r.recheckLocal(vars)
+			e.r.recheckLocal(t.Context(), vars)
 		}
 
 		flip(true) // one hello

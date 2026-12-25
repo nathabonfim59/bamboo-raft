@@ -377,7 +377,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// Saved while the flag was on. Counted as an error; the URL is not
 			// in the answer or the log.
 			p.sink.Record(Usage{SandboxID: grant.SandboxID, Owner: grant.Owner, Profile: grant.Profile,
-				Credential: grant.Credential, Error: true, Time: p.now()})
+				ProfileOwner: grant.ProfileOwner, Credential: grant.Credential, Error: true, Time: p.now()})
 			refuse("private_not_allowed", refuseNeedsPrivate)
 			return
 		}
@@ -455,7 +455,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		transport = p.customT
 	}
 	usage := Usage{SandboxID: grant.SandboxID, Owner: grant.Owner, Profile: grant.Profile,
-		Credential: grant.Credential, Model: model}
+		ProfileOwner: grant.ProfileOwner, Credential: grant.Credential, Model: model}
 	res, err := transport.RoundTrip(out)
 	if err != nil {
 		usage.Error = true
@@ -674,12 +674,12 @@ func (p *Proxy) lookup(ctx context.Context, placeholder string, hash [sha256.Siz
 // A credential that is gone revokes its placeholders, so this read happens
 // only in that short window.
 func (p *Proxy) openSecrets(ctx context.Context, g db.AIPlaceholderGrant) (secretsResult, error) {
-	k := secretsKey{owner: g.Owner, profile: g.Profile}
+	k := secretsKey{owner: g.ProfileOwner, profile: g.Profile}
 	now := p.now()
 	if res, ok := p.secrets.get(k, now); ok && res.holds(g.Credential) {
 		return res, nil
 	}
-	cs, err := p.store.CredentialSecrets(ctx, g.Owner, g.Profile)
+	cs, err := p.store.CredentialSecrets(ctx, g.ProfileOwner, g.Profile)
 	if err != nil && !errors.Is(err, db.ErrNotFound) {
 		return secretsResult{}, err
 	}

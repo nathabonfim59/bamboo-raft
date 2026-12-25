@@ -7,10 +7,12 @@ package api
 // price and every dollar amount is 0.
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"time"
 
@@ -31,6 +33,9 @@ const (
 	aiUsageDaysParam     = "days"
 	aiUsageProfileParam  = "profile"
 	aiUsageDateFormatStr = "2006-01-02"
+	// aiUsageHiddenCredential is the credential of a usage line whose key the
+	// caller may not see: a teammate's own.
+	aiUsageHiddenCredential = "creator"
 )
 
 // Response types of the AI proxy routes. ai_proxy.info and sandbox.ai_usage are
@@ -53,6 +58,7 @@ type AIUsageStore interface {
 	SandboxAIState(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SandboxAIState, error)
 	SetSandboxAIBlocked(ctx context.Context, owner uuid.UUID, sandboxID string, blocked bool) error
 	CredentialProfileByRef(ctx context.Context, owner uuid.UUID, ref string) (db.CredentialProfileView, error)
+	PersonOrg(ctx context.Context, person, org uuid.UUID) (db.OrgMembership, error)
 }
 
 var _ AIUsageStore = (*db.Store)(nil)
@@ -333,8 +339,13 @@ func (h *AIUsageHandlers) getUsage(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
+	scope, apiErr := listScope(r, false)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
 	ctx := r.Context()
-	read := db.AIUsageRead{Since: since, Wallet: owner}
+	read := db.AIUsageRead{Since: since, Wallet: owner, Scope: scope}
 	out := AccountAIUsageResponse{Since: sinceText, Sandboxes: []SandboxAIUsageWire{}, Usage: []AIUsageRowWire{}}
 	if ref := r.URL.Query().Get(aiUsageProfileParam); ref != "" {
 		// A profile the caller does not manage is a profile that does not exist.
@@ -362,7 +373,9 @@ func (h *AIUsageHandlers) getUsage(w http.ResponseWriter, r *http.Request) {
 		ws := SandboxAIUsageWire{Blocked: s.Blocked, Usage: wireUsageLines(s.Lines), Totals: wireTotals(sumLines(s.Lines))}
 		if !s.Deleted {
 			ws.SandboxID = new(s.SandboxID)
-			ws.Name = new(s.Name)
+			if !s.Unnamed {
+				ws.Name = new(s.Name)
+			}
 		}
 		out.Sandboxes = append(out.Sandboxes, ws)
 		for _, l := range s.Lines {
@@ -387,8 +400,30 @@ func mergeUsageLine(lines []db.AIUsageLine, l db.AIUsageLine) []db.AIUsageLine {
 	return append(lines, l)
 }
 
+// seesAllKeys reports whether person is told which key paid for every request
+// of a sandbox of wallet: on their own account, or as the organization's owner
+// or admin. Anyone else is told about their own keys only.
+func (h *AIUsageHandlers) seesAllKeys(ctx context.Context, person, wallet uuid.UUID) (bool, error) {
+	if person == wallet {
+		return true, nil
+	}
+	membership, err := h.store.PersonOrg(ctx, person, wallet)
+	if errors.Is(err, db.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return membership.Role.Manages(), nil
+}
+
 func (h *AIUsageHandlers) getSandboxUsage(w http.ResponseWriter, r *http.Request) {
 	owner, apiErr := coreOwner(r)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	person, apiErr := corePerson(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
@@ -410,15 +445,30 @@ func (h *AIUsageHandlers) getSandboxUsage(w http.ResponseWriter, r *http.Request
 		h.fail(w, r, "read sandbox ai usage", err)
 		return
 	}
+	all, err := h.seesAllKeys(ctx, person, owner)
+	if err != nil {
+		h.fail(w, r, "read org membership", err)
+		return
+	}
+	seesKeyOf := func(payer uuid.UUID) bool { return all || payer == person }
 	var lines []db.AIUsageLine
 	for _, s := range sandboxes {
-		lines = append(lines, s.Lines...)
+		for _, l := range s.Lines {
+			if !seesKeyOf(l.Payer) {
+				l.Credential = aiUsageHiddenCredential
+			}
+			lines = mergeUsageLine(lines, l)
+		}
 	}
+	// A hidden credential changes where its line sorts.
+	slices.SortFunc(lines, func(a, b db.AIUsageLine) int {
+		return cmp.Or(a.Day.Compare(b.Day), cmp.Compare(a.Credential, b.Credential), cmp.Compare(a.Model, b.Model))
+	})
 	out := SandboxAIUsageResponse{
 		SandboxID: id, Blocked: state.Blocked, Proxied: state.Proxied, Since: sinceText,
 		Usage: wireUsageLines(lines), Totals: wireTotals(sumLines(lines)),
 	}
-	if state.Profile != uuid.Nil() {
+	if state.Profile != uuid.Nil() && seesKeyOf(state.ProfileOwner) {
 		out.CredentialProfileID = new(state.Profile.String())
 	}
 	apierr.Write(w, http.StatusOK, TypeSandboxAIUsage, out)

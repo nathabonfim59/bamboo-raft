@@ -87,6 +87,10 @@ type envHomeRequest struct {
 	// Known are paths that may have a symlink since an earlier call.
 	Known      [][]byte `json:"known,omitempty"`
 	ScrubPaths [][]byte `json:"scrubPaths,omitempty"`
+	// Wipe says that a wipe of the creator's logins follows the scrub, which
+	// then leaves the files on the wipe's own list to it: the scrub would
+	// follow a symlinked parent.
+	Wipe bool `json:"wipe,omitempty"`
 }
 
 // envHomeResult answers an envHomeRequest.
@@ -316,7 +320,7 @@ func (f *fileServer) scrubEnvironment(ctx context.Context, req envHomeRequest) (
 	if _, err := f.removeListedLinks(ctx, &res, req.StoreDir, nil); err != nil {
 		return res, err
 	}
-	if err := f.scrubCredentials(); err != nil {
+	if err := f.scrubCredentials(req.Wipe); err != nil {
 		return res, err
 	}
 	for _, p := range req.ScrubPaths {
@@ -353,13 +357,17 @@ func (f *fileServer) removeListedLinks(ctx context.Context, res *envHomeResult, 
 // scrubCredentials removes the credential files a tool may have left. Where a
 // parent is a symlink out of the home directory, nothing is removed. In every
 // case it then looks with the kernel's own path resolution, as a tool would,
-// and fails if such a file is there or may be: it would stay readable.
-func (f *fileServer) scrubCredentials() error {
-	keys, err := f.sshKeyPaths()
+// and fails if such a file is there or may be: it would stay readable. Before a
+// wipe only the SSH keys are its business (envHomeRequest.Wipe).
+func (f *fileServer) scrubCredentials(wipe bool) error {
+	paths, err := f.sshKeyPaths()
 	if err != nil {
 		return err
 	}
-	for _, p := range slices.Concat([]string{".git-credentials", ".config/gh/hosts.yml"}, keys) {
+	if !wipe {
+		paths = slices.Concat([]string{".git-credentials", ".config/gh/hosts.yml"}, paths)
+	}
+	for _, p := range paths {
 		if _, err := f.scrubPath(p); err != nil {
 			return err
 		}

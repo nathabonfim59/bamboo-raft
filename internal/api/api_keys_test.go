@@ -49,8 +49,12 @@ type apiKeyTestStore struct {
 	secrets      map[uuid.UUID]string
 	sandboxes    map[string]uuid.UUID
 	environments map[uuid.UUID]uuid.UUID
-	usage        map[uuid.UUID]db.APIKeyUsage
-	created      map[uuid.UUID][]db.CreatedSandbox
+	// access and orgs are the access lists of org environments and the orgs of
+	// a person.
+	access  map[uuid.UUID]db.ResourceAccess
+	orgs    map[uuid.UUID][]db.OrgMembership
+	usage   map[uuid.UUID]db.APIKeyUsage
+	created map[uuid.UUID][]db.CreatedSandbox
 	// err, when set, fails every call with an error that repeats its input.
 	err error
 }
@@ -68,6 +72,8 @@ func apiKeyTestNewStore() *apiKeyTestStore {
 	}
 	s.usage = map[uuid.UUID]db.APIKeyUsage{}
 	s.created = map[uuid.UUID][]db.CreatedSandbox{}
+	s.access = map[uuid.UUID]db.ResourceAccess{}
+	s.orgs = map[uuid.UUID][]db.OrgMembership{}
 	return s
 }
 
@@ -208,6 +214,14 @@ func (s *apiKeyTestStore) APIKeyCreated(_ context.Context, owner, id uuid.UUID) 
 	return s.created[id], nil
 }
 
+// APIKeyMeters measures nothing: this store has no sandboxes that ran.
+func (s *apiKeyTestStore) APIKeyMeters(context.Context, uuid.UUID, []uuid.UUID, time.Time, time.Time) (map[uuid.UUID]db.UsageMeter, error) {
+	if s.err != nil {
+		return nil, fmt.Errorf("store: %w", s.err)
+	}
+	return nil, nil
+}
+
 func (s *apiKeyTestStore) Sandbox(_ context.Context, owner uuid.UUID, id string) (db.Sandbox, error) {
 	if s.err != nil {
 		return db.Sandbox{}, fmt.Errorf("store: %w", s.err)
@@ -225,7 +239,14 @@ func (s *apiKeyTestStore) Environment(_ context.Context, owner, id uuid.UUID) (d
 	if got, ok := s.environments[id]; !ok || got != owner {
 		return db.Environment{}, db.ErrNotFound
 	}
-	return db.Environment{ID: id, OwnerID: owner}, nil
+	return db.Environment{ID: id, OwnerID: owner, Access: s.access[id]}, nil
+}
+
+func (s *apiKeyTestStore) PersonOrgs(_ context.Context, person uuid.UUID) ([]db.OrgMembership, error) {
+	if s.err != nil {
+		return nil, fmt.Errorf("store: %w", s.err)
+	}
+	return s.orgs[person], nil
 }
 
 // apiKeyTestAPI is the handlers on a mux, with the log they wrote.
@@ -345,6 +366,49 @@ func apiKeyTestIDs(keys []api.APIKey) []string {
 // apiKeyTestAdmin is a key of the account with every action.
 func apiKeyTestAdmin(s *apiKeyTestStore) db.APIKey {
 	return s.seed(coreCompatOwner, "admin", []string{"*"}, nil, nil, nil)
+}
+
+// TestAPIKeyScopeOrgEnvironment: a key may be limited to an environment of one
+// of the person's orgs that they may use, and to no other org's.
+func TestAPIKeyScopeOrgEnvironment(t *testing.T) {
+	person := uuid.MustParse(coreCompatOwner)
+	org := uuid.NewV7()
+	other := uuid.NewV7()
+	tests := []struct {
+		name   string
+		role   db.OrgRole // empty: not a member
+		access db.ResourceAccess
+		status int
+	}{
+		{"a member, open to every member", db.OrgMember, db.ResourceAccess{}, http.StatusCreated},
+		{"a listed member", db.OrgMember, db.ResourceAccess{Restricted: true, Members: []uuid.UUID{person}}, http.StatusCreated},
+		{"an unlisted member", db.OrgMember, db.ResourceAccess{Restricted: true, Members: []uuid.UUID{other}}, http.StatusNotFound},
+		{"an unlisted admin", db.OrgAdmin, db.ResourceAccess{Restricted: true}, http.StatusCreated},
+		{"not a member of the org", "", db.ResourceAccess{}, http.StatusNotFound},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := apiKeyTestNewStore()
+			env := uuid.NewV7()
+			store.environments[env] = org
+			store.access[env] = tt.access
+			// Another org of the person, listed first: the search goes on past it.
+			memberships := []db.OrgMembership{{Org: db.Org{ID: uuid.NewV7()}, Role: db.OrgOwner}}
+			if tt.role != "" {
+				memberships = append(memberships, db.OrgMembership{Org: db.Org{ID: org}, Role: tt.role})
+			}
+			store.orgs[person] = memberships
+			admin := apiKeyTestAdmin(store)
+			a := apiKeyTestNew(t, store)
+
+			identity := apiKeyTestIdentity(admin)
+			recorder := a.serve(http.MethodPost, api.PathAPIKeysScoped,
+				`{"preset":"ci","environmentIds":["`+env.String()+`"]}`, &identity)
+			if recorder.Code != tt.status {
+				t.Fatalf("status = %d, want %d: %s", recorder.Code, tt.status, recorder.Body)
+			}
+		})
+	}
 }
 
 func TestAPIKeyCreateReturnsSecretOnce(t *testing.T) {

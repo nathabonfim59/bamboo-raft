@@ -37,18 +37,24 @@ type VMNetwork interface {
 	// its own references; releasing the sandbox is Release, never descriptor
 	// closure.
 	//
-	// holdIngress is the value of this start: true leaves the sandbox's SSH
-	// ingress closed until OpenIngress, from the first ruleset that names the
-	// sandbox. An adopted allocation takes the value, durably, before Setup
-	// returns.
-	Setup(ctx context.Context, sandboxID string, holdIngress bool) (*nodenet.Lease, error)
+	// ingress is what this start decides: Held leaves the sandbox's SSH
+	// ingress shut until OpenIngress, and Closed (the VM's record, see
+	// SetSSHIngress) refuses it until SetIngressClosed opens it, from the
+	// first ruleset that names the sandbox. An adopted allocation takes Held,
+	// and Closed only to close, durably, before SetupIngress returns.
+	SetupIngress(ctx context.Context, sandboxID string, ingress nodenet.IngressState) (*nodenet.Lease, error)
 	// IngressHeld reports whether the sandbox's SSH ingress is held. Without
 	// an allocation it is false.
 	IngressHeld(sandboxID string) bool
 	// OpenIngress ends the hold: the ruleset first, then the durable record,
 	// and a failed record closes the ruleset again. A sandbox that is not held
-	// is success and changes nothing.
+	// is success and changes nothing. A closed ingress stays closed.
 	OpenIngress(ctx context.Context, sandboxID string) error
+	// SetIngressClosed closes the sandbox's SSH ingress (true) or opens it
+	// again, deleting the flows of the closed ingress first. Without an
+	// allocation it is success and changes nothing; after an error a close
+	// is still in force and an open is not.
+	SetIngressClosed(ctx context.Context, sandboxID string, closed bool) error
 	// Release removes the sandbox's rules, owned TAP and durable allocation.
 	// It is idempotent and retryable. The caller must have proven the
 	// sandbox's QEMU absent first: it must never run while a process may
@@ -107,7 +113,13 @@ func (m *Manager) networkLaunchLease(ctx context.Context, v *vm, holdIngress boo
 	if m.net == nil {
 		return nil, nil, nil
 	}
-	lease, err := m.net.Setup(ctx, v.id, holdIngress)
+	// Read after the barrier: a SetSSHIngress that wrote the record before
+	// this boot was claimed has finished, and a later one refuses the
+	// BOOTING VM, so this is the closed state the boot must have.
+	v.mu.Lock()
+	closed := v.meta.SSHIngressClosed
+	v.mu.Unlock()
+	lease, err := m.net.SetupIngress(ctx, v.id, nodenet.IngressState{Held: holdIngress, Closed: closed})
 	if err != nil {
 		// A failed Setup may still have retained a durable allocation
 		// (nodenet's uncertain commit); the boot's failure settlement releases
@@ -246,9 +258,42 @@ func (m *Manager) restoreNetwork(ctx context.Context) error {
 			keep[e.Name] = struct{}{}
 		}
 	}
+	if err := m.restoreClosedIngress(ctx); err != nil {
+		return fmt.Errorf("node: restore network rules: %w", err)
+	}
 	live := slices.Sorted(maps.Keys(keep))
 	if _, err := m.net.Reconcile(ctx, live); err != nil {
 		return fmt.Errorf("node: restore network rules: %w", err)
+	}
+	return nil
+}
+
+// restoreClosedIngress makes each allocation's closed SSH ingress agree with
+// its VM's record before restoreNetwork's Reconcile renders the rules a live
+// VM serves behind, so a restart fails closed. A SetSSHIngress close writes
+// vm.json first and an open writes it last, so a crash between the two leaves
+// the record closed and the allocation open: the allocation is closed again
+// here, and that ruleset is the first this process renders. A closed
+// allocation under a record that reads open (an open's record write that
+// failed after it committed) closes the record too: either copy closed means
+// closed, and only a later SetSSHIngress open opens both. A record that cannot
+// be read is left to recovery, which quarantines it.
+func (m *Manager) restoreClosedIngress(ctx context.Context) error {
+	for _, a := range m.net.Allocations() {
+		meta, err := m.store.ReadVM(a.SandboxID)
+		if err != nil {
+			continue
+		}
+		switch {
+		case meta.SSHIngressClosed && !a.IngressClosed:
+			if err := m.net.SetIngressClosed(ctx, a.SandboxID, true); err != nil {
+				return fmt.Errorf("close the SSH ingress of %s: %w", a.SandboxID, err)
+			}
+		case a.IngressClosed && !meta.SSHIngressClosed:
+			if err := m.store.CommitSSHIngressClosed(a.SandboxID, true); err != nil {
+				return fmt.Errorf("record the closed SSH ingress of %s: %w", a.SandboxID, err)
+			}
+		}
 	}
 	return nil
 }

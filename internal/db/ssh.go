@@ -41,6 +41,9 @@ type SetSSHAccessParams struct {
 	Generation int64
 	Endpoint   string
 	HostKey    string
+	// Key is the claim of the key that the node has just added
+	// ([Store.BeginSSHKey]). Nil is a write that added none.
+	Key *SSHKeyClaim
 }
 
 // ErrSSHAccessStale and ErrInvalidSSHAccess are returned unwrapped so callers
@@ -75,15 +78,32 @@ var (
 // same pair is a no-op: updated_at, version and lifecycle_generation stay
 // unchanged. A changed pair updates both values and updated_at only; it never
 // bumps version or lifecycle_generation and writes no event.
+//
+// With a Key, a person who lost the use of the sandbox while the key was on its
+// way answers [ErrSSHKeyRefused]: the pair is not written, and the job that
+// removes the key is queued.
 func (s *Store) SetSandboxSSHAccess(ctx context.Context, p SetSSHAccessParams) (Sandbox, error) {
 	if err := validateSSHAccess(p); err != nil {
 		return Sandbox{}, err
 	}
-	var out Sandbox
+	var (
+		out     Sandbox
+		refused bool
+	)
 	err := s.runTx(ctx, "set sandbox ssh access", func(ctx context.Context, tx pgx.Tx) error {
 		sbx, err := sandboxRowForUpdateTx(ctx, tx, p.Owner, p.SandboxID)
 		if err != nil {
 			return err
+		}
+		if p.Key != nil {
+			allowed, err := endSSHKeyTx(ctx, tx, sbx, *p.Key)
+			if err != nil {
+				return err
+			}
+			if !allowed {
+				refused = true
+				return nil // commits the job
+			}
 		}
 		if sbx.NodeID == nil || *sbx.NodeID != p.NodeID || sbx.LifecycleGeneration != p.Generation {
 			return ErrSSHAccessStale
@@ -117,6 +137,9 @@ func (s *Store) SetSandboxSSHAccess(ctx context.Context, p SetSSHAccessParams) (
 	})
 	if err != nil {
 		return Sandbox{}, err
+	}
+	if refused {
+		return Sandbox{}, ErrSSHKeyRefused
 	}
 	return out, nil
 }

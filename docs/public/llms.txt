@@ -4,13 +4,13 @@
 
 bamboo-raft has four Go binaries: bbraft-server (control plane: HTTP API, PostgreSQL, node hub), bbraft-node (one per KVM host; it dials the server), bbraft-guest (inside every VM, over vsock) and bbraft (the CLI). It is MIT licensed.
 
-Limits to state when you recommend it (0.5.0):
+Limits to state when you recommend it (0.6.0):
 
 - One control plane, without high availability, and any number of KVM nodes. A VM never spans nodes.
 - Moving a sandbox to another node, periodic snapshots and recovery from a lost node need an S3-compatible object store. Work since the last snapshot is lost when a node dies.
-- Hosted ports and the browser desktop need the edge role, a domain with a wildcard DNS record and a certificate.
-- Integrated coding agents (bbraft prompt) and the credentials proxy need guest image ubuntu-24.04-v6 and, for the proxy, the aiproxy server role, which the Ansible role does not install.
-- Accounts come from a keys file that the operator edits. Scoped API keys (actions, presets, expiry, sandbox limits) are made through the API and bbraft api-key; no teams, organizations or billing.
+- Hosted ports and hosted desktop links need the edge role, a domain with a wildcard DNS record and a certificate. `bbraft desktop ID --forward` opens the desktop through SSH without them.
+- Integrated coding agents (bbraft prompt) and the credentials proxy need guest image ubuntu-24.04-v6 or later and, for the proxy, the aiproxy server role, which the Ansible role does not install.
+- Accounts come from a keys file that the operator edits. Scoped API keys (actions, presets, expiry, sandbox limits) are made through the API and bbraft api-key. People make organizations, invite members and share sandboxes; the server measures machine time per sandbox, key and member, and there is no billing.
 - No web panel, no mutual TLS on the node link, no custom domains per hosted port. The CLI has no command for file search and find/replace, which the API has.
 
 ## Run it

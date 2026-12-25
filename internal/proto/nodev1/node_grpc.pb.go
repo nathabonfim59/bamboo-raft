@@ -58,8 +58,8 @@
 // stopped or booted from its disk anyway, and VM.memory_refused says why.
 //
 // Phase 7 rows (the inspector, SearchFiles, FindInFiles, ReplaceInFiles,
-// RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins; each RPC
-// below says which apply):
+// RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins,
+// SetSSHIngress; each RPC below says which apply):
 //   INVALID_ARGUMENT     a bad inspector path, glob or regular expression,
 //                        a bad fingerprint, a limit broken
 //   NOT_FOUND            an unknown or expired inspector (InspectError
@@ -68,11 +68,12 @@
 //   FAILED_PRECONDITION  InspectRead of an unchanged base image file
 //                        (BASE_IMAGE_FILE → 409 base_image_file) or through
 //                        a symlink (IS_SYMLINK → 409 is_symlink); OpenInspector
-//                        of a manifest whose image is not on this node
+//                        of a manifest whose image is not on this node;
+//                        SetSSHIngress of a BOOTING or STOPPING VM
 //   RESOURCE_EXHAUSTED   OpenInspector at InfoResponse.inspectors_max, or no
 //                        room for one more inspector
 //   UNIMPLEMENTED        the node lacks the capability (InfoResponse
-//                        inspector, file_search, logins) or the VM's guest
+//                        inspector, file_search, logins, ssh_ingress) or the VM's guest
 //                        agent is too old
 //
 // FAILED_PRECONDITION always means "the VM is not in a state that allows
@@ -157,6 +158,7 @@ const (
 	Node_FindInFiles_FullMethodName       = "/bbraft.node.v1.Node/FindInFiles"
 	Node_ReplaceInFiles_FullMethodName    = "/bbraft.node.v1.Node/ReplaceInFiles"
 	Node_RemoveSSHKeys_FullMethodName     = "/bbraft.node.v1.Node/RemoveSSHKeys"
+	Node_SetSSHIngress_FullMethodName     = "/bbraft.node.v1.Node/SetSSHIngress"
 )
 
 // NodeClient is the client API for Node service.
@@ -212,6 +214,10 @@ type NodeClient interface {
 	// running (file systems frozen for the copy). CreateVM with from_snapshot
 	// then starts a new VM with that disk. A STOPPED VM's kept disk can be
 	// saved too (Phase 1); any other state is FAILED_PRECONDITION.
+	//
+	// UNAVAILABLE for a READY VM while the node still waits for its guest to
+	// thaw after an earlier SaveSnapshot or SnapshotVM that failed: nothing was
+	// saved, the VM stays READY, and the caller retries later.
 	SaveSnapshot(ctx context.Context, in *SaveSnapshotRequest, opts ...grpc.CallOption) (*Snapshot, error)
 	// DeleteSnapshot is idempotent: an unknown snapshot_id is OK. VMs created
 	// from it keep working.
@@ -323,6 +329,11 @@ type NodeClient interface {
 	// server picks a new generation); INVALID_ARGUMENT for an empty chain_id or
 	// a bad key part. Idempotence is the server's: it never reuses a
 	// (chain_id, generation).
+	//
+	// UNAVAILABLE for a READY VM while the node still waits for its guest to
+	// thaw after an earlier SaveSnapshot or SnapshotVM that failed: nothing was
+	// written, the VM stays READY, and the caller retries later. A call with
+	// freeze false is not refused for this.
 	SnapshotVM(ctx context.Context, in *SnapshotVMRequest, opts ...grpc.CallOption) (*Generation, error)
 	// ResetVM power-cycles a READY or FAILED VM whose QEMU process is still
 	// running (hardware reset, the disk untouched) and returns once its guest
@@ -596,20 +607,61 @@ type NodeClient interface {
 	//   - the VM's env that the node keeps (CreateVMRequest.env,
 	//     StartVMRequest.env), until a later StartVM sets one again;
 	//   - under /home/user, each removed whole: .git-credentials,
-	//     .config/gh/hosts.yml, .netrc, .aws/credentials, the files
-	//     credentials.db, access_tokens.db and
+	//     .config/git/credentials, .config/gh/hosts.yml, .netrc,
+	//     .aws/credentials, the files credentials.db, access_tokens.db and
 	//     application_default_credentials.json and the directory
 	//     legacy_credentials of .config/gcloud;
-	//   - every [credential] and [credential "<url>"] section of .gitconfig
-	//     and .config/git/config, and every [url "<url>"] section there whose
-	//     <url> carries a password (scheme://user:password@host/..., an
-	//     insteadOf rewrite with credentials), the rest of each file kept;
+	//   - under /home/user, the logins of AI and dev tools in their default
+	//     places, each removed whole:
+	//       .codex: auth.json, .credentials.json and the directory secrets;
+	//       .claude: .credentials.json and the directory backups, which holds
+	//       copies of .claude.json;
+	//       .config/anthropic: the directory credentials;
+	//       .gemini: oauth_creds.json, gemini-credentials.json,
+	//       mcp-oauth-tokens.json, mcp-oauth-tokens-v2.json,
+	//       a2a-oauth-tokens.json and google_accounts.json;
+	//       .local/share/opencode: auth.json, mcp-auth.json, and opencode.db
+	//       and opencode-next.db, each with its -wal and -shm (the logins are
+	//       rows of these databases; the tool's sessions go with them);
+	//       .azure: msal_token_cache and service_principal_entries, each as
+	//       .json and .bin, accessTokens.json and azureProfile.json;
+	//       .pi/agent/auth.json and .prime/agent/auth.json;
+	//   - in .gitconfig, .config/git/config and the configuration of
+	//     repositories (below), the rest of each file kept byte for byte:
+	//     every [credential] and [credential "<url>"] section; every
+	//     [url "<url>"] section whose <url> carries a login (an insteadOf
+	//     rewrite with credentials); every http.extraHeader and
+	//     http.<url>.extraHeader that is an Authorization header; and, cut
+	//     out of the value, the login in remote.<name>.url,
+	//     remote.<name>.pushurl and submodule.<name>.url. The login of an
+	//     http or https URL is all its user information, because a token can
+	//     stand where the user name does; of another scheme it is only a
+	//     password (ssh://git@host/ stays);
 	//   - every line of .npmrc whose key is _authToken, _auth or _password,
 	//     alone or after a registry prefix (//registry.example/:_authToken=),
 	//     the other lines kept;
 	//   - every entry of the "auths" object of .docker/config.json, the rest
-	//     kept; a file that is not one JSON object is removed whole.
-	// A rewritten file keeps its mode and owner. Other files stay. If
+	//     kept; a file that is not one JSON object is removed whole;
+	//   - the members primaryApiKey and oauthAccount of the object in
+	//     .claude.json, the rest kept; a file that is not one JSON object is
+	//     removed whole.
+	// The configuration of a repository is its .git/config and
+	// .git/config.worktree, and those of its worktrees and submodules
+	// (.git/worktrees/<name>, .git/modules/<name>). It is always rewritten for
+	// every repository that is a direct child of /home/user, a bare one
+	// included, and for one made of /home/user itself. That covers every
+	// repository an environment declares: the server allows its directory one
+	// path element only (environments.ValidRepositoryDirectory). A child that
+	// is a symlink is not followed and stays. .gitmodules, a file of the work
+	// tree, is not rewritten. Repositories deeper than that are rewritten on a
+	// best-effort basis: a walk that follows no symlink, enters no other mount
+	// and is bounded looks for them, nearest first (so it can still reach what
+	// a symlinked child points to). A bound that ends it does not fail the call
+	// and is only in the guest's log; a configuration it finds and can't
+	// rewrite does fail it.
+	// A rewritten file keeps its mode and owner. Other files stay, so a login
+	// that a variable moved to another place (CODEX_HOME, CLAUDE_CONFIG_DIR,
+	// XDG_DATA_HOME, ...) and a key written into a tool's settings stay too. If
 	// something on the list exists and can't be removed or rewritten, the
 	// call fails, as for the scrub, and the ingress stays held. The server
 	// sends it in the first ApplyEnvironment of a start with hold_ingress, so
@@ -851,10 +903,40 @@ type NodeClient interface {
 	// READY VM (FAILED_PRECONDITION); the server removes keys of a stopped VM
 	// at its next start. INVALID_ARGUMENT: a fingerprint not in the form
 	// "SHA256:" and 43 characters of unpadded standard base64 (as ssh-keygen
-	// -l prints it), more than 1024 of them. An empty list changes nothing.
+	// -l prints it), more than 1024 of them, or a ~/.ssh or authorized_keys
+	// that is a symlink: keys are not removed through one, and nothing
+	// changes. An empty list changes nothing.
 	// NOT_FOUND unknown VM; UNIMPLEMENTED without InfoResponse.logins or a
 	// guest agent that predates it.
 	RemoveSSHKeys(ctx context.Context, in *RemoveSSHKeysRequest, opts ...grpc.CallOption) (*RemoveSSHKeysResponse, error)
+	// SetSSHIngress closes (open false) or opens again (open true) the VM's SSH
+	// ingress, the forward of SSHAccess's host and port to the VM's port 22,
+	// and returns the VM. The setting belongs to the VM on this node and is
+	// kept across StopVM, StartVM, ResetVM, SuspendVM and node restarts until
+	// a SetSSHIngress opens it (VM.ssh_ingress_closed). It is apart from the
+	// hold of a start (hold_ingress, VM.ingress_held): ApplyEnvironment with
+	// open_ingress ends the hold and leaves a closed ingress closed, and an
+	// open here does not end a hold. SSH from outside reaches the VM only when
+	// its ingress is neither held nor closed.
+	//
+	// While closed, a new connection to the forwarded port is refused (a TCP
+	// reset), and so is every packet of a connection made through it before,
+	// from either side: an SSH session that was open ends at the next packet
+	// it sends or receives. A connection that sends nothing while closed is
+	// refused when it next sends, after an open too: it never reaches the VM
+	// again. Every other way in (OpenPort, PublishPort, Exec, AddSSHKey) is
+	// unchanged.
+	//
+	// READY, STOPPED and FAILED VMs take the call; BOOTING and STOPPING are
+	// FAILED_PRECONDITION (the caller repeats once the boot or stop ended).
+	// NOT_FOUND for an unknown VM and one being deleted. Repeating a call is
+	// harmless and redoes its part. When the call returns OK the state is in
+	// force; after any other result take it as unknown and repeat. DeleteVM
+	// ends the setting with the VM: a later CreateVM of the same sandbox_id,
+	// on this node or another, starts open. A node without a network (tests)
+	// records and reports the state and has nothing to close.
+	// UNIMPLEMENTED without InfoResponse.ssh_ingress.
+	SetSSHIngress(ctx context.Context, in *SetSSHIngressRequest, opts ...grpc.CallOption) (*VM, error)
 }
 
 type nodeClient struct {
@@ -1402,6 +1484,16 @@ func (c *nodeClient) RemoveSSHKeys(ctx context.Context, in *RemoveSSHKeysRequest
 	return out, nil
 }
 
+func (c *nodeClient) SetSSHIngress(ctx context.Context, in *SetSSHIngressRequest, opts ...grpc.CallOption) (*VM, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VM)
+	err := c.cc.Invoke(ctx, Node_SetSSHIngress_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // NodeServer is the server API for Node service.
 // All implementations must embed UnimplementedNodeServer
 // for forward compatibility.
@@ -1455,6 +1547,10 @@ type NodeServer interface {
 	// running (file systems frozen for the copy). CreateVM with from_snapshot
 	// then starts a new VM with that disk. A STOPPED VM's kept disk can be
 	// saved too (Phase 1); any other state is FAILED_PRECONDITION.
+	//
+	// UNAVAILABLE for a READY VM while the node still waits for its guest to
+	// thaw after an earlier SaveSnapshot or SnapshotVM that failed: nothing was
+	// saved, the VM stays READY, and the caller retries later.
 	SaveSnapshot(context.Context, *SaveSnapshotRequest) (*Snapshot, error)
 	// DeleteSnapshot is idempotent: an unknown snapshot_id is OK. VMs created
 	// from it keep working.
@@ -1566,6 +1662,11 @@ type NodeServer interface {
 	// server picks a new generation); INVALID_ARGUMENT for an empty chain_id or
 	// a bad key part. Idempotence is the server's: it never reuses a
 	// (chain_id, generation).
+	//
+	// UNAVAILABLE for a READY VM while the node still waits for its guest to
+	// thaw after an earlier SaveSnapshot or SnapshotVM that failed: nothing was
+	// written, the VM stays READY, and the caller retries later. A call with
+	// freeze false is not refused for this.
 	SnapshotVM(context.Context, *SnapshotVMRequest) (*Generation, error)
 	// ResetVM power-cycles a READY or FAILED VM whose QEMU process is still
 	// running (hardware reset, the disk untouched) and returns once its guest
@@ -1839,20 +1940,61 @@ type NodeServer interface {
 	//   - the VM's env that the node keeps (CreateVMRequest.env,
 	//     StartVMRequest.env), until a later StartVM sets one again;
 	//   - under /home/user, each removed whole: .git-credentials,
-	//     .config/gh/hosts.yml, .netrc, .aws/credentials, the files
-	//     credentials.db, access_tokens.db and
+	//     .config/git/credentials, .config/gh/hosts.yml, .netrc,
+	//     .aws/credentials, the files credentials.db, access_tokens.db and
 	//     application_default_credentials.json and the directory
 	//     legacy_credentials of .config/gcloud;
-	//   - every [credential] and [credential "<url>"] section of .gitconfig
-	//     and .config/git/config, and every [url "<url>"] section there whose
-	//     <url> carries a password (scheme://user:password@host/..., an
-	//     insteadOf rewrite with credentials), the rest of each file kept;
+	//   - under /home/user, the logins of AI and dev tools in their default
+	//     places, each removed whole:
+	//       .codex: auth.json, .credentials.json and the directory secrets;
+	//       .claude: .credentials.json and the directory backups, which holds
+	//       copies of .claude.json;
+	//       .config/anthropic: the directory credentials;
+	//       .gemini: oauth_creds.json, gemini-credentials.json,
+	//       mcp-oauth-tokens.json, mcp-oauth-tokens-v2.json,
+	//       a2a-oauth-tokens.json and google_accounts.json;
+	//       .local/share/opencode: auth.json, mcp-auth.json, and opencode.db
+	//       and opencode-next.db, each with its -wal and -shm (the logins are
+	//       rows of these databases; the tool's sessions go with them);
+	//       .azure: msal_token_cache and service_principal_entries, each as
+	//       .json and .bin, accessTokens.json and azureProfile.json;
+	//       .pi/agent/auth.json and .prime/agent/auth.json;
+	//   - in .gitconfig, .config/git/config and the configuration of
+	//     repositories (below), the rest of each file kept byte for byte:
+	//     every [credential] and [credential "<url>"] section; every
+	//     [url "<url>"] section whose <url> carries a login (an insteadOf
+	//     rewrite with credentials); every http.extraHeader and
+	//     http.<url>.extraHeader that is an Authorization header; and, cut
+	//     out of the value, the login in remote.<name>.url,
+	//     remote.<name>.pushurl and submodule.<name>.url. The login of an
+	//     http or https URL is all its user information, because a token can
+	//     stand where the user name does; of another scheme it is only a
+	//     password (ssh://git@host/ stays);
 	//   - every line of .npmrc whose key is _authToken, _auth or _password,
 	//     alone or after a registry prefix (//registry.example/:_authToken=),
 	//     the other lines kept;
 	//   - every entry of the "auths" object of .docker/config.json, the rest
-	//     kept; a file that is not one JSON object is removed whole.
-	// A rewritten file keeps its mode and owner. Other files stay. If
+	//     kept; a file that is not one JSON object is removed whole;
+	//   - the members primaryApiKey and oauthAccount of the object in
+	//     .claude.json, the rest kept; a file that is not one JSON object is
+	//     removed whole.
+	// The configuration of a repository is its .git/config and
+	// .git/config.worktree, and those of its worktrees and submodules
+	// (.git/worktrees/<name>, .git/modules/<name>). It is always rewritten for
+	// every repository that is a direct child of /home/user, a bare one
+	// included, and for one made of /home/user itself. That covers every
+	// repository an environment declares: the server allows its directory one
+	// path element only (environments.ValidRepositoryDirectory). A child that
+	// is a symlink is not followed and stays. .gitmodules, a file of the work
+	// tree, is not rewritten. Repositories deeper than that are rewritten on a
+	// best-effort basis: a walk that follows no symlink, enters no other mount
+	// and is bounded looks for them, nearest first (so it can still reach what
+	// a symlinked child points to). A bound that ends it does not fail the call
+	// and is only in the guest's log; a configuration it finds and can't
+	// rewrite does fail it.
+	// A rewritten file keeps its mode and owner. Other files stay, so a login
+	// that a variable moved to another place (CODEX_HOME, CLAUDE_CONFIG_DIR,
+	// XDG_DATA_HOME, ...) and a key written into a tool's settings stay too. If
 	// something on the list exists and can't be removed or rewritten, the
 	// call fails, as for the scrub, and the ingress stays held. The server
 	// sends it in the first ApplyEnvironment of a start with hold_ingress, so
@@ -2094,10 +2236,40 @@ type NodeServer interface {
 	// READY VM (FAILED_PRECONDITION); the server removes keys of a stopped VM
 	// at its next start. INVALID_ARGUMENT: a fingerprint not in the form
 	// "SHA256:" and 43 characters of unpadded standard base64 (as ssh-keygen
-	// -l prints it), more than 1024 of them. An empty list changes nothing.
+	// -l prints it), more than 1024 of them, or a ~/.ssh or authorized_keys
+	// that is a symlink: keys are not removed through one, and nothing
+	// changes. An empty list changes nothing.
 	// NOT_FOUND unknown VM; UNIMPLEMENTED without InfoResponse.logins or a
 	// guest agent that predates it.
 	RemoveSSHKeys(context.Context, *RemoveSSHKeysRequest) (*RemoveSSHKeysResponse, error)
+	// SetSSHIngress closes (open false) or opens again (open true) the VM's SSH
+	// ingress, the forward of SSHAccess's host and port to the VM's port 22,
+	// and returns the VM. The setting belongs to the VM on this node and is
+	// kept across StopVM, StartVM, ResetVM, SuspendVM and node restarts until
+	// a SetSSHIngress opens it (VM.ssh_ingress_closed). It is apart from the
+	// hold of a start (hold_ingress, VM.ingress_held): ApplyEnvironment with
+	// open_ingress ends the hold and leaves a closed ingress closed, and an
+	// open here does not end a hold. SSH from outside reaches the VM only when
+	// its ingress is neither held nor closed.
+	//
+	// While closed, a new connection to the forwarded port is refused (a TCP
+	// reset), and so is every packet of a connection made through it before,
+	// from either side: an SSH session that was open ends at the next packet
+	// it sends or receives. A connection that sends nothing while closed is
+	// refused when it next sends, after an open too: it never reaches the VM
+	// again. Every other way in (OpenPort, PublishPort, Exec, AddSSHKey) is
+	// unchanged.
+	//
+	// READY, STOPPED and FAILED VMs take the call; BOOTING and STOPPING are
+	// FAILED_PRECONDITION (the caller repeats once the boot or stop ended).
+	// NOT_FOUND for an unknown VM and one being deleted. Repeating a call is
+	// harmless and redoes its part. When the call returns OK the state is in
+	// force; after any other result take it as unknown and repeat. DeleteVM
+	// ends the setting with the VM: a later CreateVM of the same sandbox_id,
+	// on this node or another, starts open. A node without a network (tests)
+	// records and reports the state and has nothing to close.
+	// UNIMPLEMENTED without InfoResponse.ssh_ingress.
+	SetSSHIngress(context.Context, *SetSSHIngressRequest) (*VM, error)
 	mustEmbedUnimplementedNodeServer()
 }
 
@@ -2251,6 +2423,9 @@ func (UnimplementedNodeServer) ReplaceInFiles(context.Context, *ReplaceInFilesRe
 }
 func (UnimplementedNodeServer) RemoveSSHKeys(context.Context, *RemoveSSHKeysRequest) (*RemoveSSHKeysResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method RemoveSSHKeys not implemented")
+}
+func (UnimplementedNodeServer) SetSSHIngress(context.Context, *SetSSHIngressRequest) (*VM, error) {
+	return nil, status.Error(codes.Unimplemented, "method SetSSHIngress not implemented")
 }
 func (UnimplementedNodeServer) mustEmbedUnimplementedNodeServer() {}
 func (UnimplementedNodeServer) testEmbeddedByValue()              {}
@@ -3058,6 +3233,24 @@ func _Node_RemoveSSHKeys_Handler(srv interface{}, ctx context.Context, dec func(
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Node_SetSSHIngress_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SetSSHIngressRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeServer).SetSSHIngress(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Node_SetSSHIngress_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeServer).SetSSHIngress(ctx, req.(*SetSSHIngressRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Node_ServiceDesc is the grpc.ServiceDesc for Node service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -3220,6 +3413,10 @@ var Node_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "RemoveSSHKeys",
 			Handler:    _Node_RemoveSSHKeys_Handler,
+		},
+		{
+			MethodName: "SetSSHIngress",
+			Handler:    _Node_SetSSHIngress_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

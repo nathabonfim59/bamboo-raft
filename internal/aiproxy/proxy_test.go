@@ -44,6 +44,9 @@ const (
 var (
 	aiproxyOwner   = uuid.NewV7()
 	aiproxyProfile = uuid.NewV7()
+	// aiproxyProfileOwner owns the profile: in an organization's sandbox it is
+	// not the sandbox's owner.
+	aiproxyProfileOwner = uuid.NewV7()
 )
 
 // aiproxyRealKey is the key of a credential in the fake store.
@@ -85,9 +88,12 @@ func (s *aiproxyFakeStore) AIPlaceholder(_ context.Context, ph string) (db.AIPla
 	return a.grant, a.err
 }
 
-func (s *aiproxyFakeStore) CredentialSecrets(_ context.Context, _, profile uuid.UUID) (db.CredentialSecrets, error) {
+func (s *aiproxyFakeStore) CredentialSecrets(_ context.Context, owner, profile uuid.UUID) (db.CredentialSecrets, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if owner != aiproxyProfileOwner {
+		return db.CredentialSecrets{}, db.ErrNotFound
+	}
 	cs := db.CredentialSecrets{Profile: profile, Keys: map[string]db.SecretValue{}, CustomAPIs: slices.Clone(s.apis)}
 	for k, v := range s.keys {
 		cs.Keys[k] = db.SecretValue(v)
@@ -228,7 +234,7 @@ func (h *aiproxyHarness) grant(sandbox, credential string) string {
 	ph := aiproxyPlaceholder(h.t, sandbox, credential)
 	h.store.update(func(s *aiproxyFakeStore) {
 		s.answers[ph] = aiproxyGrantAnswer{grant: db.AIPlaceholderGrant{SandboxID: sandbox, Owner: aiproxyOwner,
-			Profile: aiproxyProfile, Credential: credential}}
+			Profile: aiproxyProfile, ProfileOwner: aiproxyProfileOwner, Credential: credential}}
 		if !strings.HasPrefix(credential, credprofiles.CustomCredentialPrefix) {
 			s.keys[credential] = aiproxyRealKey(credential)
 		}
@@ -930,7 +936,7 @@ func TestProxyUsageThroughProxy(t *testing.T) {
 				recs := h.waitRecords(before + 1)
 				u := recs[len(recs)-1]
 				want := map[wire]string{wireMessages: "anthropic-api-key", wireChat: "openai-api-key", wireResponses: "openai-api-key"}[w]
-				if u.Error || u.SandboxID != aiproxySandbox || u.Owner != aiproxyOwner || u.Profile != aiproxyProfile || u.Credential != want {
+				if u.Error || u.SandboxID != aiproxySandbox || u.Owner != aiproxyOwner || u.Profile != aiproxyProfile || u.ProfileOwner != aiproxyProfileOwner || u.Credential != want {
 					t.Fatalf("usage %+v", u)
 				}
 				aiproxyCheckCounts(t, w, counts{model: u.Model, input: u.Input, output: u.Output, cacheRead: u.CacheRead, cacheWrite: u.CacheWrite})

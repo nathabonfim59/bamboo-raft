@@ -34,7 +34,7 @@ func TestJailKVMCheckFDs(t *testing.T) {
 		{Num: 5, Link: "/srv/kernel", ID: kernel, Mode: 0o100444},
 		{Num: 7, Link: "/dev/vhost-vsock", ID: jailKVMIdentity{Dev: 5, Ino: 12}, Mode: chr, Rdev: 10<<8 | 241},
 		{Num: 9, Link: "/data/vms/bx/disk.qcow2", ID: overlay, Mode: 0o100600},
-		// The intended serial chardev (the pinned console log) is allowed.
+		// The serial chardev of a QEMU an older node launched is allowed.
 		{Num: 10, Link: "/serial.log", ID: jailKVMIdentity{Dev: 9, Ino: 71}, Mode: 0o100600},
 		{Num: 12, Link: "socket:[777]", ID: jailKVMIdentity{Dev: 8, Ino: 777}, Mode: 0o140777},
 		{Num: 13, Link: "anon_inode:kvm-vm", ID: jailKVMIdentity{Dev: 14, Ino: 1}, Mode: 0o600},

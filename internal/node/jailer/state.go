@@ -105,6 +105,9 @@ func validRecordID(kind, id string) bool {
 	case KindTool:
 		hex, ok := strings.CutPrefix(id, ToolIDPrefix)
 		return ok && len(hex) == 32 && strings.Trim(hex, "0123456789abcdef") == ""
+	case KindInspector:
+		hex, ok := strings.CutPrefix(id, InspectorIDPrefix)
+		return ok && len(hex) == 32 && strings.Trim(hex, "0123456789abcdef") == ""
 	}
 	return false
 }
@@ -143,6 +146,18 @@ func (r Record) Validate() error {
 		}
 		if r.TargetIno != 0 || r.TargetDev != 0 || r.TargetRoot != "" || r.TargetPath != "" || r.TargetAccess != "" {
 			return errors.New("jailer: probe record names a target")
+		}
+	case KindInspector:
+		if r.SandboxID != InspectorID(r.Attempt) {
+			return errors.New("jailer: inspector record id is not its attempt's")
+		}
+		if r.ControlIno == 0 || r.LogIno == 0 {
+			return errors.New("jailer: inspector record has no control identity")
+		}
+		// The base is shared with every VM of its image: a record that named
+		// it as a target would let a reclaim change it.
+		if r.TargetIno != 0 || r.TargetDev != 0 || r.TargetRoot != "" || r.TargetPath != "" || r.TargetAccess != "" {
+			return errors.New("jailer: inspector record names a target")
 		}
 	case KindTool:
 		if r.SandboxID != ToolID(r.Attempt) {

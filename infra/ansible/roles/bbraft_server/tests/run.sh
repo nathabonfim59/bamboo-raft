@@ -125,6 +125,8 @@ echo "== render =="
 play "$here/render.yml"
 # Rebalancing is off by default (the flag is absent) and rendered when opted in.
 play "$here/render.yml" -e 'bbraft_server_lifecycle_rebalance=true'
+# The same for the signed URLs of snapshot downloads.
+play "$here/render.yml" -e 'bbraft_server_api_snapshot_download=true'
 
 echo "== rejected input =="
 expect_fail() {
@@ -237,6 +239,8 @@ expect_fail "negative disk pressure" \
     -e 'bbraft_server_disk_low_percent=-1'
 expect_fail "a non-boolean rebalance setting" \
     -e 'bbraft_server_lifecycle_rebalance=sometimes'
+expect_fail "a non-boolean snapshot download setting" \
+    -e 'bbraft_server_api_snapshot_download=sometimes'
 expect_fail "object store without a bucket" \
     -e 'bbraft_server_s3_enabled=true' \
     -e 'bbraft_server_s3_bucket='

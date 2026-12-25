@@ -55,8 +55,8 @@ func coreReservedEnvName(name string) bool {
 	}
 }
 
-// me serves GET /api/v1/me. Only the authenticated account id is available in
-// Phase 0.5; no login, email or plan is invented.
+// me serves GET /api/v1/me: the account id, and its name as login and
+// displayName. No email or plan is invented: the account has none.
 func (h *coreHandlers) me(w http.ResponseWriter, r *http.Request) {
 	owner, apiErr := coreOwner(r)
 	if apiErr != nil {
@@ -64,6 +64,15 @@ func (h *coreHandlers) me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := MeUser{ID: owner.String()}
+	// The account's name. As with the retention below, a failed read leaves the
+	// members out rather than fail the call.
+	if h.people != nil {
+		if person, err := h.people.Person(r.Context(), owner); err == nil {
+			user.Login, user.DisplayName = person.Name, person.Name
+		} else if r.Context().Err() == nil {
+			h.logger.WarnContext(r.Context(), "api: me could not read the account", "error", coreErrorName(err))
+		}
+	}
 	// The account's zero data retention. A failed read leaves the members out
 	// rather than fail the call (docs/api.md).
 	if policy, err := h.store.AccountRetention(r.Context(), owner); err == nil {
@@ -83,7 +92,7 @@ func (h *coreHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	values, apiErr := coreParseQuery(r)
+	values, apiErr := listQuery(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
@@ -106,12 +115,25 @@ func (h *coreHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 	if contradictory {
 		// Two required values for one key can never both match. This is a
 		// valid AND filter, so answer an empty page without touching SQL.
-		page := NewPageInfo(nil, query.Limit)
-		apierr.Write(w, http.StatusOK, TypeSandboxList, NewSandboxListResponse([]Sandbox{}, page))
+		response := NewSandboxListResponse([]Sandbox{}, NewPageInfo(nil, query.Limit))
+		// deletedCost is the wallet's, whatever the filters keep.
+		if err := h.includeCost(r.Context(), owner, query.Includes, nil, nil, &response); err != nil {
+			if apiErr := h.storeFailure(r.Context(), "list sandboxes cost", err); apiErr != nil {
+				apierr.WriteError(w, r, apiErr)
+			}
+			return
+		}
+		apierr.Write(w, http.StatusOK, TypeSandboxList, response)
+		return
+	}
+	scope, apiErr := listScope(r, false)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
 		return
 	}
 	dbQuery := db.SandboxListQuery{
 		Owner:      owner,
+		Scope:      scope,
 		States:     states,
 		Name:       query.Name,
 		NamePrefix: "",
@@ -155,6 +177,12 @@ func (h *coreHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if err := includeFields(r.Context(), h.store, owner, query.Includes, sandboxes, rows); err != nil {
+		if apiErr := h.storeFailure(r.Context(), "list sandboxes includes", err); apiErr != nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
+	}
 	var nextCursor *string
 	if next != nil {
 		if next.ID == "" || next.CreatedAt.IsZero() {
@@ -171,8 +199,14 @@ func (h *coreHandlers) listSandboxes(w http.ResponseWriter, r *http.Request) {
 		}.Encode()
 		nextCursor = &cursor
 	}
-	page := NewPageInfo(nextCursor, query.Limit)
-	apierr.Write(w, http.StatusOK, TypeSandboxList, NewSandboxListResponse(sandboxes, page))
+	response := NewSandboxListResponse(sandboxes, NewPageInfo(nextCursor, query.Limit))
+	if err := h.includeCost(r.Context(), owner, query.Includes, response.Sandboxes, rows, &response); err != nil {
+		if apiErr := h.storeFailure(r.Context(), "list sandboxes cost", err); apiErr != nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
+	}
+	apierr.Write(w, http.StatusOK, TypeSandboxList, response)
 }
 
 // queryFailure maps the accepted parser's error to the pinned invalid_query
@@ -243,6 +277,16 @@ func (h *coreHandlers) getSandbox(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, coreNotFound())
 		return
 	}
+	values, apiErr := coreParseQuery(r)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	includes, err := parseSandboxIncludes(values, false)
+	if err != nil {
+		apierr.WriteError(w, r, queryFailure(err))
+		return
+	}
 	row, err := h.store.Sandbox(r.Context(), owner, sandboxID)
 	if err != nil {
 		if apiErr := h.storeFailure(r.Context(), "get sandbox", err); apiErr != nil {
@@ -259,6 +303,12 @@ func (h *coreHandlers) getSandbox(w http.ResponseWriter, r *http.Request) {
 	views := []Sandbox{sandbox}
 	if err := labelEnvironments(r.Context(), h.store, owner, views, []db.Sandbox{row}); err != nil {
 		if apiErr := h.storeFailure(r.Context(), "get sandbox environment", err); apiErr != nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
+	}
+	if err := includeFields(r.Context(), h.store, owner, includes, views, []db.Sandbox{row}); err != nil {
+		if apiErr := h.storeFailure(r.Context(), "get sandbox includes", err); apiErr != nil {
 			apierr.WriteError(w, r, apiErr)
 		}
 		return
@@ -295,13 +345,27 @@ func (h *coreHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
+	createdBy, apiErr := corePerson(r)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	visibility, apiErr := coreCreateVisibility(r, input)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	input.idempotencyKey = walletIdempotencyKey(owner, createdBy, input.idempotencyKey)
+	input.environment.ID = requestEnvironment(r)
 	if input.count > 1 {
-		h.createBatchSandboxes(w, r, owner, input)
+		h.createBatchSandboxes(w, r, owner, input, createdBy, visibility)
 		return
 	}
 	sandboxID := coreNewSandboxID()
 	result, err := h.admission.Admit(r.Context(), AdmissionRequest{
 		Owner:            owner,
+		CreatedBy:        createdBy,
+		Visibility:       visibility,
 		SandboxID:        sandboxID,
 		MachineType:      input.machine.Name,
 		Resources:        input.resources(),
@@ -343,7 +407,7 @@ func (h *coreHandlers) createSandbox(w http.ResponseWriter, r *http.Request) {
 
 // createBatchSandboxes serves a create whose count is above one. The batch is
 // all-or-nothing: a placement or capacity refusal creates nothing.
-func (h *coreHandlers) createBatchSandboxes(w http.ResponseWriter, r *http.Request, owner uuid.UUID, input coreCreateInput) {
+func (h *coreHandlers) createBatchSandboxes(w http.ResponseWriter, r *http.Request, owner uuid.UUID, input coreCreateInput, createdBy uuid.UUID, visibility db.SandboxVisibility) {
 	if h.batch == nil {
 		if apiErr := h.storeFailure(r.Context(), "batch create admission", errors.New("batch admission is not configured")); apiErr != nil {
 			apierr.WriteError(w, r, apiErr)
@@ -354,6 +418,8 @@ func (h *coreHandlers) createBatchSandboxes(w http.ResponseWriter, r *http.Reque
 	for i := range requests {
 		requests[i] = AdmissionRequest{
 			Owner:            owner,
+			CreatedBy:        createdBy,
+			Visibility:       visibility,
 			SandboxID:        coreNewSandboxID(),
 			MachineType:      input.machine.Name,
 			Resources:        input.resources(),
@@ -464,6 +530,30 @@ func (h *coreHandlers) getDeletionOperation(w http.ResponseWriter, r *http.Reque
 	apierr.Write(w, http.StatusOK, TypeDeletionOperation, NewDeletionOperationResponse(deletionOperationFromRow(operation)))
 }
 
+// coreCreateVisibility applies the resolved wallet's default and refuses
+// shared visibility on a personal wallet.
+func coreCreateVisibility(r *http.Request, input coreCreateInput) (db.SandboxVisibility, *apierr.Error) {
+	wallet, resolved := requestWallet(r)
+	if input.walletNamed && !resolved {
+		// A direct handler without its route wrapper must never silently ignore
+		// the wallet the caller named.
+		return "", coreInternal()
+	}
+	if !resolved || wallet.Org == nil {
+		if input.visibility != nil && *input.visibility == db.VisibilityShared {
+			return "", apierr.New(http.StatusBadRequest, apierr.CodeNotOrgSandbox, "shared visibility requires an organization wallet")
+		}
+		return "", nil
+	}
+	if input.visibility != nil {
+		return *input.visibility, nil
+	}
+	if wallet.Org.NewSandboxesPrivate {
+		return db.VisibilityPrivate, nil
+	}
+	return db.VisibilityShared, nil
+}
+
 // coreCreateInput is the validated create request. It holds no raw body text
 // and no plaintext env outside the maps admission needs.
 type coreCreateInput struct {
@@ -484,6 +574,8 @@ type coreCreateInput struct {
 	hostedPorts    []HostedPortRequest
 	environment    db.EnvironmentChoice
 	setup          db.SetupInput
+	visibility     *db.SandboxVisibility
+	walletNamed    bool
 }
 
 // coreDefaultNameLayout is the pinned display-name form: "Sandbox" plus the
@@ -609,6 +701,11 @@ func (h *coreHandlers) parseCreateSandbox(r *http.Request) (coreCreateInput, *ap
 	if apiErr := coreValidateUnsupportedCreate(request); apiErr != nil {
 		return coreCreateInput{}, apiErr
 	}
+	var visibility *db.SandboxVisibility
+	if request.Visibility != nil {
+		value := db.SandboxVisibility(*request.Visibility)
+		visibility = &value
+	}
 	environment, apiErr := environmentChoice(request.Environment, request.NoEnv)
 	if apiErr != nil {
 		return coreCreateInput{}, apiErr
@@ -671,6 +768,8 @@ func (h *coreHandlers) parseCreateSandbox(r *http.Request) (coreCreateInput, *ap
 		hostedPorts:    request.HostedPorts,
 		environment:    environment,
 		setup:          setup,
+		visibility:     visibility,
+		walletNamed:    request.Org != nil || request.TeamID != nil,
 	}, nil
 }
 
@@ -881,17 +980,15 @@ func coreValidateEnv(env map[string]string) *apierr.Error {
 	return nil
 }
 
-// coreValidateUnsupportedCreate refuses every member of the v1 document whose
-// behavior this server does not provide.
+// coreValidateUnsupportedCreate validates the create members whose values are
+// not covered by the strict JSON shape checks.
 func coreValidateUnsupportedCreate(request CreateSandboxRequest) *apierr.Error {
 	if request.Visibility != nil {
-		return coreInvalidJSON("visibility is not supported in Phase 0.5")
-	}
-	if request.Org != nil {
-		return coreInvalidJSON("org is not supported in Phase 0.5")
-	}
-	if request.TeamID != nil {
-		return coreInvalidJSON("teamId is not supported in Phase 0.5")
+		switch db.SandboxVisibility(*request.Visibility) {
+		case db.VisibilityPrivate, db.VisibilityShared:
+		default:
+			return coreInvalidJSON("visibility must be private or shared")
+		}
 	}
 	return nil
 }

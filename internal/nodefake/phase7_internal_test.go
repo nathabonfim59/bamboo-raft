@@ -82,8 +82,9 @@ func TestWipeRewrites(t *testing.T) {
 			"[user]\n\tname = U\n[credentials]\n\tkept = 1\n[alias]\n\tst = status\n", true},
 		{"GitCase", dropCredentialSections, "[CREDENTIAL]\n\thelper = x\n", "", true},
 		{"GitNone", dropCredentialSections, "[core]\n\teditor = vi", "[core]\n\teditor = vi", true},
-		// An insteadOf rewrite to a URL with a password carries a login; the
-		// other url sections stay.
+		// An http or https URL with any user info (a token as the user name looks
+		// like a user name), or another scheme's URL with a password, carries a
+		// login; the other url sections stay.
 		{"GitURLs", dropCredentialSections,
 			"[url \"https://u:tok@git.example/\"]\n\tinsteadOf = https://git.example/\n" +
 				"[url \"git@git.example:\"]\n\tinsteadOf = https://git.example/\n" +
@@ -93,7 +94,6 @@ func TestWipeRewrites(t *testing.T) {
 				"[url \"https://h/a:b@c\"]\n\tinsteadOf = q\n" +
 				"[core]\n\teditor = vi\n",
 			"[url \"git@git.example:\"]\n\tinsteadOf = https://git.example/\n" +
-				"[url \"https://u@git.example/\"]\n\tpushInsteadOf = p\n" +
 				"[url \"https://h/a:b@c\"]\n\tinsteadOf = q\n" +
 				"[core]\n\teditor = vi\n", true},
 		{"Npm", dropNpmAuth,
@@ -110,6 +110,25 @@ func TestWipeRewrites(t *testing.T) {
 			out, ok := tc.rewrite([]byte(tc.in))
 			if ok != tc.ok || ok && string(out) != tc.want {
 				t.Errorf("rewrite(%q) = %q, %v; want %q, %v", tc.in, out, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// TestWipeGitLogins: the logins that are no section of their own, and http URLs
+// with a token alone.
+func TestWipeGitLogins(t *testing.T) {
+	const at = "planted-login@"
+	for _, tc := range []struct{ name, in, want string }{
+		{"URLToken", "[url \"https://" + at + "h/\"]\n\tinsteadOf = a\n[url \"ssh://git@h/\"]\n\tinsteadOf = b\n", "[url \"ssh://git@h/\"]\n\tinsteadOf = b\n"},
+		{"ExtraHeader", "[http \"https://h\"]\n\textraHeader = Authorization: Basic x\n\textraheader = X-Trace: 1\n", "[http \"https://h\"]\n\textraheader = X-Trace: 1\n"},
+		{"Remote", "[remote \"o\"]\n\turl = https://" + at + "h/r\n\tpushurl = ssh://git:" + at + "h/r\n\tfetch = x\n", "[remote \"o\"]\n\turl = https://h/r\n\tpushurl = ssh://git@h/r\n\tfetch = x\n"},
+		{"Submodule", "[submodule \"s\"]\n\turl=https://" + at + "h/s\n", "[submodule \"s\"]\n\turl=https://h/s\n"},
+		{"Elsewhere", "[core]\n\turl = https://" + at + "h/\n", "[core]\n\turl = https://" + at + "h/\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if out, ok := dropCredentialSections([]byte(tc.in)); !ok || string(out) != tc.want {
+				t.Errorf("rewrite(%q) = %q, %v; want %q", tc.in, out, ok, tc.want)
 			}
 		})
 	}
@@ -189,6 +208,29 @@ func TestLstatNoFollow(t *testing.T) {
 		if got := guestTrusted(rel); got != want {
 			t.Errorf("guestTrusted(%q) = %d, want %d", rel, got, want)
 		}
+	}
+}
+
+// TestDropClaudeLogin: the saved key and the account go, the rest stays, and a
+// file that is not one JSON object goes whole.
+func TestDropClaudeLogin(t *testing.T) {
+	for _, tc := range []struct {
+		name, in, want string
+		ok             bool
+	}{
+		{"both", `{"b":2,"primaryApiKey":"k","oauthAccount":{"x":1},"a":[1]}`, `{"a":[1],"b":2}`, true},
+		{"neither", `{ "b": {"primaryApiKey": 1} }`, `{ "b": {"primaryApiKey": 1} }`, true},
+		{"nothing else", `{"primaryApiKey":"k"}`, `{}`, true},
+		{"an array", `["k"]`, "", false},
+		{"null", `null`, "", false},
+		{"cut off", `{"primaryApiKey":"k"`, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := dropClaudeLogin([]byte(tc.in))
+			if ok != tc.ok || string(got) != tc.want {
+				t.Errorf("dropClaudeLogin = %q, %v; want %q, %v", got, ok, tc.want, tc.ok)
+			}
+		})
 	}
 }
 

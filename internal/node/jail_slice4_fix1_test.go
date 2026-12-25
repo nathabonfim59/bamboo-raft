@@ -136,7 +136,7 @@ func TestJailReclaimerRootBarriersRetry(t *testing.T) {
 	parent := jailShortDir(t)
 	data := filepath.Join(parent, "data")
 	probe := filepath.Join(data, ProbeDirName)
-	for failAt := 1; failAt <= 2; failAt++ {
+	for failAt := 1; failAt <= 3; failAt++ {
 		ops := &jailRootOps{failAt: failAt}
 		if rc, err := newJailReclaimer(t.Context(), data, jailImagesDir(t), ops.ops()); err == nil {
 			rc.Close()
@@ -149,8 +149,8 @@ func TestJailReclaimerRootBarriersRetry(t *testing.T) {
 			t.Fatalf("retry after barrier %d: %v", failAt, err)
 		}
 		rc.Close()
-		if got := ops.reset(0); !slices.Equal(got, []string{parent, data}) {
-			t.Fatalf("retry barriers %v, want the data parent and the probe parent", got)
+		if got := ops.reset(0); !slices.Equal(got, []string{parent, data, data}) {
+			t.Fatalf("retry barriers %v, want the data parent, then the parent of probe and inspector", got)
 		}
 		after := jailTree(t, parent)
 		for p, v := range before {

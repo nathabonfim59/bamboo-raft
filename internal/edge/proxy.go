@@ -51,16 +51,21 @@ func (t dialTarget) poolHost() string {
 // dialTargetKey carries the request's [dialTarget] in its context.
 type dialTargetKey struct{}
 
+// routeKey is the key of host's route in the route cache: its port, or the
+// key of its view.
+func (h hostTarget) routeKey() int {
+	switch h.kind {
+	case kindDesktop:
+		return desktopRouteKey
+	case kindBrowser:
+		return browserRouteKey
+	}
+	return h.port
+}
+
 // serveRoute serves one request for a hosted port or a desktop.
 func (s *Server) serveRoute(w http.ResponseWriter, r *http.Request, host hostTarget) {
-	key := host.port
-	switch host.kind {
-	case kindDesktop:
-		key = desktopRouteKey
-	case kindBrowser:
-		key = browserRouteKey
-	}
-	route, err := s.cache.get(r.Context(), host.subdomain, key)
+	route, err := s.cache.get(r.Context(), host.subdomain, host.routeKey())
 	switch {
 	case errors.Is(err, db.ErrNotFound):
 		writePage(w, http.StatusNotFound, pageNotFound)
@@ -77,13 +82,22 @@ func (s *Server) serveRoute(w http.ResponseWriter, r *http.Request, host hostTar
 		return
 	}
 	// The gate comes first: only someone with access learns the state.
+	var (
+		admitted bool
+		watch    watchSpec
+	)
 	if host.kind == kindPort {
-		if !s.admit(w, r, host.subdomain, route) {
-			return
-		}
-	} else if !s.admitView(w, r, host, route) {
+		admitted, watch = s.admit(w, r, host, route)
+	} else {
+		admitted, watch = s.admitView(w, r, host, route)
+	}
+	if !admitted {
 		return
 	}
+	// From here the request ends once what admitted it would not any more.
+	ctx, leave := s.watches.join(r.Context(), watch)
+	defer leave()
+	r = r.WithContext(ctx)
 	// The streamer exists on the desktop host only; the browser-only view has
 	// none, so its stream paths are not found (404, as on any absent path)
 	// rather than forbidden, and only after the gate, so only someone with

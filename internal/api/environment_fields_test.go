@@ -43,43 +43,44 @@ var envFieldsFailures = []struct {
 	{"merged variables", fmt.Errorf("admit: %w", &environments.ValidationError{Field: "env", Variable: "BIG_ONE", Rule: "too large"}), apierr.CodeInvalidEnv, "variable BIG_ONE: too large"},
 }
 
-// envFieldsServe runs one start request and returns its answer and the choice
-// the admission got, with whether it was reached.
-type envFieldsServe func(t *testing.T, body string, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice)
+// envFieldsServe runs one start request, with the environment the access step
+// resolved for it (the zero id: none), and returns its answer and the choice the
+// admission got, nil when it was not reached.
+type envFieldsServe func(t *testing.T, body string, resolved uuid.UUID, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice)
 
 // envFieldsStarts are the three v1 requests that start a sandbox.
 func envFieldsStarts() map[string]envFieldsServe {
 	return map[string]envFieldsServe{
-		"create": func(t *testing.T, body string, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice) {
+		"create": func(t *testing.T, body string, resolved uuid.UUID, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice) {
 			admission := &coreFakeAdmission{err: refuse}
 			if refuse == nil {
 				admission.result = AdmissionResult{Sandbox: db.Sandbox{ID: "bx_23456789", OwnerID: coreTestOwner, State: db.StateProvisioning, MachineType: "default"}}
 			}
 			request := coreTestRequest(http.MethodPost, PathSandboxes, strings.NewReader(body), coreTestOwner)
 			request.Header.Set("Content-Type", "application/json")
-			recorder := coreServe(coreTestHandlers(t, &coreFakeStore{}, admission).CreateSandbox, request)
+			recorder := coreServe(coreTestHandlers(t, &coreFakeStore{}, admission).CreateSandbox, withEnvironment(request, resolved))
 			if len(admission.calls) == 0 {
 				return recorder, nil
 			}
 			return recorder, new(admission.calls[0].Environment)
 		},
-		"resume": func(t *testing.T, body string, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice) {
+		"resume": func(t *testing.T, body string, resolved uuid.UUID, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice) {
 			row := lifecycleSandbox(coreTestOwner)
 			store := &lifecycleFakeStore{sandbox: func(context.Context, uuid.UUID, string) (db.Sandbox, error) { return row, nil }}
 			started := row
 			started.State = db.StateProvisioning
 			admission := &lifecycleFakeResume{err: refuse, result: ResumeResult{Sandbox: started}}
 			request := lifecycleSetPath(coreTestRequest(http.MethodPost, PathSandboxResume, strings.NewReader(body), coreTestOwner), row.ID, "")
-			recorder := coreServe(lifecycleTestHandlers(t, store, admission).ResumeSandbox, request)
+			recorder := coreServe(lifecycleTestHandlers(t, store, admission).ResumeSandbox, withEnvironment(request, resolved))
 			if len(admission.calls) == 0 {
 				return recorder, nil
 			}
 			return recorder, new(admission.calls[0].Environment)
 		},
-		"fork": func(t *testing.T, body string, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice) {
+		"fork": func(t *testing.T, body string, resolved uuid.UUID, refuse error) (*httptest.ResponseRecorder, *db.EnvironmentChoice) {
 			source := forkReadySource(coreTestOwner)
 			admission := &forkFakeAdmission{err: refuse}
-			recorder := coreServe(forkTestHandler(t, &forkFakeStore{row: source}, admission, true), forkRequestBody(source.ID, body))
+			recorder := coreServe(forkTestHandler(t, &forkFakeStore{row: source}, admission, true), withEnvironment(forkRequestBody(source.ID, body), resolved))
 			if len(admission.calls) == 0 {
 				return recorder, nil
 			}
@@ -89,13 +90,21 @@ func envFieldsStarts() map[string]envFieldsServe {
 }
 
 // TestEnvironmentChoiceReachesTheAdmission: each request that starts a sandbox
-// hands environment and noEnv on as they were sent; the admission resolves them.
+// hands environment and noEnv on as they were sent, with the environment the
+// access step resolved.
 func TestEnvironmentChoiceReachesTheAdmission(t *testing.T) {
 	validator := compat.Load(t)
 	for operation, serve := range envFieldsStarts() {
+		t.Run(operation+"/resolved", func(t *testing.T) {
+			want := db.EnvironmentChoice{ID: uuid.NewV7(), Name: "staging"}
+			recorder, got := serve(t, `{"environment":"staging"}`, want.ID, nil)
+			if recorder.Code != http.StatusAccepted || got == nil || *got != want {
+				t.Fatalf("status %d, choice %+v, want 202 and %+v", recorder.Code, got, want)
+			}
+		})
 		for _, tc := range envFieldsChoices {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
-				recorder, got := serve(t, tc.body, nil)
+				recorder, got := serve(t, tc.body, uuid.Nil(), nil)
 				if recorder.Code != http.StatusAccepted || got == nil || *got != tc.want {
 					t.Fatalf("status %d, choice %+v, want 202 and %+v", recorder.Code, got, tc.want)
 				}
@@ -114,7 +123,7 @@ func TestEnvironmentRefusals(t *testing.T) {
 	for operation, serve := range envFieldsStarts() {
 		for _, tc := range envFieldsFailures {
 			t.Run(operation+"/"+tc.name, func(t *testing.T) {
-				recorder, _ := serve(t, `{"env":{"PLANTED":"planted-value"}}`, tc.err)
+				recorder, _ := serve(t, `{"env":{"PLANTED":"planted-value"}}`, uuid.Nil(), tc.err)
 				body := coreAssertError(t, recorder, http.StatusBadRequest, tc.code)
 				if !strings.Contains(body.Message, tc.text) || strings.Contains(recorder.Body.String(), "planted-value") {
 					t.Fatalf("message = %q, want it to say %q and no value", body.Message, tc.text)

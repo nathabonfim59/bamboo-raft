@@ -9,7 +9,9 @@
 //	vms/<sandbox-id>/       one directory per VM, mode 0700
 //	  vm.json               durable manifest, mode 0600 (contains the VM env)
 //	  disk.qcow2            private qcow2 overlay over the verified image
-//	  qmp.sock, serial.log  created by QEMU itself
+//	  qmp.sock, tty.sock    created by QEMU itself (jailed: in control/)
+//	  serial.log(.1)        the bounded console log, written by the node
+//	                        (jailed: console.log(.1); consolelog.go)
 //	  phase2.json           Phase 2 snapshot state, mode 0600 (phase2state.go)
 //	  last-manifest         local copy of the last snapshot manifest, mode 0600
 //	snapshots/staging/<sha256(id)>/    incomplete private copies; cleaned on restart

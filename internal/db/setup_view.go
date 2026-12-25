@@ -156,7 +156,7 @@ func (s *Store) SandboxSetupView(ctx context.Context, owner uuid.UUID, sandboxID
 	for i, x := range read {
 		repoIDs[i] = x.view.RepositoryID
 	}
-	known, err := s.RepositoriesPresent(ctx, owner, repoIDs)
+	known, err := s.SandboxRepositories(ctx, owner, sandboxID, repoIDs)
 	if err != nil {
 		return SetupView{}, err
 	}

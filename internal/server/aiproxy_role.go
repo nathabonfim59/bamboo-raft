@@ -100,12 +100,13 @@ func runAIProxy(ctx context.Context, cfg *config.Config, logger *slog.Logger, op
 // aiUsageSink hands the proxy's per-request usage to the usage buffer.
 type aiUsageSink struct{ buffer *aiusage.Buffer }
 
-// Record implements [aiproxy.Sink]. The proxy's owner is the placeholder's
-// account; it is also the wallet until wallets exist.
+// Record implements [aiproxy.Sink]. Who pays is whose keys were used: in an
+// organization's sandbox that can be the person who made it.
 func (s aiUsageSink) Record(u aiproxy.Usage) {
 	s.buffer.Record(aiusage.Usage{
 		SandboxID:        u.SandboxID,
 		Owner:            u.Owner,
+		WalletOwner:      u.ProfileOwner,
 		Profile:          u.Profile,
 		Credential:       u.Credential,
 		Model:            u.Model,

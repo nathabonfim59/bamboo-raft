@@ -610,7 +610,7 @@ func TestStartProbeFixedArgvAndRetention(t *testing.T) {
 		"-nodefaults", "-no-user-config", "-no-reboot",
 		"-m", "128M",
 		"-smp", "1",
-		"-chardev", "file,id=serial0,path=/serial.log,append=on",
+		"-chardev", "null,id=serial0",
 		"-serial", "chardev:serial0",
 		"-qmp", "unix:/control/qmp.sock,server=on,wait=off",
 		"-display", "none",

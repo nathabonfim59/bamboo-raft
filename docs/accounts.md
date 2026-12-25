@@ -1,8 +1,8 @@
 # Accounts and API keys
 
 How people get access to a bamboo-raft install today, and what that access
-does and does not allow. This is the current model, kept simple on purpose:
-there is no sign-up, no admin API and no roles yet.
+does and does not allow. There is no sign-up: accounts come from the server's
+keys file or from an [install admin](#install-admins).
 
 ## The model
 
@@ -59,6 +59,60 @@ account the first time it sees it. Renaming `alice` to `alice2` in the list
 creates a new, empty account; the old one keeps its sandboxes and
 snapshots, which are then unreachable until a key with the old name returns.
 
+## Install admins
+
+An install admin is an account that may create and suspend accounts through the
+API. Name them in `-auth.admin-accounts`
+(`BBRAFT_AUTH_ADMIN_ACCOUNTS`), a comma list of account names that is empty by
+default; [the server](server.md#install-admins) makes the database agree with it
+at every start. The name must be an account that exists, such as the `owner` of
+a key in the keys file.
+
+| Operation | What it does |
+|---|---|
+| `POST /api/bbraft/admin/accounts` `{name}` | makes an account and its first key, shown once |
+| `GET /api/bbraft/admin/accounts` | lists accounts and organizations |
+| `POST /api/bbraft/admin/accounts/{account}/suspend` | suspends an account or an organization |
+| `POST /api/bbraft/admin/accounts/{account}/unsuspend` | lifts the suspension |
+
+They need an install admin's key with `account.admin` that is limited to no
+sandbox or environment; anything else is `403`, and an organization key is
+always refused. `{account}` is an account id, a `team_` id or an account name.
+An account name is unique (`409 name_taken`) and follows the rules of an
+organization's name.
+
+**Suspension.** Every later request of a suspended account's keys is
+`403 org_suspended`, as is every request that names a suspended organization
+(except a member [leaving it](orgs.md#members-and-invites)), and open streams
+end within 15 seconds. Guest calls from its sandboxes are
+refused too. Nothing is deleted and running sandboxes keep running until they
+stop on their own.
+
+What it closes on the sandboxes that keep running:
+
+- **Hosted ports** stop answering.
+- **Raw ports** are taken back from the nodes, and published again when the
+  suspension is lifted, possibly on another public port. A job does both, and it
+  is repeated while a node does not answer.
+- **A suspended person's SSH keys** are removed from the sandboxes of
+  organizations ([SSH keys follow access](orgs.md#ssh-keys-follow-access)).
+  Lifting the suspension does not put them back.
+- **SSH into the account's own sandboxes is closed**, and so is SSH into
+  those of a suspended organization, whoever made them. The sessions that are
+  open end at their next packet, and a new login is refused. The node keeps
+  SSH closed over stops, starts and its own restarts. A sandbox that starts
+  while its account is suspended, on its node or on another, has SSH closed
+  before anyone can log in. Lifting the suspension opens it again: at once on
+  the running sandboxes, and at the next start on the stopped ones. A
+  suspended member of an organization does not close SSH into the
+  organization's sandboxes; their own keys leave them, as above.
+  On a node that cannot close SSH (one that is older than this), SSH stays
+  open, and the server logs a warning that names the sandbox and the node.
+  Stop the sandboxes to close it there.
+
+An install admin cannot be suspended: take them out of the
+list first.
+
 ## Revoke a key
 
 Remove its entry from `bbraft_server_api_keys` and run the role again. After
@@ -85,14 +139,11 @@ and a key reaches it only through the owning account's API.
 
 ## Limitations of the current model
 
-- **One role.** There is no admin, read-only or operator account in the API.
-  Every key can do everything for its account and nothing for any other.
-- **No scoped keys.** A key cannot be limited to some sandboxes, some
-  operations or a time window. Treat each key as full access to its account.
-- **No teams or shared ownership.** Two people cannot both manage the same
-  sandbox or see each other's lists. To work on one machine together, they
-  share one account (one owner name, a key each); then both see and control
-  everything in it.
+- **One install role.** Apart from the [install admins](#install-admins), no
+  account can act for another. A key of the keys file can do everything for its
+  account; [scoped keys](api-keys.md) limit what a key can do.
+- **Teams are [organizations](orgs.md).** Without one, two people cannot both
+  manage the same sandbox or see each other's lists.
 - **No shared snapshot library.** Snapshots and saved names are private to
   their account. The one way across accounts is a share code: the owner runs
   `bbraft snapshot share NAME` and gives the printed `bsh_...` code to
@@ -102,10 +153,10 @@ and a key reaches it only through the owning account's API.
 - **No quotas.** Accounts are not limited per person: any account can use
   all free capacity on the nodes. Keep the number of people within what the
   nodes can hold, and use auto-stop.
-- **No self-service.** People cannot create, list or rotate their own keys;
-  every change goes through the admin and a server restart.
-- **No per-person admin view.** The API offers no way to list accounts or
-  look into another account. The admin sees the server's own data instead.
+- **Keys of the keys file** change through the admin and a server restart;
+  keys made through the API are [self-service](api-keys.md).
+- **No per-person admin view.** An install admin can list accounts, not look
+  into one.
 
 ## What the admin can see
 

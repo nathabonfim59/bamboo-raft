@@ -28,6 +28,7 @@ import (
 )
 
 // GuestPort is the fixed AF_VSOCK port bbraft-guest listens on (A1 direction).
+// The port after it is reserved too: RingFillPort.
 const GuestPort = 10789
 
 // VMProcess is the part of a running QEMU process the manager owns. It is

@@ -105,6 +105,8 @@ func schedulerRequest(request api.AdmissionRequest) scheduler.AdmitRequest {
 	return scheduler.AdmitRequest{
 		ID:               request.SandboxID,
 		Owner:            request.Owner,
+		CreatedBy:        request.CreatedBy,
+		Visibility:       request.Visibility,
 		MachineType:      request.MachineType,
 		Name:             request.Name,
 		Labels:           request.Labels,
@@ -191,6 +193,9 @@ type nodeInventoryStore interface {
 type inventoryWriter struct {
 	store nodeInventoryStore
 	now   func() time.Time
+	// kernel logs each node's host kernel at connect and the growth of its
+	// ring fills (node_kernel.go). nil logs nothing.
+	kernel *nodeKernelLog
 }
 
 // WriteNode stores one observation. A live node with fresh info refreshes its
@@ -206,6 +211,7 @@ func (w inventoryWriter) WriteNode(ctx context.Context, state nodegateway.NodeSt
 		if state.Info.GetNodeId() != state.NodeID {
 			return errors.New("server: node info identifies a different node")
 		}
+		w.kernel.observe(state)
 		if err := w.store.UpsertNodeInfo(ctx, db.NodeInfo{
 			ID:           state.NodeID,
 			CPUModel:     state.Info.GetCpuModel(),
@@ -240,6 +246,9 @@ func (w inventoryWriter) WriteNode(ctx context.Context, state nodegateway.NodeSt
 		}
 		return nil
 	}
+	if !state.Connected {
+		w.kernel.forget(state.NodeID, state.ConnectedAt)
+	}
 	err := w.store.TouchNodeSeen(ctx, state.NodeID, time.Unix(0, 0).UTC())
 	if errors.Is(err, db.ErrNotFound) {
 		return nil // never registered: nothing to mark stale
@@ -265,10 +274,12 @@ func nodeFeatures(info *nodev1.InfoResponse) []string {
 		{db.FeatureErase, info.GetErase()},
 		{db.FeatureGuestCalls, info.GetGuestCalls()},
 		{db.FeatureHealth, info.GetHealth()},
+		{db.FeatureLogins, info.GetLogins()},
 		{db.FeatureMemorySnapshots, info.GetMemorySnapshots()},
 		{db.FeaturePortStreams, info.GetPortStreams()},
 		{db.FeatureProcesses, info.GetProcesses()},
 		{db.FeatureRawPorts, info.GetRawPorts()},
+		{db.FeatureSSHIngress, info.GetSshIngress()},
 	} {
 		if f.has {
 			features = append(features, f.name)

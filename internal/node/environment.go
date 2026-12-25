@@ -113,6 +113,7 @@ func (m *Manager) ApplyEnvironment(ctx context.Context, req *nodev1.ApplyEnviron
 		return &nodev1.ApplyEnvironmentResponse{Revision: v.envRevision(s)}, nil
 	}
 
+	before := v.envRevision(s)
 	res, err := m.applyToGuest(ctx, s, req)
 	if err != nil {
 		m.log.Debug("node: environment refused or failed", "sandbox", v.id,
@@ -122,14 +123,51 @@ func (m *Manager) ApplyEnvironment(ctx context.Context, req *nodev1.ApplyEnviron
 	// The guest answers with the revision in force: the request's, or a
 	// higher one when the call was late.
 	v.recordEnvRevision(s.client, res.GetRevision())
+	if err := m.finishWipe(s, req, res, before); err != nil {
+		return nil, err
+	}
 	if req.GetOpenIngress() && res.GetRevision() == req.GetRevision() {
 		if err := m.openIngress(ctx, s); err != nil {
 			return nil, err
 		}
 	}
 	m.log.Debug("node: environment applied", "sandbox", v.id, "revision", res.GetRevision(),
-		"env", len(req.GetEnv()), "files", len(req.GetFiles()), "skipped", len(res.GetSkipped()))
+		"env", len(req.GetEnv()), "files", len(req.GetFiles()), "skipped", len(res.GetSkipped()), "wiped", res.GetWiped())
 	return res, nil
+}
+
+// finishWipe does the node's part of wipe_creator_logins once the guest
+// answered, before the ingress may open: the variables of CreateVM and StartVM,
+// which every command gets, may hold the creator's logins and go for good.
+//
+// before is the revision that was in force. When the call raised it, the guest
+// has to say that it wiped: an agent that predates the wipe ignores the field
+// and applies the rest. A repeated call answers with the first result, which
+// proves nothing new, and clears the variables again in case that failed.
+func (m *Manager) finishWipe(s *readySession, req *nodev1.ApplyEnvironmentRequest, res *nodev1.ApplyEnvironmentResponse, before uint64) error {
+	if !req.GetWipeCreatorLogins() || res.GetRevision() != req.GetRevision() {
+		return nil
+	}
+	if !res.GetWiped() {
+		if before == req.GetRevision() {
+			return nil
+		}
+		return status.Error(codes.Unimplemented, "ApplyEnvironment: the guest agent predates wipe_creator_logins; the ingress stays held")
+	}
+	v := s.vm
+	// v.mu is held over the write, as in commitHydrated, the other writer of
+	// the record in a READY period: an update lost to it would bring the
+	// variables back.
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.session != s || s.ctx.Err() != nil || v.deleting {
+		return envSessionEnded(s)
+	}
+	if err := m.store.CommitEnvCleared(v.id); err != nil {
+		return status.Errorf(codes.Internal, "clear the sandbox's variables: %v", err)
+	}
+	v.meta.Env = nil
+	return nil
 }
 
 // checkRevisionZero is the one rule of the request the node checks: revision
@@ -140,7 +178,7 @@ func checkRevisionZero(req *nodev1.ApplyEnvironmentRequest) error {
 		return nil
 	}
 	if !req.GetOpenIngress() || len(req.GetEnv()) > 0 || len(req.GetFiles()) > 0 ||
-		req.GetScrub() || len(req.GetScrubPaths()) > 0 || req.GetGitCredentials() {
+		req.GetScrub() || len(req.GetScrubPaths()) > 0 || req.GetGitCredentials() || req.GetWipeCreatorLogins() {
 		return status.Error(codes.InvalidArgument, "ApplyEnvironment: revision 0 only opens the ingress: set open_ingress and nothing else")
 	}
 	return nil
@@ -193,6 +231,8 @@ func (m *Manager) applyToGuest(ctx context.Context, s *readySession, req *nodev1
 		Scrub:          req.GetScrub(),
 		ScrubPaths:     req.GetScrubPaths(),
 		GitCredentials: req.GetGitCredentials(),
+
+		WipeCreatorLogins: req.GetWipeCreatorLogins(),
 	})
 	if m.afterGuestApply != nil {
 		// Test seam: the call has returned, its outcome is not recorded yet.

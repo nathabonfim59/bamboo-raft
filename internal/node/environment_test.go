@@ -46,6 +46,10 @@ type envTestGuest struct {
 	pingErr  error
 	pingHang bool
 	calls    []*guestv1.ApplyEnvironmentRequest
+	// wiped is what applying rev said; predatesWipe is a guest agent that does
+	// not know the field.
+	wiped        bool
+	predatesWipe bool
 }
 
 func (g *envTestGuest) reboot() {
@@ -92,8 +96,10 @@ func (g *envTestGuest) ApplyEnvironment(ctx context.Context, req *guestv1.ApplyE
 		}
 		return nil, g.err
 	}
-	g.rev = max(g.rev, req.GetRevision())
-	return &nodev1.ApplyEnvironmentResponse{Revision: g.rev}, nil
+	if req.GetRevision() > g.rev {
+		g.rev, g.wiped = req.GetRevision(), req.GetWipeCreatorLogins() && !g.predatesWipe
+	}
+	return &nodev1.ApplyEnvironmentResponse{Revision: g.rev, Wiped: g.wiped && req.GetRevision() == g.rev}, nil
 }
 
 func (g *envTestGuest) Ping(ctx context.Context, req *guestv1.PingRequest) (*guestv1.PingResponse, error) {
@@ -242,6 +248,7 @@ func TestEnvironmentAnswersInOrder(t *testing.T) {
 		"with scrub":       {OpenIngress: true, Scrub: true},
 		"with scrub paths": {OpenIngress: true, ScrubPaths: []string{"a"}},
 		"with git":         {OpenIngress: true, GitCredentials: true},
+		"with a wipe":      {OpenIngress: true, WipeCreatorLogins: true},
 	} {
 		_, err := e.apply(t, t.Context(), req)
 		if status.Code(err) != codes.InvalidArgument {

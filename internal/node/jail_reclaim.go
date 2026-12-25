@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -26,6 +27,10 @@ import (
 // the node data directory.
 const ProbeDirName = "probe"
 
+// InspectorDirName is the same for the scratch of snapshot inspectors.
+const InspectorDirName = "inspector"
+
+// The two scratch entries of an attempt, in either parent.
 const (
 	probeControlSuffix = ".control"
 	probeSerialSuffix  = ".serial"
@@ -37,13 +42,14 @@ const (
 
 // JailReclaimer is the jailer's mandatory reclaim policy, independent of any
 // node.Manager: it owns its own no-follow roots on the data directory and its
-// probe parent, takes no lock (storage.Store keeps the only node.lock) and
-// never calls the jailer or takes node locks. It is built before the jailer
-// and closed after it.
+// probe and inspector parents, takes no lock (storage.Store keeps the only
+// node.lock) and never calls the jailer or takes node locks. It is built
+// before the jailer and closed after it.
 type JailReclaimer struct {
-	dataDir string
-	data    *os.Root
-	probe   *os.Root
+	dataDir   string
+	data      *os.Root
+	probe     *os.Root
+	inspector *os.Root
 	// imageDir and images are the image root tool records may name.
 	imageDir string
 	images   *os.Root
@@ -51,8 +57,8 @@ type JailReclaimer struct {
 	sync func(*os.File) error
 }
 
-// NewJailReclaimer opens the data directory and its probe parent. The data
-// directory's parent must already exist; each root is created 0700 when
+// NewJailReclaimer opens the data directory and its probe and inspector
+// parents. The data directory's parent must already exist; each root is created 0700 when
 // missing. Its parent's directory barrier runs on the creating and on the
 // existing-entry path alike, so a construction that failed after a create
 // is completed durably by the next one. The opened root itself, not an
@@ -61,7 +67,7 @@ type JailReclaimer struct {
 // symlink; a foreign or replaced root is refused, never chmodded, chowned,
 // adopted or removed. The data directory, which storage may have created
 // 0755, is accepted as long as neither group nor others can write it; the
-// probe parent must be 0700.
+// probe and inspector parents must be 0700.
 //
 // imageDir is the image root tool records may name (TargetRootImages). It
 // must already exist: it is never created, and its opened inode is bound
@@ -109,6 +115,9 @@ func newJailReclaimer(ctx context.Context, dataDir, imageDir string, ops reclaim
 		return nil, err
 	}
 	if r.probe, err = bindReclaimRoot(ctx, r.data, ProbeDirName, filepath.Join(abs, ProbeDirName), 0o077, ops); err != nil {
+		return nil, err
+	}
+	if r.inspector, err = bindReclaimRoot(ctx, r.data, InspectorDirName, filepath.Join(abs, InspectorDirName), 0o077, ops); err != nil {
 		return nil, err
 	}
 	if r.images, err = bindImagesRoot(ctx, imageDir); err != nil {
@@ -244,13 +253,15 @@ func (r *JailReclaimer) syncEntry(ctx context.Context, f *os.File) error {
 }
 
 // Reclaim is jailer.Config.Reclaim: it dispatches on the record kind (vm,
-// probe); any other kind is an error that retains the reservation.
+// probe, inspector, tool); any other kind is an error that retains the reservation.
 func (r *JailReclaimer) Reclaim(ctx context.Context, rec jailer.Record) error {
 	switch rec.Kind {
 	case jailer.KindVM:
 		return r.reclaimVM(ctx, rec)
 	case jailer.KindProbe:
 		return r.reclaimProbe(ctx, rec)
+	case jailer.KindInspector:
+		return r.reclaimInspector(ctx, rec)
 	case jailer.KindTool:
 		return r.reclaimTool(ctx, rec)
 	default:
@@ -278,8 +289,8 @@ func checkPinIdentity(f *os.File, dev, ino uint64) error {
 }
 
 // controlSockets returns the control directory's only permitted entries,
-// all removed by reclaim: the attempt's QMP socket and a maintenance
-// session's NBD socket, each a socket owned by uid, and the node's
+// all removed by reclaim: the attempt's QMP and console sockets and a
+// maintenance session's NBD socket, each a socket owned by uid, and the node's
 // lazy.sock, a socket owned by uid (handed over at Start) or by the node
 // (never handed over). Removing lazy.sock rather than giving it back keeps
 // an impostor bound there by the VM out of the next launch, and a later VM
@@ -288,12 +299,13 @@ func checkPinIdentity(f *os.File, dev, ino uint64) error {
 // at most one entry beyond the supported ones is read, so an attacker-sized
 // directory is refused, not walked.
 func controlSockets(control *os.File, uid uint32) ([]string, error) {
-	entries, err := control.ReadDir(4)
+	known := []string{qemu.QMPFilename, qemu.SerialSocketFilename, storage.NBDSocketName, jailer.LazySocketName}
+	entries, err := control.ReadDir(len(known) + 1)
 	if err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("read control: %w", err)
 	}
-	if len(entries) > 3 {
-		return nil, errors.New("control directory holds more than its QMP, NBD and lazy sockets; preserving it")
+	if len(entries) > len(known) {
+		return nil, errors.New("control directory holds more than its QMP, console, NBD and lazy sockets; preserving it")
 	}
 	var sockets []string
 	for _, entry := range entries {
@@ -303,8 +315,7 @@ func controlSockets(control *os.File, uid uint32) ([]string, error) {
 		}
 		st, _ := info.Sys().(*syscall.Stat_t)
 		owned := st != nil && (st.Uid == uid || entry.Name() == jailer.LazySocketName && st.Uid == uint32(os.Geteuid()))
-		known := entry.Name() == qemu.QMPFilename || entry.Name() == storage.NBDSocketName || entry.Name() == jailer.LazySocketName
-		if !known || info.Mode()&os.ModeSocket == 0 || !owned {
+		if !slices.Contains(known, entry.Name()) || info.Mode()&os.ModeSocket == 0 || !owned {
 			return nil, fmt.Errorf("foreign control entry %q; preserving it", entry.Name())
 		}
 		sockets = append(sockets, entry.Name())
@@ -522,10 +533,10 @@ func validProbeAttempt(s string) bool {
 	return err == nil && u != uuid.Nil() && u.String() == s
 }
 
-// openProbeEntry opens one probe scratch entry without following symlinks;
-// a missing entry is (nil, nil).
-func (r *JailReclaimer) openProbeEntry(name string, flag int) (*os.File, error) {
-	f, err := openNoFollowChecked(r.probe, name, flag&^syscall.O_DIRECTORY, flag&syscall.O_DIRECTORY != 0)
+// openScratchEntry opens one scratch entry of parent without following
+// symlinks; a missing entry is (nil, nil).
+func openScratchEntry(parent *os.Root, name string, flag int) (*os.File, error) {
+	f, err := openNoFollowChecked(parent, name, flag&^syscall.O_DIRECTORY, flag&syscall.O_DIRECTORY != 0)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil
 	}
@@ -537,20 +548,34 @@ func (r *JailReclaimer) openProbeEntry(name string, flag int) (*os.File, error) 
 // while it is the record's inode. It is idempotent: an already removed entry
 // is skipped. Any foreign or replaced entry fails the reclaim before
 // anything changes.
-func (r *JailReclaimer) reclaimProbe(ctx context.Context, rec jailer.Record) (returnErr error) {
+func (r *JailReclaimer) reclaimProbe(ctx context.Context, rec jailer.Record) error {
+	return r.reclaimScratch(ctx, r.probe, rec, jailer.ProbeID, jailer.LazySocketName)
+}
+
+// reclaimInspector is the inspector kind's reclaim policy: reclaimProbe's,
+// over the inspector parent, whose control directories also hold the node's
+// lazy.sock. The image's base is not in the record, and is never touched.
+func (r *JailReclaimer) reclaimInspector(ctx context.Context, rec jailer.Record) error {
+	return r.reclaimScratch(ctx, r.inspector, rec, jailer.InspectorID(rec.Attempt), storage.NBDSocketName)
+}
+
+// reclaimScratch removes the control directory and serial log a dead attempt
+// held under parent. id is the only record id of that kind and attempt;
+// foreign are the control sockets a VM may have and this kind never has.
+func (r *JailReclaimer) reclaimScratch(ctx context.Context, parent *os.Root, rec jailer.Record, id string, foreign ...string) (returnErr error) {
 	defer func() {
 		if returnErr != nil {
-			returnErr = fmt.Errorf("node: reclaim probe attempt %s: %w", rec.Attempt, returnErr)
+			returnErr = fmt.Errorf("node: reclaim %s attempt %s: %w", rec.Kind, rec.Attempt, returnErr)
 		}
 	}()
 	if err := ctx.Err(); err != nil {
 		return context.Cause(ctx)
 	}
-	if rec.SandboxID != jailer.ProbeID || !validProbeAttempt(rec.Attempt) {
-		return fmt.Errorf("not a probe record (%q)", rec.SandboxID)
+	if rec.SandboxID != id || !validProbeAttempt(rec.Attempt) {
+		return fmt.Errorf("not a %s record (%q)", rec.Kind, rec.SandboxID)
 	}
 	controlName, serialName := rec.Attempt+probeControlSuffix, rec.Attempt+probeSerialSuffix
-	control, err := r.openProbeEntry(controlName, os.O_RDONLY|syscall.O_DIRECTORY)
+	control, err := openScratchEntry(parent, controlName, os.O_RDONLY|syscall.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
@@ -560,7 +585,7 @@ func (r *JailReclaimer) reclaimProbe(ctx context.Context, rec jailer.Record) (re
 			return fmt.Errorf("%s %w", controlName, err)
 		}
 	}
-	serial, err := r.openProbeEntry(serialName, os.O_RDONLY)
+	serial, err := openScratchEntry(parent, serialName, os.O_RDONLY)
 	if err != nil {
 		return err
 	}
@@ -575,8 +600,10 @@ func (r *JailReclaimer) reclaimProbe(ctx context.Context, rec jailer.Record) (re
 		if sockets, err = controlSockets(control, rec.UID); err != nil {
 			return err
 		}
-		if slices.Contains(sockets, jailer.LazySocketName) {
-			return fmt.Errorf("%s holds %s, which no probe has", controlName, jailer.LazySocketName)
+		for _, name := range foreign {
+			if slices.Contains(sockets, name) {
+				return fmt.Errorf("%s holds %s, which no %s has", controlName, name, rec.Kind)
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -586,21 +613,21 @@ func (r *JailReclaimer) reclaimProbe(ctx context.Context, rec jailer.Record) (re
 		if err := removeSockets(control, sockets); err != nil {
 			return err
 		}
-		if err := r.probe.Remove(controlName); err != nil {
+		if err := parent.Remove(controlName); err != nil {
 			return fmt.Errorf("remove %s: %w", controlName, err)
 		}
 	}
 	if serial != nil {
-		if err := r.probe.Remove(serialName); err != nil {
+		if err := parent.Remove(serialName); err != nil {
 			return fmt.Errorf("remove %s: %w", serialName, err)
 		}
 	}
-	return r.syncProbeDir(ctx)
+	return r.syncScratchDir(ctx, parent)
 }
 
-// syncProbeDir makes the probe parent's entries durable.
-func (r *JailReclaimer) syncProbeDir(ctx context.Context) error {
-	dir, err := r.probe.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
+// syncScratchDir makes a scratch parent's entries durable.
+func (r *JailReclaimer) syncScratchDir(ctx context.Context, parent *os.Root) error {
+	dir, err := parent.OpenFile(".", os.O_RDONLY|syscall.O_DIRECTORY, 0)
 	if err != nil {
 		return err
 	}
@@ -613,15 +640,25 @@ func (r *JailReclaimer) syncProbeDir(ctx context.Context) error {
 // exclusively in the probe parent, makes both inodes and the parent durable
 // and returns them pinned.
 func (r *JailReclaimer) ProbeScratch(ctx context.Context, attempt string) (control, serial *os.File, err error) {
+	return r.newScratch(ctx, r.probe, "probe", attempt)
+}
+
+// InspectorScratch is ProbeScratch for an inspector attempt, in the inspector
+// parent.
+func (r *JailReclaimer) InspectorScratch(ctx context.Context, attempt string) (control, serial *os.File, err error) {
+	return r.newScratch(ctx, r.inspector, "inspector", attempt)
+}
+
+func (r *JailReclaimer) newScratch(ctx context.Context, parent *os.Root, kind, attempt string) (control, serial *os.File, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, nil, fmt.Errorf("node: probe scratch: %w", context.Cause(ctx))
+		return nil, nil, fmt.Errorf("node: %s scratch: %w", kind, context.Cause(ctx))
 	}
 	if !validProbeAttempt(attempt) {
-		return nil, nil, fmt.Errorf("node: probe scratch: invalid attempt %q", attempt)
+		return nil, nil, fmt.Errorf("node: %s scratch: invalid attempt %q", kind, attempt)
 	}
 	controlName, serialName := attempt+probeControlSuffix, attempt+probeSerialSuffix
-	if err := r.probe.Mkdir(controlName, 0o700); err != nil {
-		return nil, nil, fmt.Errorf("node: probe scratch: %w", err)
+	if err := parent.Mkdir(controlName, 0o700); err != nil {
+		return nil, nil, fmt.Errorf("node: %s scratch: %w", kind, err)
 	}
 	defer func() {
 		if err != nil {
@@ -634,22 +671,22 @@ func (r *JailReclaimer) ProbeScratch(ctx context.Context, attempt string) (contr
 			control, serial = nil, nil
 		}
 	}()
-	if control, err = r.probe.OpenFile(controlName, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0); err != nil {
-		return nil, nil, fmt.Errorf("node: probe scratch: %w", err)
+	if control, err = parent.OpenFile(controlName, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0); err != nil {
+		return nil, nil, fmt.Errorf("node: %s scratch: %w", kind, err)
 	}
-	if serial, err = r.probe.OpenFile(serialName, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600); err != nil {
-		return nil, nil, fmt.Errorf("node: probe scratch: %w", err)
+	if serial, err = parent.OpenFile(serialName, os.O_RDWR|os.O_CREATE|os.O_EXCL|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0o600); err != nil {
+		return nil, nil, fmt.Errorf("node: %s scratch: %w", kind, err)
 	}
 	for _, f := range []*os.File{control, serial} {
 		if err = f.Chmod(map[bool]os.FileMode{true: 0o700, false: 0o600}[f == control]); err != nil {
-			return nil, nil, fmt.Errorf("node: probe scratch: %w", err)
+			return nil, nil, fmt.Errorf("node: %s scratch: %w", kind, err)
 		}
 		if err = r.syncEntry(ctx, f); err != nil {
-			return nil, nil, fmt.Errorf("node: probe scratch: %w", err)
+			return nil, nil, fmt.Errorf("node: %s scratch: %w", kind, err)
 		}
 	}
-	if err = r.syncProbeDir(ctx); err != nil {
-		return nil, nil, fmt.Errorf("node: probe scratch: %w", err)
+	if err = r.syncScratchDir(ctx, parent); err != nil {
+		return nil, nil, fmt.Errorf("node: %s scratch: %w", kind, err)
 	}
 	return control, serial, nil
 }
@@ -697,9 +734,92 @@ func (r *JailReclaimer) RemoveProbeScratch(ctx context.Context, attempt string, 
 			errs = append(errs, err)
 		}
 	}
-	errs = append(errs, r.syncProbeDir(context.WithoutCancel(ctx)))
+	errs = append(errs, r.syncScratchDir(context.WithoutCancel(ctx), r.probe))
 	if err := errors.Join(errs...); err != nil {
 		return fmt.Errorf("node: remove probe scratch %s: %w", attempt, err)
+	}
+	return nil
+}
+
+// maxInspectorScratch bounds how many leftover entries a sweep reads. The
+// node opens at most MaxInspectors at once, two entries each, so more than
+// this is not its own.
+const maxInspectorScratch = 4 * MaxInspectors
+
+// RemoveInspectorScratch removes the scratch of the inspector attempt, which
+// no jail record names: its launch never reached the jailer, or failed before
+// the jailer recorded it. Everything is still the node's own then. A missing
+// entry is skipped; anything the node did not create stays and is an error.
+func (r *JailReclaimer) RemoveInspectorScratch(ctx context.Context, attempt string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("node: remove inspector scratch: %w", context.Cause(ctx))
+	}
+	if !validProbeAttempt(attempt) {
+		return fmt.Errorf("node: remove inspector scratch: invalid attempt %q", attempt)
+	}
+	rec := jailer.Record{SandboxID: jailer.InspectorID(attempt), Attempt: attempt, Kind: jailer.KindInspector, UID: uint32(os.Geteuid())}
+	for _, e := range []struct {
+		name     string
+		flag     int
+		dev, ino *uint64
+	}{
+		{attempt + probeControlSuffix, os.O_RDONLY | syscall.O_DIRECTORY, &rec.ControlDev, &rec.ControlIno},
+		{attempt + probeSerialSuffix, os.O_RDONLY, &rec.LogDev, &rec.LogIno},
+	} {
+		f, err := openScratchEntry(r.inspector, e.name, e.flag)
+		if err != nil {
+			return fmt.Errorf("node: remove inspector scratch: %w", err)
+		}
+		if f == nil {
+			continue
+		}
+		var st unix.Stat_t
+		err = errors.Join(unix.Fstat(int(f.Fd()), &st), f.Close())
+		if err == nil && st.Uid != uint32(os.Geteuid()) {
+			err = fmt.Errorf("%s is not owned by the node; preserving it", e.name)
+		}
+		if err != nil {
+			return fmt.Errorf("node: remove inspector scratch: %w", err)
+		}
+		*e.dev, *e.ino = st.Dev, st.Ino
+	}
+	return r.reclaimInspector(ctx, rec)
+}
+
+// SweepInspectorScratch removes the scratch a node that died between creating
+// it and the jailer's record left behind. The caller has settled every
+// inspector record first (jailer.SettleInspectors), so nothing in the parent
+// has an owner. Any entry that is not such scratch stays and is an error.
+func (r *JailReclaimer) SweepInspectorScratch(ctx context.Context) error {
+	dir, err := r.inspector.Open(".")
+	if err != nil {
+		return fmt.Errorf("node: sweep inspector scratch: %w", err)
+	}
+	names, err := dir.Readdirnames(maxInspectorScratch + 1)
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	if err := errors.Join(err, dir.Close()); err != nil {
+		return fmt.Errorf("node: sweep inspector scratch: %w", err)
+	}
+	if len(names) > maxInspectorScratch {
+		return fmt.Errorf("node: sweep inspector scratch: %s holds more than %d entries", InspectorDirName, maxInspectorScratch)
+	}
+	attempts := map[string]struct{}{}
+	for _, name := range names {
+		attempt, ok := strings.CutSuffix(name, probeControlSuffix)
+		if !ok {
+			attempt, ok = strings.CutSuffix(name, probeSerialSuffix)
+		}
+		if !ok || !validProbeAttempt(attempt) {
+			return fmt.Errorf("node: sweep inspector scratch: foreign entry %q; preserving it", name)
+		}
+		attempts[attempt] = struct{}{}
+	}
+	for _, attempt := range slices.Sorted(maps.Keys(attempts)) {
+		if err := r.RemoveInspectorScratch(ctx, attempt); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -713,7 +833,7 @@ func (r *JailReclaimer) Close() error {
 		return nil
 	}
 	var errs []error
-	for _, root := range []*os.Root{r.data, r.probe, r.images} {
+	for _, root := range []*os.Root{r.data, r.probe, r.inspector, r.images} {
 		if root != nil {
 			errs = append(errs, root.Close())
 		}

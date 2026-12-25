@@ -19,9 +19,10 @@ import (
 )
 
 // Jailed launch layout inside vms/<id>. The control directory holds only
-// QEMU's QMP socket and is attached at /control in the chroot; the console
-// log is attached at /serial.log. Both are created by the node, never by
-// QEMU, and their inodes are recorded in the manifest before first use.
+// QEMU's sockets (QMP, console) and is attached at /control in the chroot; the
+// console log, which the node writes, is attached at /serial.log. Both are
+// created by the node, never by QEMU, and their inodes are recorded in the
+// manifest before first use. The log's older half (ConsoleOldSuffix) is not.
 const (
 	ControlDirName = "control"
 	ConsoleLogName = "console.log"
@@ -125,17 +126,8 @@ func (s *Store) PinLaunch(ctx context.Context, id string, img Image) (_ *LaunchP
 		name string
 		dst  **os.File
 	}{{"root.qcow2", &pins.Base}, {"kernel", &pins.Kernel}, {"initrd", &pins.Initrd}} {
-		file, err := imgRoot.OpenFile(f.name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-		if err != nil {
+		if *f.dst, err = openChecked(imgRoot, f.name, os.O_RDONLY, false); err != nil {
 			return nil, fmt.Errorf("storage: image %s: open %s: %w", img.ID, f.name, err)
-		}
-		*f.dst = file
-		info, err := file.Stat()
-		if err != nil {
-			return nil, fmt.Errorf("storage: image %s: %s: %w", img.ID, f.name, err)
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("storage: image %s: %s is not a regular file", img.ID, f.name)
 		}
 	}
 	base, err := readQCOWHeader(pins.Base)

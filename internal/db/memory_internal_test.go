@@ -104,9 +104,11 @@ func TestMemorySelectorWhere(t *testing.T) {
 		args int
 	}{
 		{"sandbox", MemoryOfSandbox(memoryOwnerA, "bx_aaaabbbb"), "owner_id = $1 AND sandbox_id = $2", 2},
-		{"owner", MemoryOfOwner(memoryOwnerA), "owner_id = $1", 1},
+		{"creator", MemoryOfCreator(memoryOwnerA),
+			"EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = memory_snapshots.sandbox_id AND s.created_by = $1 AND " + zdrCovered("s") + ")", 1},
 		{"environment", MemoryOfEnvironment(env), "environment_id = $1", 1},
-		{"git access", MemoryOfOwnerWithGitAccess(memoryOwnerA), "owner_id = $1 AND git_access", 1},
+		{"git access", MemoryOfOwnerWithGitAccess(memoryOwnerA),
+			"git_access AND $1 IN (owner_id, (SELECT e.owner_id FROM environments e WHERE e.id = memory_snapshots.environment_id))", 1},
 		{"node", MemoryOfNode("node-a"), "node_id = $1", 1},
 		{"memory id", MemoryByID("mem-1"), "memory_id = $1", 1},
 		{"expired", MemoryExpiredBefore(at), "expires_at <= $1", 1},

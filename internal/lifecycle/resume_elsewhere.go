@@ -82,7 +82,7 @@ func (w *Worker) resumeElsewhere(ctx context.Context, job db.Job, lease *Lease, 
 			status.Error(codes.Internal, "CreateVM returned a non-ready VM"))
 	}
 
-	sbx, scrubbed, going, err := w.startResumed(ctx, opCtx, p, environmentBoot{
+	sbx, cleaned, going, err := w.startResumed(ctx, opCtx, p, environmentBoot{
 		job: job, lease: lease, guard: guard, client: client, sbx: sbx, vm: vm, feature: boot.feature,
 	})
 	if !going {
@@ -91,7 +91,7 @@ func (w *Worker) resumeElsewhere(ctx context.Context, job db.Job, lease *Lease, 
 	if err != nil {
 		return w.terminateResumeElsewhere(ctx, job, lease, guard, opCtx, sbx, p, err)
 	}
-	finalized, err := w.finalizeResumeReady(ctx, job, guard, opCtx, p, vm, scrubbed)
+	finalized, err := w.finalizeResumeReady(ctx, job, guard, opCtx, p, vm, cleaned)
 	if err != nil || !finalized {
 		return err
 	}

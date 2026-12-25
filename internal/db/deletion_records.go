@@ -45,6 +45,7 @@ type RecordCounts struct {
 	TelemetryDeliveries  int64 `json:"telemetryDeliveries"`
 	HostedPorts          int64 `json:"hostedPorts"`
 	RawPorts             int64 `json:"rawPorts"`
+	SSHKeys              int64 `json:"sshKeys"`
 	IdempotencyResponses int64 `json:"idempotencyResponses"`
 	JobPayloads          int64 `json:"jobPayloads"`
 	// StopErrors are stop operations whose error text (node and guest
@@ -88,7 +89,7 @@ func recordsStepSkipKinds() []string {
 // events, commands, prompt runs, conversations, the runner row), the AI proxy
 // placeholders, events and the webhook
 // deliveries made of them, the last process sample, setup rows, hosted and
-// raw ports; it clears idempotency responses and the payloads of the
+// raw ports, who added which SSH key; it clears idempotency responses and the payloads of the
 // sandbox's finished jobs (not of the kinds of [recordsStepSkipKinds]); the
 // sandbox row stays as a tombstone (id, owner, times, state) without name,
 // labels, variables, subdomain or desktop token.
@@ -184,6 +185,7 @@ func (s *Store) EraseSandboxRecords(ctx context.Context, p EraseRecordsParams) (
 			// Not counted: the edge cannot reach a deleted sandbox's tickets.
 			{"view open tickets", `DELETE FROM view_open_tickets WHERE sandbox_id = $1 AND owner_id = $2`, new(int64)},
 			{"raw ports", `DELETE FROM raw_ports WHERE sandbox_id = $1 AND owner_id = $2`, &c.RawPorts},
+			{"ssh keys", `DELETE FROM sandbox_ssh_keys WHERE sandbox_id = $1 AND owner_id = $2`, &c.SSHKeys},
 			{"idempotency responses", `UPDATE idempotency_keys SET response = NULL
 				WHERE owner_id = $2 AND (sandbox_id = $1 OR $1 = ANY (batch_sandbox_ids)) AND response IS NOT NULL`,
 				&c.IdempotencyResponses},
@@ -235,6 +237,7 @@ func (s *Store) SandboxRecordsLeft(ctx context.Context, owner uuid.UUID, sandbox
 			(SELECT count(*) FROM telemetry_deliveries WHERE sandbox_id = $1),
 			(SELECT count(*) FROM hosted_ports WHERE sandbox_id = $1),
 			(SELECT count(*) FROM raw_ports WHERE sandbox_id = $1),
+			(SELECT count(*) FROM sandbox_ssh_keys WHERE sandbox_id = $1),
 			(SELECT count(*) FROM idempotency_keys WHERE owner_id = $2
 			   AND (sandbox_id = $1 OR $1 = ANY (batch_sandbox_ids)) AND response IS NOT NULL),
 			(SELECT count(*) FROM jobs WHERE sandbox_id = $1 AND state IN ('done', 'failed', 'cancelled')
@@ -246,7 +249,7 @@ func (s *Store) SandboxRecordsLeft(ctx context.Context, owner uuid.UUID, sandbox
 		sandboxID, owner, recordsStepSkipKinds()).Scan(&c.CommandRecords, &c.ProcessCounters,
 		&c.AgentTexts, &c.AgentEvents, &c.AgentEventClocks, &c.AgentCommands, &c.PromptRuns, &c.AgentConversations, &c.AgentRunners,
 		&c.AIPlaceholders, &c.Events, &c.WebhookDeliveries,
-		&c.ProcessSamples, &c.Setup, &c.SetupRepositories, &c.TelemetryDeliveries, &c.HostedPorts, &c.RawPorts, &c.IdempotencyResponses, &c.JobPayloads,
+		&c.ProcessSamples, &c.Setup, &c.SetupRepositories, &c.TelemetryDeliveries, &c.HostedPorts, &c.RawPorts, &c.SSHKeys, &c.IdempotencyResponses, &c.JobPayloads,
 		&c.StopErrors, &c.Tombstone)
 	if err != nil {
 		return RecordCounts{}, fmtError("count sandbox records", err)

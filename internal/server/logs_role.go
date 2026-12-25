@@ -180,6 +180,7 @@ func runLogs(ctx context.Context, cfg *config.Config, logger *slog.Logger, openS
 		commandAge:     time.Duration(cfg.Logs.CommandRetentionDays) * 24 * time.Hour,
 		processAge:     time.Duration(cfg.Logs.ProcessRetentionHours) * time.Hour,
 		agentAge:       time.Duration(cfg.Logs.AgentResultRetentionDays) * 24 * time.Hour,
+		usageAge:       time.Duration(cfg.Logs.UsageRetentionDays) * 24 * time.Hour,
 		firstAfter:     logsFirstAfter,
 		sweepEvery:     logsSweepEvery,
 		retentionEvery: logsRetentionEvery,
@@ -214,6 +215,7 @@ type logsUpkeepStore interface {
 	TryLockOutputJob(ctx context.Context, job db.OutputJob) (release func(), locked bool, err error)
 	DeleteExpiredCommands(ctx context.Context, p db.RetentionParams) (db.RetentionResult, error)
 	PruneOutputUsage(ctx context.Context, cutoff time.Time) (int64, error)
+	PruneUsagePeriods(ctx context.Context, cutoff time.Time, batch int) (int64, error)
 	SweepAgentToolResults(ctx context.Context, p db.AgentSweepParams) (db.AgentSweepResult, error)
 	EraseExpiredAgentData(ctx context.Context, batch, maxBatches int) (db.AgentEraseResult, error)
 }
@@ -245,6 +247,9 @@ type logsUpkeep struct {
 	// agentAge is how long a sandbox has no new agent event before its tool
 	// results over 1 KB are replaced (-logs.agent-result-retention-days).
 	agentAge time.Duration
+	// usageAge is how long a closed usage period is kept
+	// (-logs.usage-retention-days); 0 keeps them.
+	usageAge time.Duration
 
 	firstAfter, sweepEvery, retentionEvery time.Duration
 }
@@ -315,9 +320,9 @@ func (u logsUpkeep) sweepOutput(ctx context.Context) {
 	}
 }
 
-// retention deletes the records past their retention and the old usage rows.
-// One instance at a time: another server's sweep that holds the lock makes
-// this one skip.
+// retention deletes the records past their retention, the old output usage rows
+// and the closed usage periods past theirs. One instance at a time: another
+// server's sweep that holds the lock makes this one skip.
 func (u logsUpkeep) retention(ctx context.Context) {
 	release, locked, err := u.store.TryLockOutputJob(ctx, db.OutputRetention)
 	if err != nil {
@@ -333,6 +338,7 @@ func (u logsUpkeep) retention(ctx context.Context) {
 
 	now := u.clock()
 	u.expireSamples(ctx, now)
+	u.expireUsagePeriods(ctx, now)
 	res, err := u.store.DeleteExpiredCommands(ctx, db.RetentionParams{
 		Now: now, CommandAge: u.commandAge, ProcessAge: u.processAge,
 	})
@@ -346,6 +352,21 @@ func (u logsUpkeep) retention(ctx context.Context) {
 	}
 	if _, err := u.store.PruneOutputUsage(ctx, now.Add(-db.OutputUsageKeep)); err != nil && ctx.Err() == nil {
 		u.log.WarnContext(ctx, "logs: usage prune failed", "error", logsErrorKind(err))
+	}
+}
+
+// expireUsagePeriods deletes the closed usage periods past their retention. It
+// runs under the lock of retention and fails on its own.
+func (u logsUpkeep) expireUsagePeriods(ctx context.Context, now time.Time) {
+	if u.usageAge <= 0 {
+		return
+	}
+	n, err := u.store.PruneUsagePeriods(ctx, now.Add(-u.usageAge), 0)
+	if n > 0 {
+		u.log.InfoContext(ctx, "logs: usage periods past their retention deleted", "periods", n)
+	}
+	if err != nil && ctx.Err() == nil {
+		u.log.WarnContext(ctx, "logs: usage period prune failed", "error", logsErrorKind(err))
 	}
 }
 

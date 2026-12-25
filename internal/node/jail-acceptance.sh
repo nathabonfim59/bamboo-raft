@@ -90,6 +90,8 @@ go build -o "$dir/bbraft-node" ./cmd/bbraft-node
 go test -c -o "$dir/node.test" ./internal/node
 # The in-guest freeze report helper (freeze_report_test.go), static.
 CGO_ENABLED=0 go build -o "$dir/freezereport" ./internal/node/testdata/freezereport
+# The /init of the inspector that tries to write (jail_kvm_inspector_test.go).
+CGO_ENABLED=0 go build -o "$dir/inspectorprobe" ./internal/node/testdata/inspectorprobe
 sum=$(sha256sum "$dir/bbraft-node" | cut -d' ' -f1)
 
 echo "== rendering the harness units (image $image, io $io)"
@@ -108,6 +110,7 @@ sudo env \
 	BBRAFT_TEST_IMAGE_DIR="$image" \
 	BBRAFT_TEST_KVM_JAIL_UNITS="$units" BBRAFT_TEST_KVM_JAIL_BIN="$dir" \
 	BBRAFT_TEST_FREEZEREPORT="$dir/freezereport" \
+	BBRAFT_TEST_INSPECTORPROBE="$dir/inspectorprobe" \
 	${BBRAFT_TEST_CPU_MODEL:+BBRAFT_TEST_CPU_MODEL="$BBRAFT_TEST_CPU_MODEL"} \
 	PATH="$PATH" \
 	timeout --kill-after=120s "$outer" \

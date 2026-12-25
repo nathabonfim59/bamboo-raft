@@ -117,6 +117,12 @@ func TestSavedSnapshotCompatBytes(t *testing.T) {
 			body: `{"sandboxId":"bx_23456789","name":"web"}`, status: http.StatusConflict,
 		},
 		{
+			name: "409 name of a teammate", store: &snapshotCompatStore{accept: func(context.Context, db.AcceptSnapshotSaveParams) (db.SavedSnapshot, error) {
+				return db.SavedSnapshot{}, db.ErrNameTaken
+			}},
+			body: `{"sandboxId":"bx_23456789","name":"web"}`, status: http.StatusConflict,
+		},
+		{
 			name: "409 source not ready", store: &snapshotCompatStore{accept: func(context.Context, db.AcceptSnapshotSaveParams) (db.SavedSnapshot, error) {
 				return db.SavedSnapshot{}, db.ErrSnapshotSourceNotReady
 			}},

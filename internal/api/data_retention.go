@@ -52,7 +52,7 @@ type DataRetentionStore interface {
 	SetRetention(ctx context.Context, owner uuid.UUID, setting db.RetentionSetting, on bool) (db.AccountRetention, error)
 	QueueZDR(ctx context.Context, owner uuid.UUID, budget int) (db.ZDRQueue, error)
 	RetentionImpact(ctx context.Context, owner uuid.UUID) (db.RetentionImpact, error)
-	ZDROperations(ctx context.Context, owner uuid.UUID, after *db.ZDRCursor, limit int) ([]db.DeletionOperation, *db.ZDRCursor, error)
+	ZDROperations(ctx context.Context, owner uuid.UUID, scope db.SandboxScope, after *db.ZDRCursor, limit int) ([]db.DeletionOperation, *db.ZDRCursor, error)
 }
 
 var _ DataRetentionStore = (*db.Store)(nil)

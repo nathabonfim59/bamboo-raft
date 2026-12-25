@@ -120,6 +120,8 @@ func (s *Scheduler) admitLegacyBatch(ctx context.Context, reqs []AdmitRequest, s
 		params[i] = db.CreateSandboxParams{
 			ID:               r.ID,
 			Owner:            r.Owner,
+			CreatedBy:        r.CreatedBy,
+			Visibility:       r.Visibility,
 			MachineType:      r.MachineType,
 			Name:             r.Name,
 			Labels:           r.Labels,

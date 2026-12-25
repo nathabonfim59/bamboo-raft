@@ -305,12 +305,28 @@ func TestKVMCPUInfoModelTruthful(t *testing.T) {
 func TestKVMConformanceDirect(t *testing.T) {
 	imageDir := requireKVM(t)
 	store := memstore.New()
+	trace := &kvmSnapshotTrace{}
 	m := newKVMManagerWith(t, imageDir, func(cfg *Config) {
 		cfg.Store = store
 		cfg.ChunkCacheBytes = 1 << 30
+		trace.configure(cfg)
 	})
 	// A snapshot that hangs explains itself (freeze_report_test.go).
 	client := kvmFreezeReportClient(t, m, startNodeClient(t, &harness{mg: m}))
+	client.rep.(*kvmFreezeReporter).trace = trace
+	client.pass = kvmSilencePass.Add(1)
+	t.Cleanup(func() {
+		// A snapshot that works proves that its guest was heard after the cont.
+		// A fill says that it was not at first.
+		fills, warns := m.ringFillTotal.Load(), ""
+		if fills > 0 {
+			warns = "\n" + silenceFilter(trace.Warns())
+		}
+		t.Logf("KVM-SILENCE pass=%d fills=%d%s", client.pass, fills, warns)
+		for _, line := range trace.Bad() {
+			t.Errorf("KVM-SILENCE pass=%d BAD %s", client.pass, silenceFilter(line))
+		}
+	})
 	nodetest.Run(t, client, nodetest.Options{
 		BootTimeout: 2 * time.Minute,
 		FenceWatch:  2 * time.Minute,
@@ -325,9 +341,10 @@ func TestKVMConformanceDirect(t *testing.T) {
 		// fewer than 500 processes), see phase4-kvm-round.sh.
 		Phase4: nodetest.Phase4{Processes: true, Erase: true},
 		Phase5: nodetest.Phase5{Assign: true},
-		// File search, find and replace are demanded here: the group runs
-		// wherever Info reports file_search, and this site fails if it doesn't.
-		Phase7:      nodetest.Phase7{FileSearch: true},
+		// Demanded here: these groups run wherever Info reports file_search
+		// and logins, and this site fails if it doesn't. The inspector needs
+		// the jailed launch.
+		Phase7:      nodetest.Phase7{FileSearch: true, SSHKeys: true, Wipe: true, HostKernel: true},
 		PlantOrphan: erasePlantOrphan(m.store.DataDir()),
 		Traces:      eraseTracesOf(m.store.DataDir()),
 	})

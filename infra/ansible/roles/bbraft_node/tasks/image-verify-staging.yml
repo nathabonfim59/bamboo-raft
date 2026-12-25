@@ -2,7 +2,7 @@
 # place. Imported by image-install.yml after the copy and chmod, and directly
 # by the staged-corruption regression test. It re-hashes every staged artifact
 # (a controller swap after validate.yml cannot publish wrong content), checks
-# the exact five-entry set, the manifest content and the promised read-only,
+# the exact entry set, the manifest content and the promised read-only,
 # service-readable ownership/modes.
 - name: List the staged image entries
   ansible.builtin.find:
@@ -12,7 +12,7 @@
     file_type: any
   register: bbraft_node_staged_entries
 
-- name: The staged image has exactly the five fixed entries
+- name: The staged image has exactly the manifest's entries
   ansible.builtin.assert:
     that:
       - (bbraft_node_staged_entries.files | map(attribute='path') | map('basename') | sort | list) == bbraft_node_image_entries

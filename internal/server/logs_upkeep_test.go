@@ -31,6 +31,9 @@ type fakeUpkeepStore struct {
 	deleteErr error
 	prunes    []time.Time
 	pruneErr  error
+	// periods are the cutoffs PruneUsagePeriods was called with.
+	periods   []time.Time
+	periodErr error
 
 	agentLocks, agentErases int
 	agentSweeps             []db.AgentSweepParams
@@ -125,6 +128,13 @@ func (f *fakeUpkeepStore) PruneOutputUsage(_ context.Context, cutoff time.Time) 
 	return 0, f.pruneErr
 }
 
+func (f *fakeUpkeepStore) PruneUsagePeriods(_ context.Context, cutoff time.Time, _ int) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.periods = append(f.periods, cutoff)
+	return 4, f.periodErr
+}
+
 func newUpkeep(f *fakeUpkeepStore, logs *lockedBuffer, now time.Time) logsUpkeep {
 	return logsUpkeep{
 		store:      f,
@@ -134,6 +144,7 @@ func newUpkeep(f *fakeUpkeepStore, logs *lockedBuffer, now time.Time) logsUpkeep
 		maxTimeout: 10 * time.Minute,
 		commandAge: 90 * 24 * time.Hour,
 		processAge: 72 * time.Hour,
+		usageAge:   365 * 24 * time.Hour,
 	}
 }
 
@@ -181,6 +192,46 @@ func TestLogsSweepRecords(t *testing.T) {
 	u.sweepRecords(t.Context())
 	if !strings.Contains(logs.String(), "record sweep failed") || strings.Contains(logs.String(), "PLANTED-LEAK-MARKER") {
 		t.Fatalf("failure line:\n%s", logs.String())
+	}
+}
+
+// TestLogsUsagePeriodRetention: the retention job prunes the usage periods past
+// their age under its lock, logs a count, goes on when the prune fails, and
+// prunes nothing without an age.
+func TestLogsUsagePeriodRetention(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	f := &fakeUpkeepStore{}
+	var logs lockedBuffer
+	newUpkeep(f, &logs, now).retention(t.Context())
+	if len(f.periods) != 1 || !f.periods[0].Equal(now.Add(-365*24*time.Hour)) {
+		t.Fatalf("usage period prune = %v, want %v", f.periods, now.Add(-365*24*time.Hour))
+	}
+	if !strings.Contains(logs.String(), "periods=4") {
+		t.Errorf("count missing:\n%s", logs.String())
+	}
+
+	held := &fakeUpkeepStore{lockHeld: true}
+	newUpkeep(held, &lockedBuffer{}, now).retention(t.Context())
+	if len(held.periods) != 0 {
+		t.Errorf("pruned without the lock: %v", held.periods)
+	}
+
+	failing := &fakeUpkeepStore{periodErr: errors.New("token=PLANTED-LEAK-MARKER refused")}
+	var failed lockedBuffer
+	newUpkeep(failing, &failed, now).retention(t.Context())
+	if strings.Contains(failed.String(), "PLANTED-LEAK-MARKER") || !strings.Contains(failed.String(), "usage period prune failed") {
+		t.Errorf("failure line:\n%s", failed.String())
+	}
+	if len(failing.retention) != 1 || failing.released != 1 {
+		t.Errorf("after a failed prune: %d deletes, released %d", len(failing.retention), failing.released)
+	}
+
+	none := &fakeUpkeepStore{}
+	u := newUpkeep(none, &lockedBuffer{}, now)
+	u.usageAge = 0
+	u.retention(t.Context())
+	if len(none.periods) != 0 {
+		t.Errorf("pruned without an age: %v", none.periods)
 	}
 }
 

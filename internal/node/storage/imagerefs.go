@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -87,6 +88,54 @@ func openChecked(root *os.Root, name string, flag int, wantDir bool) (*os.File, 
 		return nil, err
 	}
 	return f, nil
+}
+
+// OpenEntry opens the entry name of the open directory dir with openat(2)'s
+// own O_NOFOLLOW, so a symlink at name is refused: os.Root.OpenFile follows a
+// final in-root link whatever flag it is given. A file replaced by rename
+// meanwhile opens as the old or the new one, so it suits files that are
+// rewritten atomically, which openChecked's identity check would refuse. The
+// open is nonblocking (a FIFO never blocks) and the caller checks the type.
+// name is one path element. It never creates or truncates.
+//
+// The file's Name is name alone: read a directory with Readdirnames, not
+// ReadDir, which may stat an entry by that name.
+func OpenEntry(dir *os.File, name string, flag int) (*os.File, error) {
+	if flag&(os.O_CREATE|os.O_TRUNC) != 0 {
+		return nil, fmt.Errorf("storage: %s: a no-follow open never creates or truncates", name)
+	}
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {
+		return nil, fmt.Errorf("storage: invalid entry name %q", name)
+	}
+	fd, err := unix.Openat(int(dir.Fd()), name, flag|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &fs.PathError{Op: "openat", Path: name, Err: err}
+	}
+	return os.NewFile(uintptr(fd), name), nil
+}
+
+// openRewritten opens rel under root read-only, following no symlink at any
+// level: each element is opened with [OpenEntry] in the directory opened
+// before it, starting at the root itself. os.Root would follow a linked
+// parent directory too.
+func openRewritten(root *os.Root, rel string) (*os.File, error) {
+	dir, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	for {
+		elem, rest, parent := strings.Cut(rel, "/")
+		if !parent {
+			defer dir.Close()
+			return OpenEntry(dir, elem, os.O_RDONLY)
+		}
+		next, err := OpenEntry(dir, elem, os.O_RDONLY|syscall.O_DIRECTORY)
+		dir.Close()
+		if err != nil {
+			return nil, err
+		}
+		dir, rel = next, rest
+	}
 }
 
 // overlayRef pins the data-root overlay rel (read-only or read-write) with

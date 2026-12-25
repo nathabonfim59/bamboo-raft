@@ -38,6 +38,8 @@ import (
 	"net/http/httputil"
 	"time"
 
+	"uuid"
+
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/edge/portconn"
 )
@@ -89,8 +91,11 @@ type RouteStore interface {
 	EdgeBrowserRoute(ctx context.Context, subdomain string) (db.EdgeRoute, error)
 	// EdgeOpenTicket looks up an open ticket of the view on subdomain by the
 	// SHA-256 of the ticket. It is never cached: a ticket must stop working
-	// the moment its epoch moves.
+	// the moment its epoch moves or its person loses the use of the sandbox.
 	EdgeOpenTicket(ctx context.Context, subdomain string, ticketSHA256 []byte) (db.OpenTicket, error)
+	// EdgeViewAccess reports whether person may still use the view kind of the
+	// sandbox at epoch: the re-check of an open view request.
+	EdgeViewAccess(ctx context.Context, sandboxID string, person uuid.UUID, kind db.ViewKind, epoch uint) (bool, error)
 }
 
 // RouteChanges announces changed routes. *db.Store satisfies it.
@@ -134,6 +139,10 @@ type Options struct {
 	Now func() time.Time
 	// CacheTTL bounds how long a route is cached. Zero is [DefaultCacheTTL].
 	CacheTTL time.Duration
+
+	// watchEvery is the time between two checks of an open request; zero is
+	// accessWatchEvery. Only tests set it.
+	watchEvery time.Duration
 }
 
 // Server is the edge's HTTP side. It is safe for concurrent use.
@@ -149,6 +158,7 @@ type Server struct {
 	getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)
 	logger         *slog.Logger
 	now            func() time.Time
+	watches        *accessWatches
 
 	ports          *httputil.ReverseProxy
 	portsTransport *http.Transport
@@ -195,6 +205,7 @@ func New(o Options) (*Server, error) {
 		ttl = DefaultCacheTTL
 	}
 	s.cache = newRouteCache(o.Routes, ttl, s.now)
+	s.watches = newAccessWatches(cmp.Or(o.watchEvery, accessWatchEvery), s.logger)
 	s.ports, s.portsTransport = s.newPortProxy()
 	if o.APIHost != "" {
 		s.api, s.apiTransport = s.newAPIProxy(o.APIUpstream)

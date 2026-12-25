@@ -29,12 +29,79 @@
 #              Memory group runs in the resume stage, the node there has a
 #              helper). nodetest has no "Phase5" level in test names: the
 #              groups are <test>/Assign and <test>/Memory/<case>
+#   console    TestKVMConsole: the bounded log of a guest that floods its serial
+#              console, with the node up, down and restarted, with a QEMU of an
+#              older node, and across a memory suspend while the UART waits
+#   snapstall  not in the default list (Phase 7): TestKVMStalledSnapshot: a disk
+#              snapshot of a guest that floods its console so that its file
+#              system freezes slowly, as a SnapshotVM with its 5 s lease (Cut)
+#              and as a SaveSnapshot with its 2 min lease (Whole); its
+#              timelines are the KVM-SNAPSHOT-STALL lines
+#   consoleresume  not in the default list (Phase 7): TestKVMConsoleResume:
+#              memory resumes of a guest that floods its serial console keep
+#              its RAM. Refused is the production case (30 resumes);
+#              AgentOnCPU0 is artificial, with the agent pinned to CPU 0
+#   silence    not in the default list (Phase 7), a soak: the suite's Exec,
+#              PutFile and Snapshot groups up to P5_SILENCE_COUNT times (default
+#              120), until a guest stops answering during a snapshot; its record
+#              is the KVM-SILENCE lines (freeze_report_silence_test.go). The
+#              freezereport stage (TestKVMFreezeReport) runs first: if a record
+#              cannot be taken, the loop does not run. One verdict line at the
+#              end: "KVM-SILENCE reproduced pass=K of N", "KVM-SILENCE not
+#              reproduced passes=N of N", "KVM-SILENCE FAILED ..." when the node
+#              warned that a guest had its ring fills and is silent again or that
+#              a SaveSnapshot failed (lines "KVM-SILENCE pass=K BAD ..."), or
+#              "KVM-SILENCE VOID ..." when the loop ended for another reason or a
+#              pass did not say its fills. Only "not reproduced" passes the
+#              round. How often the node filled a guest's ring (ring_fill.go: a
+#              guest that fell silent and was woken) follows it, and the uptimes
+#              of the VMs at their snapshot calls. Each pass has a line
+#              "KVM-SILENCE pass=K fills=N", with the node's warnings if N is not
+#              0, and each call one "KVM-SILENCE pass=K sandbox=ID uptime=S"
+#   txkick     not in the default list (Phase 7): TestKVMPauseKeepsKick
+#              (txkick_kvm_test.go): a VM paused with the guest's vsock packets
+#              still in the ring sends them after the cont, for OnePacket and
+#              for Bulk, and its SaveSnapshot succeeds. Each case has one line
+#              "KVM-TXKICK case=NAME RED fills=N: ...", "... GREEN fills=N: ..."
+#              or "... UNPROVEN: ..."; N: how often the node filled the guest's
+#              ring (ring_fill.go), 1 on a kernel that loses the kick, 0 on one
+#              that does not. UNPROVEN: no pause met the case's precondition,
+#              which says nothing about the fix. RED and UNPROVEN fail the round
+#   jailconsole  not in the default list (jail has it): only ConsoleFlood of
+#              TestKVMJailAcceptance/Link, the same flood on the jailed unit
+#              (and the parent's own SSH part, which no -run can leave out)
 #   jail       jail-acceptance.sh, TestKVMJailAcceptance/{Link,Direct}: the
 #              jailed production unit, rendered with a memory snapshot budget
 #              (kt_memory_attempts): its suite run (AllPhase1) holds Assign
 #              and Memory; Direct also KeyReplaced (a Link client does not
 #              survive the restart of the unit); BreakMemory has no jailed
 #              form, so the Broken_* cases run unjailed only (resume, tap)
+#   inspector  not in the default list (Phase 7): jail-acceptance.sh,
+#              TestKVMJailInspector: the snapshot inspector in the jailed
+#              production unit (its tree, reading files, the API's snapshot
+#              routes over it, argv, disks, network, limits and what a killed
+#              node leaves); TestKVMJailLazyRestart and
+#              TestKVMJailStartup beside it, whose jail and lazy disk it shares
+#   jailphase7  not in the default list (jail has it): only the suite's Phase 7
+#              groups Inspector, SSHKeys and Wipe on the jailed unit
+#              (TestKVMJailAcceptance/Direct, and the parent's own SSH part)
+#   logins     not in the default list (Phase 7), on a real tap network as root:
+#              TestKVMLogins: a removed key's SSH login is refused, and the
+#              creator's logins are wiped from a planted home directory
+#   sshingress not in the default list (Phase 7), on a real tap network as root:
+#              TestKVMSSHIngress: SetSSHIngress ends an open SSH session and
+#              refuses new logins; a session idle across the close stays dead
+#              after the open; a closed ingress outlives a stop, a held start,
+#              open_ingress and a node restart. Then the sshnetns stage, as
+#              root with BBRAFT_TEST_NET=1: TestNetnsSSHIngressClose of
+#              internal/node/net (both ends of old flows reset, no SYN through
+#              a restart over a closed record, an idle flow stays dead)
+#   phase2     not in the default list (Phase 7): TestKVMSnapshot{LiveFrozenView,
+#              StoreFailureKeepsChanges,StoppedThenStart}: the disk snapshot
+#              tests that read a VM's phase-2 state themselves. A node that
+#              cannot read it only scans the whole disk, which the suite's
+#              SnapshotRestore does not notice
+#              Also TestKVMGuestAgentCrashDuringFreeze (agent killed while frozen)
 #   tap        on a real tap network, as root: TestKVMMemoryTap (network
 #              identity and the Memory group) and TestKVMPoolAssignLatency [m2 tap]
 #   tapmove    not in the default list: TestKVMMemoryTap's Identity and its
@@ -76,7 +143,20 @@
 #              line per size (see docs/node.md, "Memory snapshot times")
 #   poolidle   TestKVMPoolIdleRAM: the QEMU RSS of an idle pool VM after
 #              P5_POOL_IDLE (default 20m; 1h is the design's number)
-#   check      make check
+#   snapmore, tapmore, node, qemutools, jailnode, lazy, lazylarge
+#              not in the default list, the KVM tests no other stage runs, all
+#              diagnostics (--diag: a red one does not fail the round, and their
+#              named tests are not checked: read the logs). snapmore: snapshot,
+#              bitmap, restore and maintenance; tapmore (real tap, root):
+#              network containment and namespace collision; node: self-fence,
+#              kept disk, link reconnect, ownership; qemutools: real qemu-img
+#              and qemu-nbd of node/nbd and node/storage, no VM; jailnode:
+#              jail-acceptance.sh, the rendered units, a restart, and snapshot
+#              with growth; lazy: lazy and cross-node restore (Garage);
+#              lazylarge: TestKVMLazyRestoreLarge (Garage, 16 GiB of data, 60
+#              GiB free under TMPDIR, default /var/tmp)
+#   check      make check memhelper-plain (the explicit non-race memhelper pass
+#              is also a check dependency, so make runs it once)
 #
 # A SKIP is a failure, in every stage, except the anchored full test names of
 # allowed_skips below, each with the reason it is by design. A -run pattern
@@ -110,8 +190,11 @@
 #   P5_CRASH_POINTS        see crash; P5_SCAN_MUTATIONS see scanmut ("" = none)
 #   P5_POOL_IDLE           idle time of poolidle (a Go duration, default 20m)
 #   P5_TAPMOVE_COUNT       passes of the tapmove stage (default 5)
+#   P5_SILENCE_COUNT       most passes of the silence stage (default 120)
 #   P5_KVM_PREBUILT       a directory holding node.test, memhelper.test and
-#                          node-nomlock.test: nothing is built and no image is
+#                          node-nomlock.test (bbraft-node for the scan stage,
+#                          bbraft-node-nomlock for scanmut, and freezereport for the silence
+#                          and txkick stages): nothing is built and no image is
 #                          needed (the frame's own test uses it with fakes)
 #   P5_KVM_KILL_LEFTOVERS  0: the leftover check only reports (frame test)
 #   P5_KVM_SUDO            the command that gets root (default sudo; the frame
@@ -129,11 +212,21 @@
 # fails loudly instead of overrunning the machine:
 #
 #   P5_KVM_STAGES='image fprdiag machine conform'              (10+30+50 = 90 with the image skipped; +35 for the image = 125)
+#   P5_KVM_STAGES='image console jailconsole'                  (20+32 = 52 with the image skipped)
+#   P5_KVM_STAGES='image snapstall'                            (35+15 = 50)                                           Phase 7
+#   P5_KVM_STAGES='image silence'                              (35+10+52 = 97: silence runs freezereport too)         Phase 7
+#   P5_KVM_STAGES='image txkick'                               (35+10 = 45)                                          Phase 7
 #   P5_KVM_STAGES='image jail restart'                         (85+20 = 105 with the image skipped)  jail memory, restart: new in M4
 #   P5_KVM_STAGES='image b4a resume kill'                      (45+60+25 = 130: b4a ~20 and resume ~30 in practice; split it if it runs long)
 #   P5_KVM_STAGES='image tap mutation hardened'                (60+30+5 = 95)
 #   P5_KVM_STAGES='image crash scan scanmut'                   (50+25+60 = 135: crash ~25 and scan ~10 in practice)   new in M4
 #   P5_KVM_STAGES='image measure poolidle check'               (45+30+25 = 100)                                      measure, poolidle: new in M4
+#   P5_KVM_STAGES='image inspector'                            (35+45 = 80)                                           Phase 7
+#   P5_KVM_STAGES='image logins jailphase7'                    (35+20+40 = 95)                                       Phase 7
+#   P5_KVM_STAGES='image logins conform phase2'                (35+20+50+10 = 115)                                   Phase 7
+#   P5_KVM_STAGES='image sshingress logins'                    (35+20+5+20 = 80: sshingress runs sshnetns too)       Phase 7
+#   P5_KVM_STAGES='image snapmore tapmore qemutools lazylarge' (35+15+5+5+40 = 100)                                   no other stage
+#   P5_KVM_STAGES='image node jailnode lazy'                   (35+10+27+15 = 87)                                    runs these
 #
 # What M1-M3 already proved on the same commit (conform, machine, b4a, resume,
 # kill, tap, mutation, hardened) can be left out of a later round; the parts
@@ -146,7 +239,7 @@
 set -uo pipefail
 
 budget=${P5_KVM_BUDGET_MINUTES:-110}
-stages=${P5_KVM_STAGES:-image conform jail tap machine fprdiag b4a resume kill restart mutation crash scan scanmut hardened measure poolidle check}
+stages=${P5_KVM_STAGES:-image conform console jail tap machine fprdiag b4a resume kill restart mutation crash scan scanmut hardened measure poolidle check}
 idle=${P5_POOL_IDLE:-20m}
 start=$(date +%s)
 read -ra sudo <<<"${P5_KVM_SUDO:-sudo}"
@@ -161,6 +254,13 @@ cd "$root" || exit 1
 	echo "phase5-kvm-round: $root is not the repository root" >&2
 	exit 1
 }
+
+# The check stage runs the database tests, which need more connections than
+# PostgreSQL's default allows. Without a test database the script does nothing;
+# with prebuilt binaries (the frame's own test) nothing here touches the machine.
+if [ -z "${P5_KVM_PREBUILT:-}" ]; then
+	sh scripts/test-db-connections.sh --test-machine || exit 1
+fi
 
 # The machine's own end. A test machine powers itself off at its --max
 # (shutdown -h +MAX at boot); systemd keeps that time in the file below when
@@ -219,7 +319,8 @@ allowed_skips=(
 	'^TestKVMConformanceLink/Output/HostCrash$ :: CrashHost needs a node of its own; phase4-kvm-round.sh covers it (TestKVMOutputNodeProcess)'
 	"^TestKVMMemory(Conformance|KeyReplaced)/${memory_hookless}\$ :: the memory harness sets no StartListener, GuestCall, RestartNode, CrashHost or ReadOnlyDir; the conform stage covers these groups"
 	"^TestKVMMemoryTap/Conformance/${memory_hookless}\$ :: the tap harness sets no StartListener, GuestCall, RestartNode, CrashHost or ReadOnlyDir; the conform stage covers these groups"
-	'^TestKVM(ConformanceDirect|ConformanceLink|MemoryConformance|MemoryKeyReplaced|MemoryTap/Conformance)/Phase6/DesktopView/OldNode$ :: the real node honours desktop_views; OldNode is for a node that does not (nodefake with OldDesktopViews, internal/nodefake tests)'
+	'^TestKVM(ConformanceDirect|ConformanceLink|MemoryConformance|MemoryKeyReplaced|MemoryTap/Conformance|JailAcceptance/(Link|Direct)/AllPhase1)/Phase6/DesktopView/OldNode$ :: the real node honours desktop_views; OldNode is for a node that does not (nodefake with OldDesktopViews, internal/nodefake tests)'
+	'^TestRunHardenOrRoundTrip$ :: without CAP_IPC_LOCK, race-runtime mappings after mlockall(MCL_FUTURE) can exceed RLIMIT_MEMLOCK; the non-race memhelper-plain pass covers the round trip'
 )
 
 # Messages of the assertions that must fail in a mutation run (grep -E), by
@@ -586,11 +687,35 @@ if [ -z "${P5_KVM_PREBUILT:-}" ]; then
 	go test -c -o "$bin/memhelper.test" ./internal/node/memhelper || exit 1
 	if want scanmut; then
 		go test -c -tags bbraft_mutation_nomlock -o "$bin/node-nomlock.test" ./internal/node || exit 1
+		go build -tags bbraft_mutation_nomlock -o "$bin/bbraft-node-nomlock" ./cmd/bbraft-node || exit 1
+	fi
+	if want scan; then
+		# The scan's memory helper, as in production.
+		go build -o "$bin/bbraft-node" ./cmd/bbraft-node || exit 1
+	fi
+	if want sshingress; then
+		go test -c -o "$bin/net.test" ./internal/node/net || exit 1
+	fi
+	if want silence || want txkick; then
+		# The in-guest helper of the freeze report, static.
+		CGO_ENABLED=0 go build -o "$bin/freezereport" ./internal/node/testdata/freezereport || exit 1
 	fi
 else
 	for f in node.test memhelper.test node-nomlock.test; do
 		cp "$P5_KVM_PREBUILT/$f" "$bin/$f" || exit 1
 	done
+	if want scan; then
+		cp "$P5_KVM_PREBUILT/bbraft-node" "$bin/bbraft-node" || exit 1
+	fi
+	if want scanmut; then
+		cp "$P5_KVM_PREBUILT/bbraft-node-nomlock" "$bin/bbraft-node-nomlock" || exit 1
+	fi
+	if want sshingress; then
+		cp "$P5_KVM_PREBUILT/net.test" "$bin/net.test" || exit 1
+	fi
+	if want silence || want txkick; then
+		cp "$P5_KVM_PREBUILT/freezereport" "$bin/freezereport" || exit 1
+	fi
 	collection=$work/collection
 	mkdir -p "$collection"
 fi
@@ -702,14 +827,109 @@ names() {
 }
 
 memory_cases=(Resume ResumeRefused SuspendRefused Errors Drop Erase)
+wipe_cases=(Wipe Wipe/GitHubCLI Wipe/GoogleCloud Wipe/Docker Wipe/Codex Wipe/ClaudeCode Wipe/GeminiCLI Wipe/OpenCode
+	Wipe/AzureCLI Wipe/Pi Wipe/PrimeAgent Wipe/Netrc Wipe/AWS Wipe/Repositories Wipe/Repositories/Child
+	Wipe/Repositories/Worktree Wipe/Repositories/Submodule Wipe/Repositories/SubmoduleWorktree
+	Wipe/Repositories/Bare Wipe/Repositories/Home)
 
 # --- stages --------------------------------------------------------------------
 
 if want conform; then
-	mapfile -t must < <(names TestKVMConformanceDirect Assign Output Environment
-		names TestKVMConformanceLink Assign Output Environment)
+	mapfile -t must < <(names TestKVMConformanceDirect SnapshotRestore Assign Output Environment Erase SSHKeys "${wipe_cases[@]}" SSHIngress HostKernel
+		names TestKVMConformanceLink SnapshotRestore Assign Output Environment Erase SSHKeys "${wipe_cases[@]}" SSHIngress HostKernel)
 	nodecmd '^TestKVMConformance(Direct|Link)$' 48m
 	stage conform 50 -- "${must[@]}" -- "${cmd[@]}"
+fi
+
+if want console; then
+	mapfile -t must < <(names TestKVMConsole Flood NodeDown NodeDownStall OldFile SuspendWhileWaiting)
+	nodecmd '^TestKVMConsole$' 18m
+	stage console 20 -- "${must[@]}" -- "${cmd[@]}"
+fi
+
+if want snapstall; then
+	mapfile -t must < <(names TestKVMStalledSnapshot Cut Whole)
+	nodecmd '^TestKVMStalledSnapshot$' 13m
+	stage snapstall 15 -- "${must[@]}" -- "${cmd[@]}"
+fi
+
+if want consoleresume; then
+	mapfile -t must < <(names TestKVMConsoleResume Refused AgentOnCPU0)
+	nodecmd '^TestKVMConsoleResume$' 24m
+	stage consoleresume 26 -- "${must[@]}" -- "${cmd[@]}"
+fi
+
+if want silence; then
+	silence_count=${P5_SILENCE_COUNT:-120}
+	echo "== silence: kernel $(uname -r), $(qemu-system-x86_64 --version 2>/dev/null | head -n 1)"
+	mapfile -t must < <(names TestKVMFreezeReport WorkingSnapshotGivesNoReport HungThawExplainsItself)
+	nodecmd '^TestKVMFreezeReport$' 8m BBRAFT_TEST_FREEZEREPORT="$bin/freezereport"
+	stage freezereport 10 -- "${must[@]}" -- "${cmd[@]}"
+	if ! printf '%s\n' "${results[@]}" | grep -q '^PASS freezereport '; then
+		silence_verdict="VOID the record itself does not work, the loop did not run"
+	else
+		# A healthy host's record, to compare with. A failed stage printed it.
+		print_log freezereport
+		nodecmd '^TestKVMConformanceDirect$/^(Exec[A-Za-z]+|PutFile[A-Za-z]*|Snapshot)$' 50m BBRAFT_TEST_FREEZEREPORT="$bin/freezereport"
+		# failfast ends the passes too, not only the tests of one.
+		cmd=("${cmd[@]/#-test.count=1/-test.count=$silence_count}" -test.failfast)
+		stage --diag silence 52 -- -- "${cmd[@]}"
+		silence_log=$logs/silence.log
+		silence_passed=$(grep -c '^--- PASS: TestKVMConformanceDirect ' "$silence_log" 2>/dev/null)
+		silence_failed=$(grep -c '^--- FAIL: TestKVMConformanceDirect ' "$silence_log" 2>/dev/null)
+		if grep -q 'KVM-SILENCE record=1 ' "$silence_log" 2>/dev/null; then
+			# The pass that holds the first record: those that ended before it, and one.
+			silence_at=$(awk '/KVM-SILENCE record=1 /{print n + 1; exit} /^--- PASS: TestKVMConformanceDirect /{n++}' "$silence_log")
+			silence_verdict="reproduced pass=$silence_at of $silence_count"
+		elif silence_bad=$(grep -m 1 -oE 'KVM-SILENCE pass=[0-9]+ BAD .*' "$silence_log" 2>/dev/null); then
+			silence_verdict="FAILED passes=${silence_passed:-0} of $silence_count, the node warned: $(printf '%s' "${silence_bad#KVM-SILENCE }" | cut -c 1-400)"
+		elif [ "${silence_failed:-0}" -eq 0 ] && [ "${silence_passed:-0}" -eq "$silence_count" ] &&
+			[ "$(grep -cE 'KVM-SILENCE pass=[0-9]+ fills=[0-9]+$' "$silence_log" 2>/dev/null)" -eq "$silence_count" ]; then
+			silence_verdict="not reproduced passes=$silence_passed of $silence_count"
+		else
+			silence_verdict="VOID passes=${silence_passed:-0} failed=${silence_failed:-0} of $silence_count, no silence recorded"
+		fi
+		silence_verdict+=", $(awk '
+			/KVM-SILENCE pass=[0-9]+ fills=[0-9]+$/{sub(/^.* fills=/, ""); said++; fills += $0; if ($0 + 0 > 0) passes++}
+			END{printf "%d ring fills in %d of %d passes", fills, passes, said}' "$silence_log" 2>/dev/null)"
+		# How long each VM's QEMU had run when a snapshot call of it began. The
+		# call before the first record is the silent one.
+		silence_verdict+=", uptimes: $(awk '
+			/KVM-SILENCE record=1 /{silent = last; exit}
+			/KVM-SILENCE pass=[0-9]+ .* uptime=[0-9.]+s$/{
+				last = $0
+				sub(/^.* uptime=/, "", last)
+				age = last + 0
+				if (calls == 0 || age < low) low = age
+				if (calls == 0 || age > high) high = age
+				calls++
+			}
+			END{
+				if (calls == 0) {print "none logged"; exit}
+				printf "%d calls from %.1fs to %.1fs", calls, low, high
+				if (silent != "") printf ", the silent one at %s", silent
+			}' "$silence_log" 2>/dev/null)"
+	fi
+	echo "KVM-SILENCE $silence_verdict"
+	results+=("KVM-SILENCE $silence_verdict")
+	case $silence_verdict in "not reproduced "*) ;; *) failed=1 ;; esac
+fi
+
+if want txkick; then
+	echo "== txkick: kernel $(uname -r), $(qemu-system-x86_64 --version 2>/dev/null | head -n 1), $(nproc) CPUs"
+	mapfile -t must < <(names TestKVMPauseKeepsKick OnePacket Bulk)
+	nodecmd '^TestKVMPauseKeepsKick$' 9m BBRAFT_TEST_FREEZEREPORT="$bin/freezereport"
+	stage txkick 10 -- "${must[@]}" -- "${cmd[@]}"
+	mapfile -t txkick_lines < <(grep -oE 'KVM-TXKICK case=[A-Za-z]+ (RED|GREEN|UNPROVEN).*' "$logs/txkick.log" 2>/dev/null | cut -c 1-400)
+	[ "${#txkick_lines[@]}" -gt 0 ] || txkick_lines=("KVM-TXKICK VOID no case ended")
+	results+=("${txkick_lines[@]}")
+fi
+
+if want jailconsole; then
+	mapfile -t must < <(names TestKVMJailAcceptance Link Link/ConsoleFlood)
+	stage jailconsole 32 -- "${must[@]}" -- \
+		env JAIL_ACCEPT_IMAGE="$image" JAIL_ACCEPT_MINUTES=25 \
+		bash internal/node/jail-acceptance.sh -run '^TestKVMJailAcceptance$/^Link$/^ConsoleFlood$'
 fi
 
 if want jail; then
@@ -717,14 +937,69 @@ if want jail; then
 	# its own binaries; it is bounded by JAIL_ACCEPT_MINUTES (its outer
 	# kill is 5 minutes later, inside the stage's bound).
 	mapfile -t must < <(names TestKVMJailAcceptance
-		names TestKVMJailAcceptance/Link AllPhase1 AllPhase1/Assign AllPhase1/Memory 'AllPhase1/Memory/*'
-		names TestKVMJailAcceptance/Direct AllPhase1 AllPhase1/Assign AllPhase1/Memory 'AllPhase1/Memory/*' AllPhase1/Memory/KeyReplaced
+		names TestKVMJailAcceptance/Link RestoreSteps ConsoleFlood AllPhase1 AllPhase1/SnapshotRestore AllPhase1/Erase AllPhase1/Assign AllPhase1/Inspector AllPhase1/SSHKeys AllPhase1/Wipe AllPhase1/Memory 'AllPhase1/Memory/*' MaintenanceInspection
+		names TestKVMJailAcceptance/Direct RestoreSteps AllPhase1 AllPhase1/SnapshotRestore AllPhase1/Erase AllPhase1/Assign AllPhase1/Inspector AllPhase1/SSHKeys AllPhase1/Wipe AllPhase1/Memory 'AllPhase1/Memory/*' AllPhase1/Memory/KeyReplaced MaintenanceInspection
 		for t in Link Direct; do
 			for c in "${memory_cases[@]}"; do echo "TestKVMJailAcceptance/$t/AllPhase1/Memory/$c"; done
 		done)
 	stage jail 85 -- "${must[@]}" -- \
 		env JAIL_ACCEPT_IMAGE="$image" JAIL_ACCEPT_MINUTES=78 \
 		bash internal/node/jail-acceptance.sh -run '^TestKVMJailAcceptance$'
+fi
+
+if want inspector; then
+	mapfile -t must < <(names TestKVMJailInspector Tree Read Read/Range Read/Tar Read/Refusals API API/Tree API/File API/Folder API/Refusals CommandLine ReadOnlyAndNoNetwork FullLog Limit NodeKilled RightBase OldImage ImagesUnchanged
+		echo TestKVMJailLazyRestart
+		echo TestKVMJailStartup)
+	stage inspector 45 -- "${must[@]}" -- \
+		env JAIL_ACCEPT_IMAGE="$image" JAIL_ACCEPT_MINUTES=38 \
+		bash internal/node/jail-acceptance.sh -run '^TestKVMJail(Inspector|LazyRestart|Startup)$'
+fi
+
+if want jailphase7; then
+	mapfile -t must < <(names TestKVMJailAcceptance Direct Direct/AllPhase1
+		names TestKVMJailAcceptance/Direct/AllPhase1/Inspector Read Read/Tree Read/ReadFile Read/ReadRange Read/Refusals Read/Tar OpenErrors Max Idle NodeRestart
+		names TestKVMJailAcceptance/Direct/AllPhase1/SSHKeys Symlink NoFile
+		echo TestKVMJailAcceptance/Direct/AllPhase1/Wipe)
+	stage jailphase7 40 -- "${must[@]}" -- \
+		env JAIL_ACCEPT_IMAGE="$image" JAIL_ACCEPT_MINUTES=33 \
+		bash internal/node/jail-acceptance.sh -run '^TestKVMJailAcceptance$/^Direct$/^AllPhase1$/^(Inspector|SSHKeys|Wipe)$'
+fi
+
+if want logins; then
+	# shellcheck disable=SC2024 # the log belongs to the calling user
+	"${sudo[@]}" env BBRAFT_TEST_VM_SETUP=1 BBRAFT_TEST_KVM_NET_SETUP=1 \
+		sh internal/node/network-test-setup.sh >"$logs/logins-setup.log" 2>&1 ||
+		{ echo "network setup failed:"; tail -n 30 "$logs/logins-setup.log"; }
+	mapfile -t must < <(names TestKVMLogins RemoveSSHKeys Wipe)
+	rootcmd "$node_test" '^TestKVMLogins$' 18m BBRAFT_TEST_KVM_NET=1
+	stage logins 20 -- "${must[@]}" -- "${cmd[@]}"
+fi
+
+if want sshingress; then
+	# shellcheck disable=SC2024 # the log belongs to the calling user
+	"${sudo[@]}" env BBRAFT_TEST_VM_SETUP=1 BBRAFT_TEST_KVM_NET_SETUP=1 \
+		sh internal/node/network-test-setup.sh >"$logs/sshingress-setup.log" 2>&1 ||
+		{ echo "network setup failed:"; tail -n 30 "$logs/sshingress-setup.log"; }
+	mapfile -t must < <(names TestKVMSSHIngress Cut Kept)
+	rootcmd "$node_test" '^TestKVMSSHIngress$' 18m BBRAFT_TEST_KVM_NET=1
+	stage sshingress 20 -- "${must[@]}" -- "${cmd[@]}"
+	# The packet test of internal/node/net reads its testdata relative to its
+	# directory. test-setup.sh prepares the host; its log belongs to the
+	# calling user on purpose (sudo runs the script only).
+	# shellcheck disable=SC2024
+	"${sudo[@]}" env BBRAFT_TEST_VM_SETUP=1 BBRAFT_TEST_USER="$(id -un)" \
+		sh internal/node/net/test-setup.sh >"$logs/sshnetns-setup.log" 2>&1 ||
+		{ echo "netns setup failed:"; tail -n 30 "$logs/sshnetns-setup.log"; }
+	stage sshnetns 5 -- TestNetnsSSHIngressClose -- \
+		"${sudo[@]}" env -C internal/node/net BBRAFT_TEST_NET=1 BBRAFT_TEST_REQUIRE_ALL=1 PATH="$PATH" \
+		"$bin/net.test" -test.run '^TestNetnsSSHIngressClose$' -test.v -test.count=1 -test.timeout 4m
+fi
+
+if want phase2; then
+	nodecmd '^TestKVM(Snapshot(LiveFrozenView|StoreFailureKeepsChanges|StoppedThenStart)|GuestAgentCrashDuringFreeze)$' 8m
+	stage phase2 10 -- TestKVMSnapshotLiveFrozenView TestKVMSnapshotStoreFailureKeepsChanges \
+		TestKVMSnapshotStoppedThenStart TestKVMGuestAgentCrashDuringFreeze -- "${cmd[@]}"
 fi
 
 if want tap; then
@@ -818,8 +1093,9 @@ fi
 # scan_stage NAME BINARY MUTATION: TestKVMMemoryScan as root; sudo sets
 # SUDO_UID and SUDO_GID, the node's user.
 scan_stage() {
-	local name=$1 binary=$2 mutation=$3
-	rootcmd "$binary" '^TestKVMMemoryScan$' 18m BBRAFT_TEST_MEMORY_SCAN_MUTATION="$mutation"
+	local name=$1 binary=$2 mutation=$3 helper=$bin/bbraft-node
+	[ "$mutation" = no-mlock ] && helper=$bin/bbraft-node-nomlock
+	rootcmd "$binary" '^TestKVMMemoryScan$' 18m BBRAFT_TEST_MEMORY_SCAN_MUTATION="$mutation" BBRAFT_TEST_NODE_BIN="$helper"
 	stage "$name" "${4:-20}" -- TestKVMMemoryScan -- "${cmd[@]}"
 }
 
@@ -865,8 +1141,64 @@ if want poolidle; then
 	stage poolidle "$((idle_minutes + 10))" -- TestKVMPoolIdleRAM -- "${cmd[@]}"
 fi
 
+# The KVM tests no other stage runs, as diagnostics: each group runs and reports
+# by itself. --diag does not check the names; they are there for when a group
+# becomes a gate.
+if want snapmore; then
+	nodecmd '^TestKVM(SnapshotIntegrityAndGrowth|SnapshotDisabledBitmapRegression|NodeManagerRestartDuringFreeze|RestoreCorruptChunk|BitmapLifecycle|BitmapDisabledIsReenabled|Phase2Schema|MaintenanceRestoreWrite|MaintenanceDeleteFences)$' 13m
+	stage --diag snapmore 15 -- TestKVMSnapshotIntegrityAndGrowth TestKVMSnapshotDisabledBitmapRegression \
+		TestKVMNodeManagerRestartDuringFreeze TestKVMRestoreCorruptChunk TestKVMBitmapLifecycle \
+		TestKVMBitmapDisabledIsReenabled TestKVMPhase2Schema TestKVMMaintenanceRestoreWrite \
+		TestKVMMaintenanceDeleteFences -- "${cmd[@]}"
+fi
+
+if want tapmore; then
+	# shellcheck disable=SC2024 # the log belongs to the calling user
+	"${sudo[@]}" env BBRAFT_TEST_VM_SETUP=1 BBRAFT_TEST_KVM_NET_SETUP=1 \
+		sh internal/node/network-test-setup.sh >"$logs/tapmore-setup.log" 2>&1 ||
+		{ echo "network setup failed:"; tail -n 30 "$logs/tapmore-setup.log"; }
+	rootcmd "$node_test" '^TestKVMNetwork(Containment|NamespaceCollision)$' 4m BBRAFT_TEST_KVM_NET=1
+	stage --diag tapmore 5 -- TestKVMNetworkContainment TestKVMNetworkNamespaceCollision -- "${cmd[@]}"
+fi
+
+if want node; then
+	nodecmd '^TestKVM(SelfFenceLinkLoss|FailedVMKeepsDisk|LinkReconnect|OwnershipAndDiskGrowth)$' 8m
+	stage --diag node 10 -- TestKVMSelfFenceLinkLoss TestKVMFailedVMKeepsDisk TestKVMLinkReconnect \
+		TestKVMOwnershipAndDiskGrowth -- "${cmd[@]}"
+fi
+
+if want qemutools; then
+	# No VM, as the normal user (the fleece test skips as root). Both tests
+	# skip without BBRAFT_TEST_KVM=1, so make check never runs them.
+	stage --diag qemutools 5 -- TestQEMUNBD TestPrepareFleeceRealQemuImg -- \
+		env "${kvm_env[@]}" go test -count=1 -v -timeout 4m -run '^(TestQEMUNBD|TestPrepareFleeceRealQemuImg)$' \
+		./internal/node/nbd ./internal/node/storage
+fi
+
+if want jailnode; then
+	# TestJailKVMRenderedUnits reads the units jail-acceptance.sh renders.
+	stage --diag jailnode 27 -- TestJailKVMRenderedUnits TestKVMJailRestart TestKVMJailSnapshotGrowth -- \
+		env JAIL_ACCEPT_IMAGE="$image" JAIL_ACCEPT_MINUTES=20 \
+		bash internal/node/jail-acceptance.sh -run '^Test(JailKVMRenderedUnits|KVMJail(Restart|SnapshotGrowth))$'
+fi
+
+if want lazy; then
+	nodecmd '^TestKVM(Lazy(StoreOutage|RestartDuringHydration|StopStartGrowth|SnapshotMidHydration|SnapshotAfterHydration|SnapshotStopped)|CrossNodeRestore)$' 13m BBRAFT_TEST_S3_GARAGE=1
+	stage --diag lazy 15 -- TestKVMLazyStoreOutage TestKVMLazyRestartDuringHydration TestKVMLazyStopStartGrowth \
+		TestKVMLazySnapshotMidHydration TestKVMLazySnapshotAfterHydration TestKVMLazySnapshotStopped \
+		TestKVMCrossNodeRestore -- "${cmd[@]}"
+fi
+
+if want lazylarge; then
+	# 16 GiB of random data through Garage: TMPDIR must be on a disk.
+	nodecmd '^TestKVMLazyRestoreLarge$' 38m BBRAFT_TEST_S3_GARAGE=1 TMPDIR="${TMPDIR:-/var/tmp}"
+	stage --diag lazylarge 40 -- TestKVMLazyRestoreLarge -- "${cmd[@]}"
+fi
+
 if want check; then
-	stage check 25 env BBRAFT_TEST_REQUIRE_ALL=1 make check
+	# The explicit memhelper-plain goal documents this stage's non-race
+	# coverage; make runs that shared check dependency only once.
+	stage check 25 env BBRAFT_TEST_REQUIRE_ALL=1 make check memhelper-plain
 fi
 
 finish "$failed"

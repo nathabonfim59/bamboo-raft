@@ -77,12 +77,18 @@ const (
 	FeatureErase      = "erase"
 	FeatureGuestCalls = "guest_calls"
 	FeatureHealth     = "health"
+	// FeatureLogins: the node has RemoveSSHKeys and the wipe of a creator's
+	// logins (ApplyEnvironment with wipe_creator_logins).
+	FeatureLogins = "logins"
 	// FeatureMemorySnapshots: the node keeps guest memory encrypted on its disk
 	// (SuspendVM with memory, StartVM from a memory snapshot, DropMemory).
 	FeatureMemorySnapshots = "memory_snapshots"
 	FeaturePortStreams     = "port_streams"
 	FeatureProcesses       = "processes" // ListProcesses and SandboxStats
 	FeatureRawPorts        = "raw_ports"
+	// FeatureSSHIngress: the node has SetSSHIngress, which closes a VM's SSH
+	// ingress with its open connections and opens it again.
+	FeatureSSHIngress = "ssh_ingress"
 )
 
 // Has reports whether the node last reported feature.

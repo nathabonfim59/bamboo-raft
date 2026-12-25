@@ -125,7 +125,7 @@ func (s *Store) acceptSandboxStop(ctx context.Context, owner uuid.UUID, sandboxI
 		// it takes the row first (see lockRetentionTx); both set the lock
 		// timeout.
 		if suspend != nil {
-			if err := holdRetentionTx(ctx, tx, owner); err != nil {
+			if err := holdRetentionTx(ctx, tx, owner, sandboxID); err != nil {
 				return err
 			}
 		} else if err := setLockTimeoutTx(ctx, tx); err != nil {
@@ -485,7 +485,7 @@ func (s *Store) FinalizeSandboxStop(ctx context.Context, jobID uuid.UUID, worker
 	)
 	err := s.runTx(ctx, "finalize sandbox stop", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 

@@ -52,7 +52,7 @@ func (s *Store) FinalizeSandboxStopMissingDisk(ctx context.Context, jobID uuid.U
 	)
 	err := s.runTx(ctx, "finalize sandbox stop missing disk", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 

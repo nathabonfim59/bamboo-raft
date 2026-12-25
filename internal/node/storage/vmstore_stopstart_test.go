@@ -196,6 +196,32 @@ func TestPrepareStartReplacesFieldsButKeepsStopMarker(t *testing.T) {
 	}
 }
 
+// TestCommitEnvCleared: the kept variables go for good and nothing else does; a
+// VM without any is not written again.
+func TestCommitEnvCleared(t *testing.T) {
+	s, _ := stopTestStore(t)
+	id := "bx_22222222"
+	before := stopTestVM(t, s, id)
+	for range 2 {
+		if err := s.CommitEnvCleared(id); err != nil {
+			t.Fatal(err)
+		}
+		got, err := s.ReadVM(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got.Env) != 0 {
+			t.Fatalf("%d variables left", len(got.Env))
+		}
+		if got.Hostname != before.Hostname || got.Resources != before.Resources || got.VsockCID != before.VsockCID {
+			t.Fatalf("another field changed: %+v", got)
+		}
+	}
+	if err := s.CommitEnvCleared("bx_33333333"); err == nil {
+		t.Error("an unknown VM is no error")
+	}
+}
+
 func TestRevertStartRestoresTheOriginalFields(t *testing.T) {
 	s, _ := stopTestStore(t)
 	id := "bx_22222222"

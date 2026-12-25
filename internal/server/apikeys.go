@@ -30,7 +30,8 @@ const (
 	// it counted (last use and requests per day).
 	DefaultKeyUseFlushEvery = 10 * time.Second
 	// DefaultKeyRecheckEvery is how often an open command stream or process
-	// attach reads its key again, so a revoke ends it within 15 seconds.
+	// attach reads its key again, and a teammate's whether they may still use the
+	// sandbox, so a revoke or an unshare ends it within 15 seconds.
 	DefaultKeyRecheckEvery = 10 * time.Second
 	// keyUseFinalFlushTimeout bounds the last flush at shutdown.
 	keyUseFinalFlushTimeout = 5 * time.Second
@@ -54,6 +55,7 @@ type APIAuthStore interface {
 	APIKeyByDigest(ctx context.Context, keySHA256 [32]byte) (db.APIKey, error)
 	APIKeyByID(ctx context.Context, id uuid.UUID) (db.APIKey, error)
 	RecordKeyUse(ctx context.Context, uses map[uuid.UUID]db.KeyUse) error
+	PersonOrg(ctx context.Context, person, org uuid.UUID) (db.OrgMembership, error)
 }
 
 // apiKeyAuth authenticates every bearer request with one lookup of its key
@@ -148,7 +150,8 @@ func positiveOr(d, def time.Duration) time.Duration {
 // digest. A missing, malformed, unknown or revoked key is 401 unauthorized,
 // always the same answer and always after the same single query (a token
 // without the configured prefix never reaches the database); an expired
-// key is 403 api_key_expired. A database failure is a safe 500 before any
+// key is 403 api_key_expired, and a key whose account or org is suspended is
+// 403 org_suspended. A database failure is a safe 500 before any
 // effect, never a 401. The request's identity carries the key's scope, and
 // a [auth.KeyWatch] that long-lived responses use to check the key again.
 // The request path never writes: use is counted for the next flush.
@@ -183,6 +186,10 @@ func (a *apiKeyAuth) Middleware(next http.Handler) http.Handler {
 			apierr.WriteError(w, r, auth.KeyEndedError(auth.ErrKeyExpired, false))
 			return
 		}
+		if key.Suspended {
+			apierr.WriteError(w, r, auth.KeyEndedError(auth.ErrSuspended, false))
+			return
+		}
 		a.uses.record(key.ID, now)
 		ctx = auth.WithIdentity(r.Context(), keyIdentity(key))
 		ctx = auth.WithKeyWatch(ctx, a.watch)
@@ -215,8 +222,9 @@ func keyIdentity(key db.APIKey) auth.Identity {
 }
 
 // CheckKey implements auth.KeyChecker for open streams: one lookup by key
-// id. A key whose row is gone counts as revoked.
-func (a *apiKeyAuth) CheckKey(ctx context.Context, keyID string) error {
+// id, and one of the membership when wallet is not the key's own account. A
+// key whose row is gone counts as revoked.
+func (a *apiKeyAuth) CheckKey(ctx context.Context, keyID, wallet string) error {
 	id, err := uuid.Parse(keyID)
 	if err != nil {
 		return errors.New("server: identity key id is not a uuid")
@@ -231,6 +239,23 @@ func (a *apiKeyAuth) CheckKey(ctx context.Context, keyID string) error {
 		return auth.ErrKeyRevoked
 	case key.Expired(a.now()):
 		return auth.ErrKeyExpired
+	case key.Suspended:
+		return auth.ErrSuspended
+	case wallet == key.AccountID.String():
+		return nil
+	}
+	org, err := uuid.Parse(wallet)
+	if err != nil {
+		return errors.New("server: identity owner is not a uuid")
+	}
+	membership, err := a.store.PersonOrg(ctx, key.AccountID, org)
+	switch {
+	case errors.Is(err, db.ErrNotFound):
+		return auth.ErrMembershipEnded
+	case err != nil:
+		return fmt.Errorf("server: re-check membership: %s", safeErrorName(err))
+	case membership.SuspendedAt != nil:
+		return auth.ErrSuspended
 	}
 	return nil
 }

@@ -1,5 +1,6 @@
-# Release builds of the bbraft CLI (the client only; the server, node and guest
-# are installed with the Ansible roles in infra/ansible). CI runs GoReleaser on
+# Release builds: the bbraft CLI for every platform, and the server, node and
+# guest programs for Linux on x86-64, the only CPU they run on. The Ansible roles
+# in infra/ansible install those three. CI runs GoReleaser on
 # every v* tag (.github/workflows/ci.yml, job "release") and uploads:
 #
 #   Windows   bbraft_<version>_windows_{amd64,arm64}.zip
@@ -7,7 +8,13 @@
 #   Linux     bbraft_<version>_linux_{amd64,arm64}.tar.gz (for install.sh),
 #             .deb (Debian, Ubuntu), .rpm (Fedora, RHEL), .pkg.tar.zst (Arch),
 #             each for x86_64 and aarch64
+#   Servers   bbraft-server_<version>_linux_amd64, bbraft-node_..., bbraft-guest_...:
+#             the bare programs, so that a file's line in checksums.txt is the
+#             sha256 that the roles ask for (bbraft_node_binary_url takes the
+#             release's URL as it is)
 #   checksums.txt
+#
+# The guest image is not built here: docs/guest-image.md, "Publishing an image".
 #   install.sh, install.ps1  (scripts/install; one-line installers that read
 #             checksums.txt, so .../releases/latest/download/install.sh works)
 #
@@ -42,6 +49,30 @@ builds:
     ldflags: ["-s -w -X github.com/nathabonfim59/bamboo-raft/internal/version.Version={{ .Version }}"]
     goos: [darwin]
     goarch: [amd64, arm64]
+  - id: bbraft-server
+    main: ./cmd/bbraft-server
+    binary: bbraft-server
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/nathabonfim59/bamboo-raft/internal/version.Version=v{{ .Version }}"]
+    goos: [linux]
+    goarch: [amd64]
+  - id: bbraft-node
+    main: ./cmd/bbraft-node
+    binary: bbraft-node
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/nathabonfim59/bamboo-raft/internal/version.Version=v{{ .Version }}"]
+    goos: [linux]
+    goarch: [amd64]
+  - id: bbraft-guest
+    main: ./cmd/bbraft-guest
+    binary: bbraft-guest
+    env: [CGO_ENABLED=0]
+    flags: [-trimpath]
+    ldflags: ["-s -w -X github.com/nathabonfim59/bamboo-raft/internal/version.Version=v{{ .Version }}"]
+    goos: [linux]
+    goarch: [amd64]
 
 # One macOS binary for Intel and Apple silicon, replacing the two thin ones.
 universal_binaries:
@@ -66,6 +97,18 @@ archives:
     formats: [tar.gz]
     name_template: "{{ .ProjectName }}_{{ .Version }}_macos_universal"
     files: [LICENSE, README.md]
+  - id: bbraft-server
+    ids: [bbraft-server]
+    formats: [binary]
+    name_template: "{{ .Binary }}_{{ .Version }}_linux_{{ .Arch }}"
+  - id: bbraft-node
+    ids: [bbraft-node]
+    formats: [binary]
+    name_template: "{{ .Binary }}_{{ .Version }}_linux_{{ .Arch }}"
+  - id: bbraft-guest
+    ids: [bbraft-guest]
+    formats: [binary]
+    name_template: "{{ .Binary }}_{{ .Version }}_linux_{{ .Arch }}"
 
 # Native packages for Linux, next to the tar.gz archives.
 nfpms:

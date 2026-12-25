@@ -1,20 +1,31 @@
 #!/usr/bin/env bash
 # Verify a built image directory against its manifest.
 #
-#   images/verify.sh images/out/ubuntu-24.04-v2
+#   images/verify.sh [--no-qemu-img] images/out/ubuntu-24.04-v2
 #
-# Checks: manifest schema/id, exactly the four fixed artifact filenames, every
-# sha256 and size, that packages.json is JSON, and that root.qcow2 is a
-# standalone qcow2 whose virtual size matches the manifest. Exit nonzero on
-# any mismatch. The node performs the same checks in internal/node (A2).
+# Checks: manifest schema/id, exactly the four fixed artifact filenames plus,
+# from ubuntu-24.04-v7 on, inspector.cpio.zst (the manifest and the directory
+# must agree on it), every sha256 and size, that packages.json is JSON, and
+# that root.qcow2 is a standalone qcow2 whose virtual size matches the
+# manifest. Exit nonzero on any mismatch. The node performs the same checks in
+# internal/node (A2).
+#
+# --no-qemu-img is for a machine without QEMU, such as an Ansible controller. It
+# skips only the look inside root.qcow2 (format, virtual size, backing file,
+# qemu-img check); the file's sha256 and size are still checked.
 set -euo pipefail
 
 usage() {
 	cat <<'EOF'
-usage: images/verify.sh <image-dir>
+usage: images/verify.sh [--no-qemu-img] <image-dir>
 EOF
 }
 
+qemu_img=1
+if [ "${1:-}" = --no-qemu-img ]; then
+	qemu_img=0
+	shift
+fi
 case "${1:-}" in
 --help | -h)
 	usage
@@ -33,7 +44,9 @@ manifest="$dir/manifest.json"
 	printf 'verify: %s/manifest.json is missing\n' "$dir" >&2
 	exit 1
 }
-for tool in jq sha256sum stat qemu-img; do
+tools=(jq sha256sum stat)
+[ "$qemu_img" = 0 ] || tools+=(qemu-img)
+for tool in "${tools[@]}"; do
 	command -v "$tool" >/dev/null 2>&1 || {
 		printf 'verify: missing tool %s\n' "$tool" >&2
 		exit 1
@@ -82,14 +95,21 @@ fi
 # END UNPINNED TEST IMAGE CONSISTENCY
 
 # Fixed filenames only: no host paths and no surprises in the version directory.
-expected=$(printf '%s\n' initrd kernel packages.json root.qcow2)
-actual=$(jq -r '.artifacts | keys[]' "$manifest" | sort)
+# inspector.cpio.zst is optional: images before ubuntu-24.04-v7 have none.
+names=(initrd kernel packages.json root.qcow2)
+if [ "$(jq -r '.artifacts | has("inspector.cpio.zst")' "$manifest")" = true ]; then
+	names=(initrd inspector.cpio.zst kernel packages.json root.qcow2)
+elif [ -e "$dir/inspector.cpio.zst" ]; then
+	die "inspector.cpio.zst is not in the manifest"
+fi
+expected=$(printf '%s\n' "${names[@]}")
+actual=$(jq -r '.artifacts | keys[]' "$manifest" | LC_ALL=C sort)
 [ "$actual" = "$expected" ] || die "artifact set is
 $actual
 want
 $expected"
 
-for name in kernel initrd root.qcow2 packages.json; do
+for name in "${names[@]}"; do
 	file="$dir/$name"
 	[ -f "$file" ] || die "missing artifact $name"
 	want_size=$(jq -r --arg name "$name" '.artifacts[$name].size' "$manifest")
@@ -102,7 +122,13 @@ done
 
 [ -s "$dir/kernel" ] || die "kernel is empty"
 [ -s "$dir/initrd" ] || die "initrd is empty"
+[ ! -e "$dir/inspector.cpio.zst" ] || [ -s "$dir/inspector.cpio.zst" ] || die "inspector.cpio.zst is empty"
 jq empty "$dir/packages.json" || die "packages.json is not valid JSON"
+
+if [ "$qemu_img" = 0 ]; then
+	printf 'verify: %s ok (%s); root.qcow2 was not opened (--no-qemu-img)\n' "$id" "$dir"
+	exit 0
+fi
 
 want_virtual=$(jq -r '.root.virtualSizeBytes' "$manifest")
 info=$(qemu-img info --output=json "$dir/root.qcow2") || die "qemu-img info failed"

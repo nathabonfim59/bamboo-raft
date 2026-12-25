@@ -108,7 +108,10 @@ The role also does three kinds of upkeep:
   `detached`) or `-logs.process-retention-hours` (mode `process`). A
   command that is running, or whose row another transaction holds at that
   moment, is not touched (the next sweep takes it). Usage rows older than 48
-  hours go in the same pass. The objects that held the deleted output are not
+  hours go in the same pass, and closed stretches of
+  [machine time](api.md#machine-time) that ended more than
+  `-logs.usage-retention-days` ago (at most 200 to a transaction). The objects
+  that held the deleted output are not
   deleted here: once their rows are gone, the collector's own sweep deletes the
   objects without a row that are older than 24 hours. One server at a time does
   the retention sweep.
@@ -120,6 +123,7 @@ The role also does three kinds of upkeep:
 | `-logs.command-retention-days` | `BBRAFT_LOGS_COMMAND_RETENTION_DAYS` | days a finished record of the modes `sync`, `stream` and `detached` is kept, default `90`, at least 1. There is no "keep for ever" |
 | `-logs.process-retention-hours` | `BBRAFT_LOGS_PROCESS_RETENTION_HOURS` | hours a finished record of mode `process` is kept, default `72`, at least 1 |
 | `-logs.agent-result-retention-days` | `BBRAFT_LOGS_AGENT_RESULT_RETENTION_DAYS` | days a sandbox goes without a new agent event before its tool results over 1 KB are replaced in the server's events, default `7`, at least 1 |
+| `-logs.usage-retention-days` | `BBRAFT_LOGS_USAGE_RETENTION_DAYS` | days a closed stretch of [machine time](api.md#machine-time) is kept after it ended, default `365`, at least 31. What is deleted stays deleted when the number is raised |
 
 **Database connections.** The role opens two handles. The main one may use up
 to 32 connections: the collector uses up to 8 per node, and the mover, the
@@ -218,51 +222,52 @@ to install when the database allows fewer
 ([bbraft_server](../infra/ansible/roles/bbraft_server/README.md#connection-check)).
 
 The pool of a role is pgxpool's default: the larger of 4 and the number of CPUs
-of the host, written **P** below. The `logs` role is the exception, with two
-pools of 32 and 4. A `pool_max_conns` in the database URL wins for every pool,
-the logs role's two included. A connection outside a pool is a dedicated one
-that a pool slot never serves: a `LISTEN` session, a session advisory lock, or
-a guard that keeps one sandbox to one worker.
+of the host, written **P** below. Some roles have a pool of a fixed size too, and
+the `logs` role has two of 32 and 4 instead. A `pool_max_conns` in the database
+URL wins for every pool, the fixed ones included. A connection outside a pool is
+a dedicated one that a pool slot never serves: a `LISTEN` session, a session
+advisory lock, or a guard that keeps one sandbox to one worker.
 
 | Role | Pool | Outside the pool | Most at once |
 |---|---|---|---|
 | `api` | P, and 8 for the event streams | 1 `LISTEN` for node changes, 1 for the event streams | P + 10 |
 | `nodehub` | P | none | P |
-| `lifecycle` | P | 2 job listeners; 48 sandbox guards: 2 main workers and 32 starts that clone (at most 8 for one account, inside the 32), 8 environment jobs, 4 setup-script looks, 1 reaper and 1 deletion step | P + 50 |
+| `lifecycle` | P, and 18 for the agent command dispatcher | 2 job listeners, 1 `LISTEN` for agent commands; 48 sandbox guards: 2 main workers and 32 starts that clone (at most 8 for one account, inside the 32), 8 environment jobs, 4 setup-script looks, 1 reaper and 1 deletion step | P + 69 |
 | `edge` | P | 1 `LISTEN` for routes; with `-edge.tls-mode acme` also 1 for certificates and 1 renewal lock | P + 1 (P + 3 with acme) |
 | `webhooks` | P | 2 `LISTEN` (webhook and telemetry fan-out) | P + 2 |
-| `logs` | 32 + 4 | 3 locks (spool mover, object sweep, retention sweep) | 39 |
+| `logs` | 32 + 4 | 4 locks (spool mover, object sweep, retention sweep, agent retention sweep) | 40 |
 
 These are the largest numbers the code allows, not the usual ones: a guard is
 held only while a sandbox is being started, stopped, deleted or repaired, and a
-quiet install uses a fraction. The install check is meant to count them, so an
-install never finds out at three in the morning that the starts of a busy hour
-did not fit (in this release it counts fewer: see below the table). With every
-role in one process (`-roles all`):
+quiet install uses a fraction. They are what the check counts, so an install
+never finds out at three in the morning that the starts of a busy hour did not
+fit. With every role in one process (`-roles all`):
 
 | CPUs of the host | without the edge | with the edge | edge with ACME |
 |---|---|---|---|
-| 2 or 4 | 117 | 122 | 124 |
-| 8 | 133 | 142 | 144 |
-| 16 | 165 | 182 | 184 |
-| 32 | 229 | 262 | 264 |
+| 2 or 4 | 137 | 142 | 144 |
+| 8 | 153 | 162 | 164 |
+| 16 | 185 | 202 | 204 |
+| 32 | 249 | 282 | 284 |
 
-**In this release the real numbers are higher than the table.** The table leaves out the agent
-dispatcher's pool and its `LISTEN` and a fourth `logs` lock: with every role at 8 CPUs the code can
-hold about 153 connections, about 20 more than the table says. The `bbraft_server` role's install
-check counts fewer still, 124 at 8 CPUs, because it also leaves out the event streams' pool and
-`LISTEN`. Both are corrected in the next release. Until then, set `max_connections` to **300 or
-more** on a host that runs every role.
+The `aiproxy` role is not part of `all`; a process that runs it holds one more
+pool of P.
 
 PostgreSQL keeps `superuser_reserved_connections` (3 by default) for itself, and
 `psql` sessions, backups and every further server host of the same database
 need room too. So `max_connections` is at least the total of all the processes,
 plus what else connects, plus 3. PostgreSQL's own default of 100 is **not**
-enough for the default install; the `postgres` role's default of 200 is not enough on
-large hosts that run every role, so set `postgres_max_connections` to 300 or more. A host that runs
+enough for the default install; the `postgres` role sets 300. A host that runs
 fewer roles needs the sum of those rows only. A `pool_max_conns` of, say, 6 in
-the URL shrinks every pool to 6 (a `logs` process to 6 + 6 + 3), at the cost of
+the URL shrinks every pool to 6 (a `logs` process to 6 + 6 + 4), at the cost of
 fewer queries at once.
+
+**Upgrading from a build whose tables were lower** (133 at 8 CPUs, the
+`postgres` role at 200): the next run of the `postgres` role raises
+`max_connections` to 300 and restarts PostgreSQL, a short planned interruption
+in which requests that need the database fail. A database you size by hand
+(another server, a managed one, your own `postgres_max_connections`) is not
+changed: compare its figure with the tables above before you upgrade.
 
 One connection is not counted because the code does not bound it: with
 `-lifecycle.rebalance`, a create that frees disk by evicting stopped sandboxes
@@ -270,6 +275,15 @@ takes a guard, one dedicated connection, for each sandbox it evicts, one sandbox
 time, in the `api` role while it deletes the node's copy. Every create that is
 rebalancing at that moment holds one, and the number of those is not bounded.
 Leave some room when you turn rebalancing on.
+
+## Install admins
+
+`-auth.admin-accounts` (`BBRAFT_AUTH_ADMIN_ACCOUNTS`) is a comma list of
+personal account names, empty by default. At every start the `api` role makes
+exactly those accounts the install admins, who can create and suspend accounts
+([accounts](accounts.md)); an account that left the list loses it. A name that
+no account has is logged and no account is created for it, so name the `owner`
+of a key in the keys file for the first admin.
 
 ## Required inputs
 
@@ -537,6 +551,9 @@ See [quotas and rate limits](quotas.md). These belong to the `api` role.
 | `-server.event-streams-per-account` | `BBRAFT_SERVER_EVENT_STREAMS_PER_ACCOUNT` | `16` open event streams per account on one api instance |
 | `-server.event-streams-max` | `BBRAFT_SERVER_EVENT_STREAMS_MAX` | `1000` open event streams per api instance |
 | `-server.trusted-proxies` | `BBRAFT_SERVER_TRUSTED_PROXIES` | empty (`X-Forwarded-For` ignored) |
+| `-api.org-header-aliases` | `BBRAFT_API_ORG_HEADER_ALIASES` | empty (only `X-Bbraft-Org` picks the wallet by header); a comma list of other header names that do |
+| `-api.seconds-per-dollar` | `BBRAFT_API_SECONDS_PER_DOLLAR` | `0` (no price); the billable machine-seconds one dollar buys, for the `dollars` of usage and cost ([machine time](api.md#machine-time)) |
+| `-api.snapshot-download` | `BBRAFT_API_SNAPSHOT_DOWNLOAD` | `false`; `true` lets `GET /snapshots/{snapshotId}/download` answer signed URLs of the object store, which show tenants its endpoint, bucket, access key id and object keys ([signed URLs of a snapshot](api.md#signed-urls-of-a-snapshot)) |
 
 ## Authentication bootstrap
 
@@ -559,7 +576,8 @@ A storage failure in step 2 is a safe `500 http_500` before any handler
 effect, never a silent `401`. Foreign-owner resources answer the same `404`
 as missing ones. Open command streams and process attaches read their key
 again every 10 seconds by its id and end with an `api_key_revoked` or
-`api_key_expired` error frame. Guest calls have no key: they keep their own
+`api_key_expired` error frame; a teammate's stream in an organization's sandbox
+also reads whether they may still use it. Guest calls have no key: they keep their own
 allowlist and are never looked up.
 
 ### Route table
@@ -1534,8 +1552,33 @@ in a copy of it that is dropped at its end. So the role in
 parallel; one that measures time, memory or the state of the whole process uses
 `dbtest.OpenAlone` and says why. The tests that run whole server roles take the
 connection string of their copy from `dbtest.NewDatabase`. Each of those needs
-many connections, so only the few that mostly wait are parallel: with all of
-them, PostgreSQL's default limit of 100 connections is not enough.
+many connections.
+
+**PostgreSQL's default `max_connections` of 100 is not enough for the suite.**
+Five tests of `internal/server` that run whole server roles at once take more on
+their own, and other packages run at the same time. Measured on 8 CPUs with the
+limit at 500 and no connection refused:
+
+| What ran | Most connections at once |
+|---|---|
+| those five tests alone, three times each | 106 |
+| every package with the race detector, first pass | 107 |
+| every package with the race detector, second pass | 105 |
+
+Every pool grows with the number of CPUs, so a larger host takes more. The test
+machines set 500, which needs a restart of PostgreSQL. On a throwaway test
+machine a script does both when the limit is lower:
+
+```sh
+BBRAFT_TEST_DATABASE_URL=postgres://... sh scripts/test-db-connections.sh --test-machine
+```
+
+It needs a superuser role, the server on the same machine and `sudo` without a
+password. Anywhere else, set `max_connections` yourself and restart PostgreSQL.
+
+With `BBRAFT_TEST_REQUIRE_ALL=1` a server that allows fewer than 300 (about 2.8
+times the measured peak) fails at the first test that asks for a database,
+instead of at random in the middle of the run with `too many clients`.
 
 The template stays for the next run, about 8 MB for each set of migrations. To
 remove the templates, and the copies of runs that were killed, while no tests

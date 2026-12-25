@@ -118,6 +118,7 @@ func (s *desktopFakeStore) HostDesktop(ctx context.Context, owner uuid.UUID, id 
 // desktopFakeTicket is one stored open ticket.
 type desktopFakeTicket struct {
 	sandbox string
+	person  uuid.UUID
 	kind    db.ViewKind
 	epoch   uint
 	sha     []byte
@@ -141,7 +142,7 @@ func (s *desktopFakeStore) HostBrowser(ctx context.Context, owner uuid.UUID, id 
 }
 
 // IssueOpenTicket keeps the ticket at the view's current epoch.
-func (s *desktopFakeStore) IssueOpenTicket(ctx context.Context, owner uuid.UUID, id string, kind db.ViewKind, sha []byte) error {
+func (s *desktopFakeStore) IssueOpenTicket(ctx context.Context, owner, person uuid.UUID, id string, kind db.ViewKind, sha []byte) error {
 	if s.ticketErr != nil {
 		return s.ticketErr
 	}
@@ -152,7 +153,7 @@ func (s *desktopFakeStore) IssueOpenTicket(ctx context.Context, owner uuid.UUID,
 	if kind == db.ViewBrowser {
 		epoch = s.browsers[id].TokenEpoch
 	}
-	s.tickets = append(s.tickets, desktopFakeTicket{sandbox: id, kind: kind, epoch: epoch, sha: sha})
+	s.tickets = append(s.tickets, desktopFakeTicket{sandbox: id, person: person, kind: kind, epoch: epoch, sha: sha})
 	return nil
 }
 

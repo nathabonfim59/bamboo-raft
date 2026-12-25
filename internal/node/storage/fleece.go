@@ -110,7 +110,7 @@ func (s *Store) fleeceTemplate(ctx context.Context, virtualSize uint64) (*os.Fil
 // openFleeceTemplate opens and checks an existing template. A missing file
 // wraps fs.ErrNotExist.
 func (s *Store) openFleeceTemplate(name string, virtualSize uint64) (*os.File, error) {
-	f, err := s.root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	f, err := openChecked(s.root, name, os.O_RDONLY, false)
 	if err != nil {
 		return nil, fmt.Errorf("storage: open fleece template %s: %w", name, err)
 	}
@@ -118,8 +118,6 @@ func (s *Store) openFleeceTemplate(name string, virtualSize uint64) (*os.File, e
 	switch {
 	case err != nil:
 		err = fmt.Errorf("storage: stat fleece template %s: %w", name, err)
-	case !info.Mode().IsRegular():
-		err = fmt.Errorf("storage: fleece template %s is not a regular file", name)
 	case info.Size() > maxFleeceTemplate:
 		err = fmt.Errorf("storage: fleece template %s is %d bytes, over %d", name, info.Size(), maxFleeceTemplate)
 	default:

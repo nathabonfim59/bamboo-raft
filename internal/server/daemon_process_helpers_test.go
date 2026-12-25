@@ -11,12 +11,14 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +34,7 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/db/dbtest"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodefake"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodelink"
+	"github.com/nathabonfim59/bamboo-raft/internal/server"
 	"github.com/nathabonfim59/bamboo-raft/internal/testport"
 )
 
@@ -440,7 +443,8 @@ func readDaemonProcessFile(t *testing.T, path string) string {
 
 // sweep runs after every child and the node link are stopped. It proves the
 // children were reaped and checks every captured log for credentials or
-// sentinels before the inspection store closes.
+// sentinels before the inspection store closes. After a failure it prints what
+// tells the cause.
 func (f *daemonProcessFixture) sweep(t *testing.T) {
 	t.Helper()
 	for name, process := range f.processes {
@@ -451,6 +455,31 @@ func (f *daemonProcessFixture) sweep(t *testing.T) {
 		if label, hit := f.secrets.hit(f.secrets.logs, []byte(process.log.String())); hit {
 			t.Errorf("%s: log leaked %s", name, label)
 		}
+	}
+	if t.Failed() {
+		f.serverFlakeReport(t)
+	}
+}
+
+// serverFlakeReport prints the jobs that had trouble and, for each child, its
+// exit code and the end of its log. A log that holds a known secret is
+// withheld whole.
+func (f *daemonProcessFixture) serverFlakeReport(t *testing.T) {
+	t.Helper()
+	server.ServerFlakeLogJobs(t, f.inspection, "")
+	for _, name := range slices.Sorted(maps.Keys(f.processes)) {
+		process := f.processes[name]
+		if !process.exited() {
+			continue // sweep reported it
+		}
+		log := process.log.String()
+		if label, hit := f.secrets.hit(f.secrets.logs, []byte(log)); hit {
+			t.Logf("%s: exit code %d, log withheld (carries %s)", name, process.exitCode(), label)
+			continue
+		}
+		tail, dropped := server.ServerFlakeTail(log)
+		t.Logf("%s: exit code %d, %d lines of the log's end dropped as possible credentials, the rest:\n%s",
+			name, process.exitCode(), dropped, tail)
 	}
 }
 

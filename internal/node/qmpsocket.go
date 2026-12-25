@@ -1,8 +1,8 @@
 package node
 
-// removeStaleQMPSocket removes the qmp.sock a non-jailed QEMU of VM id left
-// in its VM directory. QEMU unlinks it on a clean quit, but a crashed or
-// killed QEMU does not, and the launch refuses an existing socket, so the VM
+// removeStaleQMPSocket removes the qmp.sock and tty.sock a non-jailed QEMU of
+// VM id left in its VM directory. QEMU unlinks them on a clean quit, but a
+// crashed or killed QEMU does not, and the launch refuses either, so the VM
 // could never start again. Callers have proven that QEMU gone: settleJail
 // for a process handle of ours (exit watcher, stop, failed boot, maintenance
 // end) and restart recovery for a recorded QEMU found dead. Nothing that
@@ -14,7 +14,7 @@ func (m *Manager) removeStaleQMPSocket(id string) {
 	if m.jail != nil {
 		return
 	}
-	if err := m.store.RemoveStaleQMPSocket(id); err != nil {
-		m.log.Warn("node: stale QMP socket kept; a start refuses it", "sandbox", id, "error", err)
+	if err := m.store.RemoveStaleSockets(id); err != nil {
+		m.log.Warn("node: stale QMP or console socket kept; a start refuses it", "sandbox", id, "error", err)
 	}
 }

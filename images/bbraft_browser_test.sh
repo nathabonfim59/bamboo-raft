@@ -15,6 +15,15 @@ fail() {
 	failures=$((failures + 1))
 }
 
+# The interpreter the fake Xvfb runs. A python3 on PATH can be a version
+# manager's shim, which writes its cache into the HOME this test inspects (and
+# finds no interpreter there); the interpreter names itself.
+python=$(python3 -c 'import sys; print(sys.executable)') || python=
+[ -x "$python" ] || {
+	printf 'bbraft_browser_test: no usable python3\n' >&2
+	exit 1
+}
+
 root=$(mktemp -d)
 pgids=()
 cleanup() {
@@ -34,7 +43,7 @@ new_case() {
 echo "$tool \$*" >>"$T/log"
 if [ "$tool" = Xvfb ]; then
 	mkdir -p "$T/x11/.X11-unix"
-	exec python3 -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); time.sleep(300)' "$T/x11/.X11-unix/X1"
+	exec "$python" -c 'import socket,sys,time; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); time.sleep(300)' "$T/x11/.X11-unix/X1"
 fi
 if [ -e "$T/$tool.die" ]; then exit 3; fi
 exec sleep 300

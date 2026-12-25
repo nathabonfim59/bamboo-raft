@@ -54,6 +54,7 @@ const (
 	CodeFileTooLarge            = "file_too_large"
 	CodeRateLimited             = "rate_limited"
 	CodeLimitReached            = "limit_reached"
+	CodeMemberLimitReached      = "member_limit_reached"
 	CodeIPRateLimitExceeded     = "IP_RATE_LIMIT_EXCEEDED"
 	CodeSandboxDirectFailed     = "sandbox_direct_failed"
 	CodeNoReadyMachine          = "no_ready_machine"
@@ -122,6 +123,22 @@ const (
 	// CodeTTLLimitExceeded reports an auto-stop longer than the account's
 	// quota profile allows, or none where it requires one. It answers 400.
 	CodeTTLLimitExceeded = "ttl_limit_exceeded"
+	// CodeBaseImageFile reports a read of a snapshot's file that is unchanged
+	// from the base image, which a snapshot does not hold. It answers 409.
+	CodeBaseImageFile = "base_image_file"
+	// CodeIsSymlink reports a read of a snapshot path that is a symlink or goes
+	// through one: symlinks are never followed. It answers 409.
+	CodeIsSymlink = "is_symlink"
+	// CodeSnapshotUnreadable reports a snapshot whose files no node of this
+	// server can read; error.details.reason says why. It answers 409.
+	CodeSnapshotUnreadable = "snapshot_unreadable"
+	// CodeDownloadUnavailable reports a server that hands out no signed URLs of a
+	// snapshot's data: no object store, one that cannot sign, or the operator's
+	// switch is off (-api.snapshot-download). It answers 409.
+	CodeDownloadUnavailable = "download_unavailable"
+	// CodeRangeNotSatisfiable reports a Range that starts past the end of the
+	// file. It answers 416 with Content-Range.
+	CodeRangeNotSatisfiable = "range_not_satisfiable"
 	// CodeSandboxBusy reports a stop, resume or delete that waited too long
 	// for other work on the sandbox. Nothing was changed. It answers 503 with
 	// Retry-After.
@@ -143,8 +160,10 @@ const (
 	// that is refused: the message names the field and the rule, never a
 	// value. It answers 400.
 	CodeInvalidEnvironment = "invalid_environment"
-	// CodeInvalidAccess reports a non-null access member of an environment
-	// update, which is not supported yet. It answers 400.
+	// CodeInvalidAccess reports an access member of an environment that cannot
+	// be applied: on a personal environment, without restricted, with members
+	// while opening it, or a list with a repeated id or one that is no member of
+	// the org. It answers 400.
 	CodeInvalidAccess = "invalid_access"
 	// CodeAIProxyOff reports proxyAiCredentials set to true, which needs the
 	// AI credentials proxy that this server does not have. It answers 400.
@@ -161,9 +180,12 @@ const (
 	// names. It answers 409.
 	CodeInUse = "in_use"
 	// CodeNotOrgMember reports an organization that does not exist or that the
-	// caller does not belong to; there are no organizations yet, so every
-	// organization is one. It answers 403.
+	// caller does not belong to, the two being one answer. It answers 403.
 	CodeNotOrgMember = "not_org_member"
+	// CodeAmbiguousOrg reports an organization named by a name that two or more
+	// of the caller's organizations share (in any case); the id picks one. It
+	// answers 409.
+	CodeAmbiguousOrg = "ambiguous_org"
 	// CodeIsDefault reports a delete of the default or the last environment.
 	// It answers 409.
 	CodeIsDefault = "is_default"
@@ -193,6 +215,51 @@ const (
 	// CodeAPIKeyOrgMismatch reports an org key on a request that names another
 	// wallet than its org. It answers 403.
 	CodeAPIKeyOrgMismatch = "api_key_org_mismatch"
+
+	// CodeOwnerOnly reports an action only the sandbox's creator may take, asked
+	// by another member of its org. It answers 403.
+	CodeOwnerOnly = "owner_only"
+	// CodeSandboxPrivate reports the use of an org sandbox that is private to
+	// its creator. It answers 403.
+	CodeSandboxPrivate = "sandbox_private"
+	// CodeNotOrgSandbox reports shared visibility in a personal wallet. It
+	// answers 400.
+	CodeNotOrgSandbox = "not_org_sandbox"
+	// CodeNameTaken reports a save under a name another member of the org
+	// holds. It answers 409.
+	CodeNameTaken = "name_taken"
+	// CodeEnvironmentRequired reports a create that names no environment with
+	// a key limited to several, none of them the default;
+	// error.details.environments lists their names. It answers 400.
+	CodeEnvironmentRequired = "environment_required"
+	// CodeEnvironmentForbidden reports a create, resume, fork or recovery with an
+	// org environment whose access list leaves the caller out. It answers 403.
+	CodeEnvironmentForbidden = "environment_forbidden"
+
+	// CodeOrgNotEmpty reports the delete of an org that still has a sandbox or
+	// a saved snapshot. It answers 409.
+	CodeOrgNotEmpty = "org_not_empty"
+	// CodeOwnerCannotLeave reports an org owner who asks to leave or to stop
+	// being the owner; a transfer comes first. It answers 409.
+	CodeOwnerCannotLeave = "owner_cannot_leave"
+	// CodeInvalidRole reports a member or invite role other than admin and
+	// member. It answers 400.
+	CodeInvalidRole = "invalid_role"
+	// CodeInviteInvalid reports an invite code that is unknown, expired, used
+	// or revoked, the four being one answer. It answers 404.
+	CodeInviteInvalid = "invite_invalid"
+	// CodeAlreadyMember reports an invite accepted by a member of its org. It
+	// answers 409 and leaves the code unused.
+	CodeAlreadyMember = "already_member"
+	// CodeCreatorIsMember reports the reassignment of a sandbox whose creator
+	// is still a member of the org. It answers 409.
+	CodeCreatorIsMember = "creator_is_member"
+	// CodeSandboxHoldsLogins reports the reassignment of a sandbox that holds
+	// its creator's logins. It answers 409.
+	CodeSandboxHoldsLogins = "sandbox_holds_logins"
+	// CodeSandboxHoldsMemory reports the reassignment of a sandbox with a
+	// memory snapshot, which holds what its creator had in RAM. It answers 409.
+	CodeSandboxHoldsMemory = "sandbox_holds_memory"
 
 	// CodeInvalidRequest: a request that breaks a rule the schema cannot
 	// express, such as a prompt naming both a new and an existing

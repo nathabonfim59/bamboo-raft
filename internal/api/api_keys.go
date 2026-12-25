@@ -75,6 +75,8 @@ type APIKeyStore interface {
 	APIKeyCreated(ctx context.Context, owner, id uuid.UUID) ([]db.CreatedSandbox, error)
 	Sandbox(ctx context.Context, owner uuid.UUID, id string) (db.Sandbox, error)
 	Environment(ctx context.Context, owner, id uuid.UUID) (db.Environment, error)
+	PersonOrgs(ctx context.Context, person uuid.UUID) ([]db.OrgMembership, error)
+	APIKeyMeters(ctx context.Context, person uuid.UUID, keyIDs []uuid.UUID, since, until time.Time) (map[uuid.UUID]db.UsageMeter, error)
 }
 
 var _ APIKeyStore = (*db.Store)(nil)
@@ -90,6 +92,8 @@ type APIKeyOptions struct {
 	Logger *slog.Logger
 	// Now is the clock; nil is time.Now. It is a test seam.
 	Now func() time.Time
+	// SecondsPerDollar is the price of machine time, as in [CoreOptions].
+	SecondsPerDollar int64
 }
 
 // APIKeyHandlers serves the key routes.
@@ -98,6 +102,8 @@ type APIKeyHandlers struct {
 	prefix string
 	logger *slog.Logger
 	now    func() time.Time
+	// secondsPerDollar is APIKeyOptions.SecondsPerDollar.
+	secondsPerDollar int64
 }
 
 // NewAPIKeyHandlers validates options and returns the key handlers. Register
@@ -109,6 +115,9 @@ func NewAPIKeyHandlers(options APIKeyOptions) (*APIKeyHandlers, error) {
 	if options.Prefix == "" {
 		return nil, errors.New("api: api keys need a key prefix")
 	}
+	if options.SecondsPerDollar < 0 {
+		return nil, errors.New("api: api keys need a price that is not negative")
+	}
 	logger := options.Logger
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
@@ -117,7 +126,9 @@ func NewAPIKeyHandlers(options APIKeyOptions) (*APIKeyHandlers, error) {
 	if now == nil {
 		now = time.Now
 	}
-	return &APIKeyHandlers{store: options.Store, prefix: options.Prefix, logger: logger, now: now}, nil
+	return &APIKeyHandlers{
+		store: options.Store, prefix: options.Prefix, logger: logger, now: now, secondsPerDollar: options.SecondsPerDollar,
+	}, nil
 }
 
 // RegisterAPIKeys adds the key routes to mux. The server owns the middleware
@@ -133,9 +144,8 @@ func RegisterAPIKeys(mux authz.Mux, h *APIKeyHandlers) {
 // KeyWalletError is the refusal of a request whose key is bound to an org and
 // whose resolved wallet is another one: 403 api_key_org_mismatch. It returns
 // nil for a request the key may make: a personal key, or a wallet that is the
-// key's org. wallet is the id of the account the request resolved to.
-//
-// TODO(B4): wallet resolution (orgs) calls this with the wallet it picked.
+// key's org. wallet is the id of the account the request resolved to;
+// [WalletResolver.Resolve] calls it with the wallet a request names.
 func KeyWalletError(identity auth.Identity, wallet string) *apierr.Error {
 	if identity.OrgID == "" || strings.EqualFold(identity.OrgID, wallet) {
 		return nil
@@ -170,8 +180,8 @@ type APIKeyRequestUsage struct {
 	WindowDays int   `json:"windowDays"`
 }
 
-// APIKeyCost is what a key's sandboxes cost this month. Until usage periods
-// exist (include=cost) it is zero.
+// APIKeyCost is what the sandboxes a key created cost this month
+// (include=cost).
 type APIKeyCost struct {
 	Since   time.Time `json:"since"`
 	Seconds int64     `json:"seconds"`
@@ -250,8 +260,7 @@ type apiKeyInclude struct {
 }
 
 // parseAPIKeyInclude reads the include query: running and cost, comma
-// separated. Until usage periods exist both answer zero. Any other value, and
-// any other query parameter, is invalid_query.
+// separated. Any other value, and any other query parameter, is invalid_query.
 func parseAPIKeyInclude(r *http.Request) (apiKeyInclude, *apierr.Error) {
 	var inc apiKeyInclude
 	values, apiErr := coreParseQuery(r)
@@ -363,8 +372,9 @@ func scopeList(ids []string) any {
 	return slices.Clone(ids)
 }
 
-// wireKey is the wire form of k with usage u.
-func (h *APIKeyHandlers) wireKey(k db.APIKey, u db.APIKeyUsage, inc apiKeyInclude) APIKey {
+// wireKey is the wire form of k with usage u and, for running and cost, what
+// meter measured of its sandboxes this month.
+func (h *APIKeyHandlers) wireKey(k db.APIKey, u db.APIKeyUsage, meter db.UsageMeter, inc apiKeyInclude) APIKey {
 	now := h.now()
 	expired := k.Expired(now)
 	environments := idStrings(k.EnvironmentIDs)
@@ -398,16 +408,23 @@ func (h *APIKeyHandlers) wireKey(k db.APIKey, u db.APIKeyUsage, inc apiKeyInclud
 			Grandfathered: k.Grandfathered,
 		},
 	}
-	// running and cost need the usage periods of a later milestone; until
-	// then a requested field answers its zero value.
 	if inc.running {
-		out.Running = new(0)
+		out.Running = new(meter.Open)
 	}
 	if inc.cost {
-		utc := now.UTC()
-		out.Cost = &APIKeyCost{Since: time.Date(utc.Year(), utc.Month(), 1, 0, 0, 0, 0, time.UTC)}
+		out.Cost = new(APIKeyCost(machineCost(meter, monthStart(now), h.secondsPerDollar)))
 	}
 	return out
+}
+
+// meters reads this month's usage periods of the keys, when inc asks for a
+// figure that needs them.
+func (h *APIKeyHandlers) meters(ctx context.Context, owner uuid.UUID, keyIDs []uuid.UUID, inc apiKeyInclude) (map[uuid.UUID]db.UsageMeter, error) {
+	if !inc.running && !inc.cost {
+		return nil, nil
+	}
+	now := h.now()
+	return h.store.APIKeyMeters(ctx, owner, keyIDs, monthStart(now), now)
 }
 
 // wireKeys is the wire form of keys, with their usage.
@@ -424,8 +441,12 @@ func (h *APIKeyHandlers) wireKeys(ctx context.Context, owner uuid.UUID, keys []d
 	if err != nil {
 		return nil, err
 	}
+	meters, err := h.meters(ctx, owner, keyIDs, inc)
+	if err != nil {
+		return nil, err
+	}
 	for _, k := range keys {
-		out = append(out, h.wireKey(k, usages[k.ID], inc))
+		out = append(out, h.wireKey(k, usages[k.ID], meters[k.ID], inc))
 	}
 	return out, nil
 }
@@ -723,8 +744,9 @@ func (h *APIKeyHandlers) create(w http.ResponseWriter, r *http.Request) {
 }
 
 // checkScopeTargets proves that the sandboxes and environments a new key is
-// limited to exist and are the account's, and returns the environment ids.
-// One that is not is db.ErrNotFound, as a missing sandbox is.
+// limited to exist and are the account's, and returns the environment ids. An
+// environment may also be one of the person's orgs' that they may use. One that
+// is neither is db.ErrNotFound, as a missing sandbox is.
 func (h *APIKeyHandlers) checkScopeTargets(ctx context.Context, owner uuid.UUID, in apiKeyCreateInput) ([]uuid.UUID, error) {
 	for _, id := range in.sandboxIDs {
 		if !ids.ValidSandbox(id) {
@@ -740,12 +762,40 @@ func (h *APIKeyHandlers) checkScopeTargets(ctx context.Context, owner uuid.UUID,
 		if err != nil {
 			return nil, db.ErrNotFound
 		}
-		if _, err := h.store.Environment(ctx, owner, id); err != nil {
+		_, err = h.store.Environment(ctx, owner, id)
+		if errors.Is(err, db.ErrNotFound) {
+			err = h.checkOrgEnvironment(ctx, owner, id)
+		}
+		if err != nil {
 			return nil, err
 		}
 		environments = append(environments, id)
 	}
 	return environments, nil
+}
+
+// checkOrgEnvironment is nil when id is an environment of one of the person's
+// orgs that they may use, and db.ErrNotFound when it is not: an access list
+// that leaves them out answers as a missing environment does.
+func (h *APIKeyHandlers) checkOrgEnvironment(ctx context.Context, person, id uuid.UUID) error {
+	orgs, err := h.store.PersonOrgs(ctx, person)
+	if err != nil {
+		return err
+	}
+	for _, org := range orgs {
+		env, err := h.store.Environment(ctx, org.ID, id)
+		if errors.Is(err, db.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if env.Access.Allows(org.Role, person) {
+			return nil
+		}
+		break
+	}
+	return db.ErrNotFound
 }
 
 // writeSecret answers a create or a rotate with the key, its one-time secret
@@ -765,7 +815,7 @@ func (h *APIKeyHandlers) writeSecret(w http.ResponseWriter, r *http.Request, sta
 	w.Header().Set("Cache-Control", "no-store")
 	apierr.Write(w, status, typ, APIKeySecretResponse{
 		SuccessBase: success(typ),
-		APIKey:      h.wireKey(key, db.APIKeyUsage{}, apiKeyInclude{}),
+		APIKey:      h.wireKey(key, db.APIKeyUsage{}, db.UsageMeter{}, apiKeyInclude{}),
 		Secret:      secret,
 		APIKeys:     keys,
 	})
@@ -878,6 +928,11 @@ func (h *APIKeyHandlers) usage(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, "api key usage", err)
 		return
 	}
+	meters, err := h.meters(r.Context(), c.owner, []uuid.UUID{key.ID}, inc)
+	if err != nil {
+		h.fail(w, r, "api key usage periods", err)
+		return
+	}
 	created, err := h.store.APIKeyCreated(r.Context(), c.owner, key.ID)
 	if err != nil {
 		h.fail(w, r, "api key created resources", err)
@@ -892,7 +947,7 @@ func (h *APIKeyHandlers) usage(w http.ResponseWriter, r *http.Request) {
 	}
 	apierr.Write(w, http.StatusOK, TypeAPIKeyUsage, APIKeyUsageResponse{
 		SuccessBase:      success(TypeAPIKeyUsage),
-		APIKey:           h.wireKey(key, usages[key.ID], inc),
+		APIKey:           h.wireKey(key, usages[key.ID], meters[key.ID], inc),
 		CreatedResources: resources,
 	})
 }

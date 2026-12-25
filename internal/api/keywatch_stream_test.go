@@ -32,7 +32,7 @@ type keyWatchTestChecker struct {
 	calls atomic.Int32
 }
 
-func (c *keyWatchTestChecker) CheckKey(context.Context, string) error {
+func (c *keyWatchTestChecker) CheckKey(context.Context, string, string) error {
 	c.calls.Add(1)
 	if end := c.end.Load(); end != nil {
 		return *end
@@ -86,6 +86,7 @@ func TestCommandStreamEndsWhenKeyEnds(t *testing.T) {
 	}{
 		{"revoked", auth.ErrKeyRevoked, apierr.CodeAPIKeyRevoked},
 		{"expired", auth.ErrKeyExpired, apierr.CodeAPIKeyExpired},
+		{"access ended", auth.ErrAccessEnded, apierr.CodeSandboxPrivate},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -183,6 +184,7 @@ func TestAttachEndsWhenKeyEnds(t *testing.T) {
 	}{
 		{"revoked", auth.ErrKeyRevoked, apierr.CodeAPIKeyRevoked},
 		{"expired", auth.ErrKeyExpired, apierr.CodeAPIKeyExpired},
+		{"access ended", auth.ErrAccessEnded, apierr.CodeSandboxPrivate},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

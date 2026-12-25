@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/mdlayher/vsock"
+	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -121,6 +122,11 @@ func run() error {
 		fmt.Printf("PASS ping version=%s\n", ping.GetVersion())
 	}
 
+	if err := checkFillPort(ctx, func(ctx context.Context) (net.Conn, error) {
+		return vsock.DialContext(ctx, uint32(*cid), ringFillPort, nil)
+	}); err != nil {
+		return err
+	}
 	if err := checkEcho(ctx, client); err != nil {
 		return err
 	}
@@ -322,6 +328,26 @@ func mustExitZero(name string, res *execResult, err error) error {
 			name, code, res.exit.GetSignal(), res.exit.GetTimedOut(), res.exit.GetOomKilled(),
 			res.stdout, res.stderr)
 	}
+	return nil
+}
+
+// ringFillPort is the node's RingFillPort (internal/node/ring_fill.go).
+const ringFillPort = 10790
+
+// checkFillPort requires the guest to refuse a connection to ringFillPort,
+// which dial makes: nothing in an image may listen there.
+func checkFillPort(ctx context.Context, dial func(context.Context) (net.Conn, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	c, err := dial(ctx)
+	if err == nil {
+		_ = c.Close()
+		return fmt.Errorf("something in the guest listens on vsock port %d, which is reserved (docs/guest-image.md)", ringFillPort)
+	}
+	if !errors.Is(err, unix.ECONNRESET) {
+		return fmt.Errorf("connect to the reserved vsock port %d: %w; want a refused connection", ringFillPort, err)
+	}
+	fmt.Printf("PASS nothing listens on the reserved vsock port %d\n", ringFillPort)
 	return nil
 }
 

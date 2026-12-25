@@ -19,11 +19,12 @@ const ActionAll = "*"
 // the scope of the key that authenticated, loaded from its api_keys row on
 // every request.
 //
-// Only Actions is enforced today (internal/authz). SandboxIDs and
-// EnvironmentIDs are carried, not enforced: they narrow a key once sandbox
-// access levels exist.
+// The route table enforces Actions (internal/authz) and the api role's access
+// step the rest: a key with SandboxIDs reaches those sandboxes only; one with
+// EnvironmentIDs and no SandboxIDs reaches the sandboxes of those environments.
 type Identity struct {
-	// Owner is the account id the request acts for.
+	// Owner is the account id the request acts for: the person, until the
+	// access step puts the wallet of the route's sandbox or request here.
 	Owner string
 	// KeyID is the id of the api_keys row that authenticated.
 	KeyID string

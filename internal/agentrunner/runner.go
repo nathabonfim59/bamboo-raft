@@ -349,7 +349,7 @@ func (r *Runner) helloRequest(ctx context.Context) agentwire.HelloRequest {
 		// LocalLogin: logged in or configured inside the sandbox. The
 		// adapter's own answer (login files) and the detector's (config
 		// files and key variables of env) are ORed.
-		local = r.localLogins(env)
+		local = r.localLogins(ctx, env)
 		r.setLocalSeen(local)
 	}
 	for _, p := range agentwire.Providers() {

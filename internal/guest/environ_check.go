@@ -105,7 +105,7 @@ func checkSecretPath(p string) nodev1.SkipReason {
 const envDigestKeySize = 32
 
 // newEnvDigest returns a digest of what a repeated revision must not change
-// (env, files, git_credentials), keyed with fresh random bytes it starts with.
+// (env, files, git_credentials; not a scrub or a wipe), keyed with fresh random bytes it starts with.
 // It lets the store recognize the same request without a copy of it, also
 // after the user edited a secret file. Only root can read it.
 func newEnvDigest(req *guestv1.ApplyEnvironmentRequest) []byte {

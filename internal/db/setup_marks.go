@@ -160,7 +160,7 @@ func (s *Store) BeginSetup(ctx context.Context, claim JobClaim, owner uuid.UUID,
 	if err != nil {
 		return StartSetup{}, err
 	}
-	selected, err := s.selectedRepositories(ctx, owner, sbx.EnvironmentVersionID)
+	selected, err := s.selectedRepositories(ctx, sbx)
 	if err != nil {
 		return StartSetup{}, err
 	}
@@ -217,21 +217,22 @@ func sameVersion(a, b *uuid.UUID) bool {
 	return a == b || a != nil && b != nil && *a == *b
 }
 
-// selectedRepository is a repository of a version, with what the account's list
-// knows about it.
+// selectedRepository is a repository of a version, with what the list of the
+// version's owner knows about it.
 type selectedRepository struct {
 	id                uuid.UUID
 	name, url, branch string
 	script            bool
 }
 
-// selectedRepositories returns the repositories of a version in its order. One
-// that is not registered any more has no URL; its id stands in for its name.
-func (s *Store) selectedRepositories(ctx context.Context, owner uuid.UUID, version *uuid.UUID) ([]selectedRepository, error) {
-	if version == nil {
+// selectedRepositories returns the repositories of the version sbx is pinned to,
+// in its order. One that is not registered any more has no URL; its id stands in
+// for its name.
+func (s *Store) selectedRepositories(ctx context.Context, sbx Sandbox) ([]selectedRepository, error) {
+	if sbx.EnvironmentVersionID == nil {
 		return nil, nil
 	}
-	_, cfg, err := s.EnvironmentVersionConfig(ctx, owner, *version)
+	version, cfg, err := s.pinnedVersionConfig(ctx, sbx, *sbx.EnvironmentVersionID)
 	if err != nil || len(cfg.Repositories) == 0 {
 		return nil, err
 	}
@@ -239,7 +240,7 @@ func (s *Store) selectedRepositories(ctx context.Context, owner uuid.UUID, versi
 	for i, r := range cfg.Repositories {
 		ids[i] = r.RepositoryID
 	}
-	known, err := s.RepositoriesPresent(ctx, owner, ids)
+	known, err := s.RepositoriesPresent(ctx, version.OwnerID, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -557,27 +558,27 @@ type repositoryDirectory struct {
 	missing bool
 }
 
-// repositoryDirectories returns the directories of a version's repositories, for
-// every call that applies it: a start, a repair, an upgrade. missing says that
-// nothing may be written there, because the repository is not there yet: its
-// clone is still to come or failed, or the version selected it after the last
-// start. It is empty for a sandbox that no start of this build looked at: what
+// repositoryDirectories returns the directories of the repositories of sbx's
+// version, for every call that applies it: a start, a repair, an upgrade.
+// missing says that nothing may be written there, because the repository is not
+// there yet: its clone is still to come or failed, or the version selected it
+// after the last start. It is empty for a sandbox that no start of this build looked at: what
 // is in force there stays.
-func (s *Store) repositoryDirectories(ctx context.Context, owner uuid.UUID, sandboxID string, version *uuid.UUID) ([]repositoryDirectory, error) {
+func (s *Store) repositoryDirectories(ctx context.Context, sbx Sandbox) ([]repositoryDirectory, error) {
 	var looked bool
 	if err := s.pool.QueryRow(ctx, `
 		SELECT EXISTS (SELECT 1 FROM sandbox_setup WHERE sandbox_id = $1 AND owner_id = $2 AND clones_generation IS NOT NULL)`,
-		sandboxID, owner).Scan(&looked); err != nil {
+		sbx.ID, sbx.OwnerID).Scan(&looked); err != nil {
 		return nil, fmtError("read clones", err)
 	}
 	if !looked {
 		return nil, nil
 	}
-	selected, err := s.selectedRepositories(ctx, owner, version)
+	selected, err := s.selectedRepositories(ctx, sbx)
 	if err != nil || len(selected) == 0 {
 		return nil, err
 	}
-	rows, err := setupRepositories(ctx, s.pool, sandboxID)
+	rows, err := setupRepositories(ctx, s.pool, sbx.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -612,7 +613,7 @@ func inDirectory(p, name string) bool {
 // but the repository may have a file at the same path.
 func (s *Store) respectRepositories(ctx context.Context, plan *EnvironmentPlan, sbx Sandbox) error {
 	if len(plan.Files) > 0 {
-		dirs, err := s.repositoryDirectories(ctx, sbx.OwnerID, sbx.ID, sbx.EnvironmentVersionID)
+		dirs, err := s.repositoryDirectories(ctx, sbx)
 		if err != nil {
 			return err
 		}

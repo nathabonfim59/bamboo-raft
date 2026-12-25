@@ -72,6 +72,9 @@ table inet bbraft_net {
 		# connections; otherwise an established SSH flow could enter through
 		# it and bypass the ingress interface binding below.
 		oifname "bbraft0" iifname != "bbraft0" ct state established,related ct status and dnat != dnat accept
+		# A new SSH ingress flow starts with a SYN: one whose conntrack
+		# entry was deleted at an open cannot go on mid-stream.
+		oifname "bbraft0" iifname "up0" ip daddr @vm_addrs tcp dport 22 ct status dnat ct state new tcp flags & (fin|syn|rst|ack) != syn reject with tcp reset
 		oifname "bbraft0" iifname "up0" ip daddr 10.42.0.2 tcp dport 22 ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 30000 accept
 		oifname "bbraft0" iifname "up0" ip daddr 10.42.0.3 tcp dport 22 ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 30001 accept
 		oifname "bbraft0" iifname "up0" ip daddr 10.42.0.2 tcp dport 80 ct status dnat ct original ip daddr 203.0.113.10 ct original proto-dst 40002 accept

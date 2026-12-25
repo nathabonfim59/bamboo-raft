@@ -180,6 +180,7 @@ func (n *Node) viewLocked(vm *nodev1.VM) *nodev1.VM {
 	n.phase3ViewLocked(out)
 	n.phase4ViewLocked(out)
 	n.phase5ViewLocked(out)
+	n.phase7ViewLocked(out)
 	return out
 }
 

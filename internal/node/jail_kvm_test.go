@@ -25,12 +25,14 @@ package node
 //	go build -o "$dir/bbraft-node" ./cmd/bbraft-node
 //	go test -c -o "$dir/node.test" ./internal/node
 //	CGO_ENABLED=0 go build -o "$dir/freezereport" ./internal/node/testdata/freezereport
+//	CGO_ENABLED=0 go build -o "$dir/inspectorprobe" ./internal/node/testdata/inspectorprobe
 //	# render one unit per attempt (link, direct, restart, snapshot) through
 //	# the role variables; writes $units/manifest.json (see jailKVMManifest)
 //	sudo env BBRAFT_TEST_KVM_JAIL=1 BBRAFT_TEST_KVM=1 BBRAFT_TEST_REQUIRE_ALL=1 \
 //	  BBRAFT_TEST_IMAGE_DIR=/path/to/images/out \
 //	  BBRAFT_TEST_KVM_JAIL_UNITS=$units BBRAFT_TEST_KVM_JAIL_BIN=$dir \
 //	  BBRAFT_TEST_FREEZEREPORT=$dir/freezereport \
+//	  BBRAFT_TEST_INSPECTORPROBE=$dir/inspectorprobe \
 //	  "$dir/node.test" -test.run '^TestKVMJail' -test.v -test.timeout 90m
 //
 // Phase 2 conformance (Link and Direct) also needs the pinned garage binary on
@@ -73,8 +75,8 @@ const (
 )
 
 // jailKVMManifest is $BBRAFT_TEST_KVM_JAIL_UNITS/manifest.json, written by
-// the render step: one entry per attempt (link, direct, restart, snapshot, lazy),
-// each with its attempt id, the rendered unit file and the names the role
+// the render step: one entry per attempt (startup, link, direct, restart,
+// snapshot, lazy, inspector), each with its attempt id, the rendered unit file and the names the role
 // rendered from it (service, config dir, data dir, image dir, stage dir).
 type jailKVMManifest struct {
 	Attempts map[string]jailKVMRendered `json:"attempts"`
@@ -468,6 +470,9 @@ func TestKVMJailAcceptance(t *testing.T) {
 			// so the jailed runs use one vCPU each: 4 vCPUs fit the node's
 			// offer where 4 x 2 did not).
 			t.Run("RestoreSteps", func(t *testing.T) { a.restoreSteps(t, client, store) })
+			if !tc.direct {
+				t.Run("ConsoleFlood", func(t *testing.T) { a.consoleFlood(t, client) })
+			}
 			a.logOffer(t, client, "before AllPhase1")
 			if !t.Run("AllPhase1", func(t *testing.T) {
 				// A snapshot that hangs explains itself (jail_kvm_freeze_test.go).

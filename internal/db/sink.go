@@ -55,7 +55,7 @@ type AppendResult struct {
 // data may be copied to the sink, and records the bound when it may.
 //
 // The decision is exact. The sandbox row is locked by the append (FOR NO KEY
-// UPDATE), so monitoring and deletion are read as they are. The account's
+// UPDATE), so monitoring and deletion are read as they are. The creator's
 // retention row is read without a lock: its FOR SHARE must be a transaction's
 // first lock (migration 00034), and the append already holds the sandbox. It is
 // still exact: READ COMMITTED reads the setting as of this statement, so data
@@ -82,7 +82,7 @@ func (s *Store) appendSinkTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, p 
 		       c.mode
 		FROM sandboxes s
 		JOIN command_records c ON c.id = $2 AND c.sandbox_id = s.id
-		LEFT JOIN account_retention r ON r.owner_id = s.owner_id
+		LEFT JOIN account_retention r ON r.owner_id = `+retentionAccount("s")+`
 		WHERE s.id = $1`, p.SandboxID, p.CommandID).Scan(&monitoring, &restricted, &mode)
 	if err != nil {
 		return SinkShip{}, fmtError("read sink decision", err)
@@ -236,7 +236,7 @@ type ShipEventsResult struct {
 // ShipSandboxEvents marks up to limit of the oldest events the sink has not
 // looked at and returns those to push, in one transaction. Two shippers never
 // take the same event (FOR UPDATE SKIP LOCKED). An event is marked and not
-// returned when its sandbox is deleted or has monitoring off, or its account
+// returned when its sandbox is deleted or has monitoring off, or its creator
 // has zero data retention, and when it is older than replayAge
 // (an install that ran without a sink does not replay what it kept). The
 // caller pushes after the commit: an event is shipped at most once, and one
@@ -265,7 +265,7 @@ func (s *Store) ShipSandboxEvents(ctx context.Context, limit int, replayAge time
 			         AND m.created_at >= now() - $2 * interval '1 microsecond'
 			FROM marked m
 			JOIN sandboxes s ON s.id = m.sandbox_id
-			LEFT JOIN account_retention r ON r.owner_id = m.owner_id
+			LEFT JOIN account_retention r ON r.owner_id = `+retentionAccount("s")+`
 			ORDER BY m.id`, limit, max(replayAge, 0).Microseconds())
 		if err != nil {
 			return fmtError("ship sandbox events", err)

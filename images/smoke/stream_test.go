@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -175,6 +176,28 @@ func TestValidateVsock(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error %v does not contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestCheckFillPort(t *testing.T) {
+	listener, other := net.Pipe()
+	defer other.Close()
+	for _, tc := range []struct {
+		name string
+		conn net.Conn
+		err  error
+		want string // a part of the error, "" for none
+	}{
+		{name: "refused", err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNRESET)}},
+		{name: "a listener", conn: listener, want: "listens on vsock port 10790"},
+		{name: "no answer", err: context.DeadlineExceeded, want: "want a refused connection"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkFillPort(t.Context(), func(context.Context) (net.Conn, error) { return tc.conn, tc.err })
+			if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("checkFillPort = %v, want %q", err, tc.want)
 			}
 		})
 	}

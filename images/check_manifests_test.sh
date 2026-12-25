@@ -159,6 +159,71 @@ else
 	fail "non-qcow2 failure does not name the format"
 fi
 
+# 5b. --no-qemu-img: a machine without qemu-img can still check every hash and
+# size. Without the flag the missing tool is an error.
+mkdir -p "$tmp/bin-no-qemu"
+for tool in bash env jq sha256sum stat basename cut sort printf; do
+	ln -s "$(type -P "$tool")" "$tmp/bin-no-qemu/$tool"
+done
+make_fixture "$tmp/no-qemu"
+if PATH="$tmp/bin-no-qemu" "$script_dir/verify.sh" --no-qemu-img "$tmp/no-qemu" >"$tmp/no-qemu.log" 2>&1; then
+	pass "verify --no-qemu-img accepts a good image without qemu-img"
+else
+	fail "verify --no-qemu-img: $(cat "$tmp/no-qemu.log")"
+fi
+if PATH="$tmp/bin-no-qemu" "$script_dir/verify.sh" "$tmp/no-qemu" >"$tmp/no-qemu.log" 2>&1; then
+	fail "verify without the flag passed on a machine without qemu-img"
+elif grep -q 'missing tool qemu-img' "$tmp/no-qemu.log"; then
+	pass "verify without the flag still needs qemu-img"
+else
+	fail "verify without qemu-img: $(cat "$tmp/no-qemu.log")"
+fi
+printf 'QCOW2\n' >"$tmp/no-qemu/root.qcow2"
+if PATH="$tmp/bin-no-qemu" "$script_dir/verify.sh" --no-qemu-img "$tmp/no-qemu" >"$tmp/no-qemu.log" 2>&1; then
+	fail "verify --no-qemu-img accepted a changed root.qcow2"
+elif grep -q 'root.qcow2 sha256' "$tmp/no-qemu.log"; then
+	pass "verify --no-qemu-img still checks root.qcow2's sha256"
+else
+	fail "verify --no-qemu-img, changed root.qcow2: $(cat "$tmp/no-qemu.log")"
+fi
+
+# 6. The inspector's initramfs is an optional fifth artifact. The manifest and
+# the directory must agree on it, and it is checked like the others.
+add_inspector() { # <dir>
+	local dir=$1
+	printf 'initramfs\n' >"$dir/inspector.cpio.zst"
+	jq --arg sha "$(sha256sum "$dir/inspector.cpio.zst" | cut -d' ' -f1)" \
+		--argjson size "$(stat -c %s "$dir/inspector.cpio.zst")" \
+		'.artifacts["inspector.cpio.zst"] = {sha256:$sha,size:$size}' \
+		"$dir/manifest.json" >"$dir/manifest.new"
+	mv "$dir/manifest.new" "$dir/manifest.json"
+}
+expect_verify() { # <dir> <accept|reject> <error text> <description>
+	local status=accept
+	"$script_dir/verify.sh" "$1" >"$tmp/verify.log" 2>&1 || status=reject
+	if [ "$status" = "$2" ] && grep -q -- "$3" "$tmp/verify.log"; then
+		pass "$4"
+	else
+		fail "$4 ($status: $(tail -n 1 "$tmp/verify.log"))"
+	fi
+}
+make_fixture "$tmp/four"
+expect_verify "$tmp/four" accept 'four ok' "verify accepts an image without the inspector file"
+make_fixture "$tmp/five"
+add_inspector "$tmp/five"
+expect_verify "$tmp/five" accept 'five ok' "verify accepts an image with the inspector file"
+make_fixture "$tmp/five-undeclared"
+printf 'initramfs\n' >"$tmp/five-undeclared/inspector.cpio.zst"
+expect_verify "$tmp/five-undeclared" reject 'is not in the manifest' "verify rejects an undeclared inspector file"
+make_fixture "$tmp/five-absent"
+add_inspector "$tmp/five-absent"
+rm "$tmp/five-absent/inspector.cpio.zst"
+expect_verify "$tmp/five-absent" reject 'missing artifact inspector.cpio.zst' "verify rejects a declared but absent inspector file"
+make_fixture "$tmp/five-changed"
+add_inspector "$tmp/five-changed"
+printf 'initramfX\n' >"$tmp/five-changed/inspector.cpio.zst"
+expect_verify "$tmp/five-changed" reject 'inspector.cpio.zst sha256 is' "verify rejects a changed inspector file"
+
 if [ "$failures" -ne 0 ]; then
 	printf 'check_manifests_test: %d failure(s)\n' "$failures" >&2
 	exit 1

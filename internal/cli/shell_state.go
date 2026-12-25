@@ -271,7 +271,8 @@ func (a *App) setCurrentSandbox(ctx context.Context, sandbox string) {
 // "current".
 var sandboxArgPaths = map[string]int{
 	"exec": 0, "stop": 0, "resume": 0, "fork": 0, "recover": 0, "extend": 0,
-	"rename": 0, "info": 0, "delete": 0, "snapshot": 0, "snapshot latest": 0,
+	"share": 0, "unshare": 0,
+	"rename": 0, "info": 0, "usage": 0, "delete": 0, "snapshot": 0, "snapshot latest": 0,
 	"snapshots": 0, "push": 0, "ssh": 0, "events": 0, "desktop": 0, "browser": 0, "forward": 0,
 	"ps": 0, "prompt": 0, "conversations": 0, "steer": 0, "interrupt": 0,
 	"host": 0, "host list": 0, "host hide": 0,

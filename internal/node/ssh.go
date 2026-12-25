@@ -81,6 +81,18 @@ func (m *Manager) AddSSHKey(ctx context.Context, req *nodev1.AddSSHKeyRequest) (
 	}, nil
 }
 
+// RemoveSSHKeys proxies the removal of keys from the sandbox user's
+// authorized_keys to the guest, which checks the fingerprints. It needs no SSH
+// ingress: the file is the VM's, on every network. A guest agent that predates
+// the call answers UNIMPLEMENTED, which passes through.
+func (m *Manager) RemoveSSHKeys(ctx context.Context, req *nodev1.RemoveSSHKeysRequest) (*nodev1.RemoveSSHKeysResponse, error) {
+	client, err := m.ready(req.GetSandboxId())
+	if err != nil {
+		return nil, err
+	}
+	return client.RemoveSSHKeys(ctx, &guestv1.RemoveSSHKeysRequest{Fingerprints: req.GetFingerprints()})
+}
+
 // sshKeyTarget snapshots the guest client and boot generation of a READY VM.
 // lookup takes and releases the manager lock before this function takes the VM
 // lock alone, so the two are never held in the reverse order; both are released

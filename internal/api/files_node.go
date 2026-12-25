@@ -412,12 +412,19 @@ func (s *filesService) readFileStream(ctx context.Context, client nodev1.NodeCli
 }
 
 // readTooLarge builds the pinned 413 with one best-effort StatFile for the
-// size detail. Only a valid regular record for the same canonical path may
-// supply sizeBytes; any other answer leaves it out. The native text is never
-// logged.
+// size detail.
 func (s *filesService) readTooLarge(ctx context.Context, client nodev1.NodeClient, sandboxID, canonical string) *apierr.Error {
+	size, known := s.sizeAbove(ctx, client, sandboxID, canonical, FileInlineLimitBytes)
+	return NewFileTooLargeError(FileInlineLimitBytes, size, known)
+}
+
+// sizeAbove asks the node once for the size of a file it refused as larger than
+// limit. Only a valid regular record for the same canonical path, above the
+// limit, may supply it; any other answer leaves it unknown. The native text is
+// never logged.
+func (s *filesService) sizeAbove(ctx context.Context, client nodev1.NodeClient, sandboxID, canonical string, limit int64) (size int64, known bool) {
 	if ctx.Err() != nil {
-		return NewFileTooLargeError(FileInlineLimitBytes, 0, false)
+		return 0, false
 	}
 	info, err := client.StatFile(ctx, &nodev1.StatFileRequest{SandboxId: sandboxID, Path: canonical})
 	if err != nil || info == nil {
@@ -425,16 +432,14 @@ func (s *filesService) readTooLarge(ctx context.Context, client nodev1.NodeClien
 			s.logger.DebugContext(ctx, "api: file size lookup failed",
 				"sandbox_id", sandboxID, "code", fileStatusCode(err))
 		}
-		return NewFileTooLargeError(FileInlineLimitBytes, 0, false)
+		return 0, false
 	}
 	if _, err := FileEntryFromInfo(info); err != nil ||
-		info.GetPath() != canonical || info.GetType() != nodev1.FileType_FILE_TYPE_REGULAR {
-		return NewFileTooLargeError(FileInlineLimitBytes, 0, false)
+		info.GetPath() != canonical || info.GetType() != nodev1.FileType_FILE_TYPE_REGULAR ||
+		info.GetSize() <= limit {
+		return 0, false
 	}
-	if info.GetSize() > FileInlineLimitBytes {
-		return NewFileTooLargeError(FileInlineLimitBytes, info.GetSize(), true)
-	}
-	return NewFileTooLargeError(FileInlineLimitBytes, 0, false)
+	return info.GetSize(), true
 }
 
 // readContractViolation reports a node that breaks the frozen ReadFile frame

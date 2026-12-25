@@ -409,6 +409,7 @@ func (e *scaleEnv) getSandbox(id string) scaleSandbox {
 		e.t.Fatalf("get %s: malformed body: %v", id, err)
 	}
 	if body.Sandbox.Error != nil {
+		ServerFlakeLogJobs(e.t, e.store, id)
 		e.t.Fatalf("sandbox %s is in error: %s", id, *body.Sandbox.Error)
 	}
 	return body.Sandbox

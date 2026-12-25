@@ -15,6 +15,10 @@
 # signature chain only. To move the pin, run on a build machine (not a laptop):
 #     images/chromium_fetch.sh pin chromium
 # review its output (Depends, maintainer scripts) and paste the DEB line.
+# Moved on 2026-12-22 from 159.0.8154.58 (gone from the archive) to
+# 159.0.8154.112: every Depends is in mkosi.conf (libgtk-3-0 as libgtk-3-0t64),
+# the postinst still only makes chrome-sandbox setuid, and the package's own
+# launcher stays unused (mkosi.extra/usr/local/bin/chromium replaces it).
 REPO=http://packages.linuxmint.com
 SUITE=zena
 COMPONENT=upstream
@@ -27,7 +31,13 @@ KEY_FPR=302F0738F465C1535761F965A6616109451BBBF2
 # The build checks the Release signature, that Release names the Packages
 # index, that the index's entry for the package agrees with this line, and the
 # downloaded file's sha256, before unpacking. No DEB line: the build fails.
-DEB=chromium 159.0.8154.58~linuxmint1+mint22.3 pool/upstream/c/chromium/chromium_159.0.8154.58~linuxmint1+mint22.3_amd64.deb aa03b3fab4199db9f0eb99d49c0943483413191548bb93807ad7d360c1a08946
+DEB=chromium 159.0.8154.112~linuxmint1+mint22.3 pool/upstream/c/chromium/chromium_159.0.8154.112~linuxmint1+mint22.3_amd64.deb afa9121deebfb79dab4260732b5c2860e054ab71de1af9c283bb7ca0a8f9c2c7
+# Where a copy of the pinned .deb lives, asked before the archive, which deletes
+# a build when the next one arrives: a URL or file:// URL of a directory that
+# holds <sha256>.deb. The sha256 above decides, so the copy needs no trust.
+# CHROMIUM_MIRROR in the environment overrides it. `chromium_fetch.sh mirror DIR`
+# makes the copy. Empty: the archive only.
+MIRROR=
 # "reviewed" after reading the maintainer scripts `pin` printed. The build runs
 # none of them, and refuses a package that has one until then. Reviewed: the
 # postinst only sets chrome-sandbox root-owned and setuid (4555) and the

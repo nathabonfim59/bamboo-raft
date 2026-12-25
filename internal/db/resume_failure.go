@@ -97,7 +97,7 @@ func (s *Store) FinalizeSandboxResumeFailure(ctx context.Context, jobID uuid.UUI
 	var out Sandbox
 	err := s.runTx(ctx, "finalize sandbox resume failure", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 
@@ -163,7 +163,7 @@ func (s *Store) FinalizeSandboxResumeMissingDisk(ctx context.Context, jobID uuid
 	var out Sandbox
 	err := s.runTx(ctx, "finalize sandbox resume missing disk", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 

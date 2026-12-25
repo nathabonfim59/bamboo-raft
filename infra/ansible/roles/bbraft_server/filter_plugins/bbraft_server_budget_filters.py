@@ -1,7 +1,7 @@
 """Jinja filters for the bbraft_server role's memory and connection budgets.
 
 Standard library only, so the filters also load in the role-local unit test
-(tests/test_filters_budget.py) without Ansible.
+(tests/test_filters_budget.py and test_filters_budget_code.py) without Ansible.
 
 * ``bbraft_memory_defaults`` turns the number of nodes and the synchronous
   command memory into the unit's ``GOMEMLIMIT`` and ``MemoryMax``.
@@ -13,12 +13,15 @@ Standard library only, so the filters also load in the role-local unit test
   secret) ever being an argument of a process.
 * ``bbraft_int_in`` validates integers without Jinja's silent truncation.
 
-Every number below names the Go constant or call it comes from, so a change
-there shows up as a failing test or a review comment here.
+The connection numbers are in ../files/connections.json; a test of
+internal/server fails when the server's code no longer matches them. The memory
+numbers below are measurements.
 """
 
 from __future__ import annotations
 
+import json
+import pathlib
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 # ---------------------------------------------------------------------------
@@ -75,53 +78,19 @@ def bbraft_memory_defaults(nodes, sync_memory_mib):
 # PostgreSQL connections (docs/server.md "Database connections")
 # ---------------------------------------------------------------------------
 
-# pgxpool's default pool is max(4, runtime.NumCPU()) (internal/db/open_sized.go
-# leaves it for every role but logs: internal/server/logs_role.go poolSize).
-POOL_MIN = 4
-
-# logs: logsMainConns and logsLeaseConns (internal/server/logs_role.go) and
-# three advisory-lock connections, one each for the spool mover, the object
-# sweep and the retention sweep (db.Store.TryLockOutputJob, db.OutputMover,
-# db.OutputSweep, db.OutputRetention).
-LOGS_MAIN_CONNS = 32
-LOGS_LEASE_CONNS = 4
-LOGS_LOCK_CONNS = 3
-
-# api: one LISTEN connection (db.Store.ListenNodes, from the guest-call pump).
+# What each role holds is data, in files/connections.json: the server's code is
+# the source, and internal/server/connbudget_test.go holds the file to it. Only
+# the arithmetic is here.
+#
 # Not counted: db.Store.AcquireEvictionGuard, one connection for each create
 # that is evicting for room, only with -lifecycle.rebalance (no bound in code).
-API_LISTENERS = 1
-
-# lifecycle: two job listeners (db.Store.ListenJobs: the main loops and the
-# environment loop, worker.go Run) and the sandbox guards
-# (db.Store.AcquireSandboxGuard), one dedicated connection each.
-LIFECYCLE_LISTENERS = 2
-LIFECYCLE_WORKERS = 2  # lifecycle.DefaultWorkers
-LIFECYCLE_CLONING_STARTS = 32  # maxCloningStarts; the 8 per account are inside it
-LIFECYCLE_ENVIRONMENT_WORKERS = 8  # lifecycle.DefaultEnvironmentWorkers
-LIFECYCLE_SETUP_GUARDS = 4  # setupGuards
-LIFECYCLE_REAPER_GUARDS = 1  # ReapOnce is sequential
-LIFECYCLE_DELETION_GUARDS = 1  # RunDeletionSteps is sequential
-LIFECYCLE_GUARDS = (
-    LIFECYCLE_WORKERS
-    + LIFECYCLE_CLONING_STARTS
-    + LIFECYCLE_ENVIRONMENT_WORKERS
-    + LIFECYCLE_SETUP_GUARDS
-    + LIFECYCLE_REAPER_GUARDS
-    + LIFECYCLE_DELETION_GUARDS
+_CONNECTIONS = json.loads(
+    (pathlib.Path(__file__).resolve().parent.parent / "files" / "connections.json")
+    .read_text(encoding="utf-8")
 )
-
-# edge: one LISTEN on the routes (db.Store.ListenEdgeRoutes); with
-# -edge.tls-mode acme also the certificate LISTEN and the renewal lock
-# (db.Store.ListenEdgeCertificates, TryLockEdgeCertificates).
-EDGE_LISTENERS = 1
-EDGE_ACME_CONNS = 2
-
-# webhooks: two LISTEN connections (db.Store.ListenSandboxEvents: the webhook
-# fan-out and the telemetry fan-out).
-WEBHOOKS_LISTENERS = 2
-
-ROLE_NAMES = ("api", "lifecycle", "nodehub", "edge", "webhooks", "logs")
+POOL_MIN = _CONNECTIONS["pool_min"]
+ROLES = _CONNECTIONS["roles"]
+ROLE_NAMES = tuple(ROLES)
 
 
 def bbraft_url_pool_max_conns(url):
@@ -161,37 +130,19 @@ def bbraft_connection_budget(roles, cpus, pool_max_conns=None, acme=False):
     for role in ROLE_NAMES:
         if role not in roles:
             continue
-        if role == "logs":
-            main = pool_max_conns or LOGS_MAIN_CONNS
-            lease = pool_max_conns or LOGS_LEASE_CONNS
-            entries.append(
-                {
-                    "role": role,
-                    "pool": main + lease,
-                    "outside": LOGS_LOCK_CONNS,
-                    "detail": f"pools {main} + {lease}, {LOGS_LOCK_CONNS} lock connections",
-                }
-            )
-            continue
-        outside, detail = {
-            "api": (API_LISTENERS, "1 listener"),
-            "nodehub": (0, "no connection outside the pool"),
-            "lifecycle": (
-                LIFECYCLE_LISTENERS + LIFECYCLE_GUARDS,
-                f"{LIFECYCLE_LISTENERS} listeners, {LIFECYCLE_GUARDS} guards",
-            ),
-            "edge": (
-                EDGE_LISTENERS + (EDGE_ACME_CONNS if acme else 0),
-                "1 listener" + (" and 2 for acme" if acme else ""),
-            ),
-            "webhooks": (WEBHOOKS_LISTENERS, f"{WEBHOOKS_LISTENERS} listeners"),
-        }[role]
+        spec = ROLES[role]
+        pools = [pool_max_conns or (pool if size == "P" else size) for size in spec["pools"]]
+        dedicated = dict(spec["dedicated"])
+        if acme:
+            dedicated.update(spec.get("acme", {}))
+        detail = ("pool " if len(pools) == 1 else "pools ") + " + ".join(map(str, pools))
+        detail += "".join(f", {count} {name}" for name, count in dedicated.items())
         entries.append(
             {
                 "role": role,
-                "pool": pool,
-                "outside": outside,
-                "detail": f"pool {pool}, {detail}",
+                "pool": sum(pools),
+                "outside": sum(dedicated.values()),
+                "detail": detail,
             }
         )
     for entry in entries:

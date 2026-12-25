@@ -23,7 +23,7 @@ type keyWatchChecker struct {
 	keys    []string
 }
 
-func (c *keyWatchChecker) CheckKey(_ context.Context, keyID string) error {
+func (c *keyWatchChecker) CheckKey(_ context.Context, keyID, _ string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	n := int(c.calls.Add(1))

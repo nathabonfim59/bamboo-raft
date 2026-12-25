@@ -19,10 +19,10 @@ func TestSpecOperations(t *testing.T) {
 		"me", "sandboxes", "create", "get", "deleteSandbox", "getDeletionOperation",
 		"command", "createUploadUrl", "listSavedSnapshots", "saveSavedSnapshot",
 		"getSavedSnapshot", "deleteSavedSnapshot",
-		"update", "stop", "getStop", "resume", "fork",
+		"update", "stop", "getStop", "resume", "fork", "share", "unshare",
 		"readFile", "writeFile", "deleteFile", "listFiles", "getFileInfo",
 		"createFolder", "moveFile", "setFilePermissions", "createDownloadUrl",
-		"searchFiles", "findInFiles", "replaceInFiles",
+		"searchFiles", "findInFiles", "replaceInFiles", "artifact",
 		"sshKey",
 	} {
 		if _, ok := subset.Operation(operationID); !ok {
@@ -50,6 +50,11 @@ func TestCoreRouteConstantsMatchSubset(t *testing.T) {
 		{http.MethodGet, api.PathSandboxStops},
 		{http.MethodPost, api.PathSandboxResume},
 		{http.MethodPost, api.PathSandboxFork},
+		{http.MethodPost, api.PathSandboxShare},
+		{http.MethodPost, api.PathSandboxUnshare},
+		{http.MethodGet, api.PathSnapshotTree},
+		{http.MethodGet, api.PathSnapshotFiles},
+		{http.MethodGet, api.PathSnapshotDownload},
 	}
 	for _, route := range routes {
 		if !subset.HasOperation(route.method, route.path) {
@@ -100,6 +105,26 @@ func TestAPIKeyRouteConstantsMatchSubset(t *testing.T) {
 		{http.MethodDelete, api.PathAPIKey},
 		{http.MethodPost, api.PathAPIKeyRotate},
 		{http.MethodGet, api.PathAPIKeyUsage},
+	}
+	for _, route := range routes {
+		if !subset.HasOperation(route.method, route.path) {
+			t.Errorf("%s %s is registered but absent from api/bbraft-v1.yaml", route.method, route.path)
+		}
+	}
+}
+
+// TestOrgRouteConstantsMatchSubset keeps the limits and organization route
+// constants identical to the v1 API document.
+func TestOrgRouteConstantsMatchSubset(t *testing.T) {
+	subset := Load(t)
+	routes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, api.PathLimits},
+		{http.MethodGet, api.PathOrgs},
+		{http.MethodPatch, api.PathOrg},
+		{http.MethodPatch, api.PathOrgsActive},
 	}
 	for _, route := range routes {
 		if !subset.HasOperation(route.method, route.path) {

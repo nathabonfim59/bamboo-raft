@@ -19,6 +19,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -63,6 +64,8 @@ type Config struct {
 	Agents Agents
 	// AIProxy holds the AI credentials proxy settings (the -aiproxy.* flags).
 	AIProxy AIProxy
+	// API holds the api role's request settings (the -api.* flags).
+	API API
 }
 
 // Server holds the public HTTP API listener.
@@ -118,6 +121,22 @@ type Auth struct {
 	// KeyPrefix is the required API key prefix (-auth.key-prefix),
 	// default "bmb_".
 	KeyPrefix string
+	// AdminAccounts are the names of the personal accounts that are the
+	// install admins (-auth.admin-accounts), none by default. The api role
+	// makes the database agree at every start.
+	AdminAccounts []string
+}
+
+// parseAdminAccounts splits the -auth.admin-accounts comma list into account
+// names, each once; blank entries are dropped.
+func parseAdminAccounts(raw string) []string {
+	var out []string
+	for name := range strings.SplitSeq(raw, ",") {
+		if name = strings.TrimSpace(name); name != "" && !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 // Node holds the hub listener nodes dial, its credential file and the
@@ -382,6 +401,9 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	serverKey := str("server.tls-key-file", "")
 	serverPublicURL := str("server.public-url", "")
 	serverTrustedProxies := str("server.trusted-proxies", "")
+	apiOrgHeaderAliases := str("api.org-header-aliases", "")
+	apiSecondsPerDollar := num("api.seconds-per-dollar", 0)
+	apiSnapshotDownload := boolean("api.snapshot-download", false)
 	serverIPRateLimit := num("server.ip-rate-limit", DefaultIPRateLimit)
 	serverIPRateLimitTracked := num("server.ip-rate-limit-tracked", DefaultIPRateLimitTracked)
 	serverEventStreamsPerAccount := num("server.event-streams-per-account", DefaultEventStreamsPerAccount)
@@ -389,6 +411,7 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	dbURLFile := str("database.url-file", "")
 	keysFile := str("auth.keys-file", "")
 	keyPrefix := str("auth.key-prefix", DefaultKeyPrefix)
+	adminAccounts := str("auth.admin-accounts", "")
 	nodeListen := str("node.listen", DefaultNodeListen)
 	nodeCert := str("node.tls-cert-file", "")
 	nodeKey := str("node.tls-key-file", "")
@@ -480,10 +503,12 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 			EventStreamsPerAccount: *serverEventStreamsPerAccount,
 			EventStreamsMax:        *serverEventStreamsMax,
 		},
+		API:      API{SecondsPerDollar: *apiSecondsPerDollar, SnapshotDownload: *apiSnapshotDownload},
 		Database: Database{URLFile: *dbURLFile},
 		Auth: Auth{
-			KeysFile:  *keysFile,
-			KeyPrefix: *keyPrefix,
+			KeysFile:      *keysFile,
+			KeyPrefix:     *keyPrefix,
+			AdminAccounts: parseAdminAccounts(*adminAccounts),
 		},
 		Node: Node{
 			Listen:             *nodeListen,
@@ -551,6 +576,9 @@ func Load(ctx context.Context, args []string, env func(string) (string, bool)) (
 	}
 	c.addConfiguredAIProxy(*roles)
 	if c.Server.TrustedProxies, err = parseTrustedProxies(*serverTrustedProxies); err != nil {
+		return nil, err
+	}
+	if c.API.OrgHeaderAliases, err = parseOrgHeaderAliases(*apiOrgHeaderAliases); err != nil {
 		return nil, err
 	}
 	if err := c.resolve(ctx, env); err != nil {
@@ -787,6 +815,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Commands.SyncMemoryMiB < MinSyncMemoryMiB || c.Commands.SyncMemoryMiB > MaxSyncMemoryMiB {
 		return fmt.Errorf("config: commands.sync-memory-mib must be from %d to %d", MinSyncMemoryMiB, MaxSyncMemoryMiB)
+	}
+	if c.API.SecondsPerDollar < 0 {
+		return errors.New("config: api.seconds-per-dollar must not be negative")
 	}
 	if c.Server.IPRateLimit < 0 {
 		return errors.New("config: server.ip-rate-limit must not be negative")

@@ -20,7 +20,7 @@ its part waits and tries again, without limit.
 | `memory` | the sandbox's memory snapshot, if it has one: its row, and with it the sealed key (the key goes first, then the file). The node step deletes the file with the VM | no row of the sandbox is left in the database (read back after the erase). The evidence has kind `memory` and no id. A sandbox that never kept memory has the step done at once |
 | `node`, one for each node the sandbox ever ran on | the VM, its disk and overlays, its command journal, and a quarantined copy of anything left in the node's `orphans/` directory | the node scans again after erasing and answers that **0 items** are left (`EraseSandbox`). A node that is away keeps the step open; it is asked again every minute |
 | `output` | the stored command output: every segment row and every object under the sandbox's `logs/` prefix in the object store | no row is left, and a listing of the sandbox's prefix, begun at least 50 seconds after the deletion, finds nothing (without an object store: the row count alone) |
-| `records` | command records, lifecycle events, queued webhook deliveries and queued telemetry, process samples, setup results (and the repositories of the setup), published ports, the agent data (the agent server's row with its sealed token, the conversations with the preview of their last prompt, the prompt runs with their prompt texts, the queued and answered commands with the steer messages, the agent events and their open message texts, and the events' clock), the rows of the AI proxy's placeholders, job payloads (except those of the deletion's own job and of a memory snapshot's file drop, which hold only a node, sizes, the operation or a memory id) and stop error texts. The sandbox's name, labels, sealed environment and scripts are cleared | a recount finds none of them. A **tombstone row** stays: the sandbox's id, its account and its times, nothing else |
+| `records` | command records, lifecycle events, queued webhook deliveries and queued telemetry, process samples, setup results (and the repositories of the setup), published ports, the record of who added which SSH key (`sshKeys`: a person and a key's fingerprint), the agent data (the agent server's row with its sealed token, the conversations with the preview of their last prompt, the prompt runs with their prompt texts, the queued and answered commands with the steer messages, the agent events and their open message texts, and the events' clock), the rows of the AI proxy's placeholders, job payloads (except those of the deletion's own job and of a memory snapshot's file drop, which hold only a node, sizes, the operation or a memory id) and stop error texts. The sandbox's name, labels, sealed environment and scripts are cleared | a recount finds none of them. A **tombstone row** stays: the sandbox's id, its account and its times, nothing else |
 | `snapshots` | the sandbox's generations of disk snapshots: their manifests, and the chunks that nothing else uses | a complete round of the chunk collector that **started at least one grace after the deletion** (`-gc.grace-seconds`, one day) found every manifest gone, or kept for a fork, a saved snapshot or a job. A round that failed, was cut or was skipped proves nothing |
 | `caches` | the copies of those chunks in the nodes' local caches | every node that is not forgotten reports the cache epoch of the round that proved `snapshots` |
 | `sink`, only when output of the sandbox was shipped | the copy of the sandbox's command output in the optional [log sink](server.md#log-sink). The store deletes by age only, so a deletion cannot shorten it: the copy ages out under the store's own retention | the time is past the end of what was shipped, plus the store's retention (`-logs.loki-retention`), plus 2 hours for the store's own delays. The evidence has kind `aged` and those times. A sandbox whose output was never shipped gets no such step |
@@ -106,7 +106,7 @@ never falls back to an older one: a resume that has no disk on its node answers
 | A running sandbox's disk and generations | while it runs; a new generation every minute | `-lifecycle.snapshot-interval-seconds` |
 | A stopped sandbox's disk, with an object store | `-lifecycle.data-retention-seconds` after the stop, 14 days by default, `0` for ever; then `dataExpiredAt` is set and resume answers `409 snapshot_data_expired` | [server.md](server.md#auto-stop-and-stopped-disk-retention) |
 | A stopped sandbox's disk, without an object store | `-lifecycle.stopped-retention-seconds`, 7 days by default | same |
-| Saved snapshots | until deleted; they never expire | [api.md](api.md#saved-snapshot-behavior) |
+| Saved snapshots | until deleted; they never expire. The record of the SSH keys on their disk (a person and a key's fingerprint) goes when a node confirms that it erased the snapshot; for a snapshot in the object store it stays with the row of the deleted snapshot | [api.md](api.md#saved-snapshot-behavior) |
 | Command records and their output, modes `sync`, `stream`, `detached` | `-logs.command-retention-days` after they ended, 90 days by default, at least 1 (there is no "for ever") | [server.md](server.md#logs-role) |
 | Records of setup scripts (mode `process`) | `-logs.process-retention-hours`, 72 hours by default | same |
 | Process samples | the newest one for each sandbox, at most 7 days old | [api.md](api.md#process-list) |
@@ -114,6 +114,7 @@ never falls back to an older one: a resume that has no disk on its node answers
 | Tool results of the agent events (`data.tools[].result`) over 1 KB | `-logs.agent-result-retention-days` (7 by default, at least 1) after the sandbox's newest **new** agent event; then each result's content is replaced by `[Output deleted after 7 days without activity]` (details in [Agent data](#agent-data)) | [api.md](api.md#agents) |
 | Agent data: conversations, prompt runs (with their prompt texts), commands (with the steer messages), agent events and the agent server's row | a live or stopped sandbox: kept until the sandbox is deleted (the `records` step). A stopped sandbox whose stored data expired (`-lifecycle.data-retention-seconds`): erased by the logs role within the hour, and with `-lifecycle.data-retention-seconds 0` the data never expires, so these rows are kept until the sandbox is deleted. Zero data retention: the stop deletes the sandbox, and the `records` step erases them. An open message text is folded into its event when the event's final version arrives | [api.md](api.md#agents) |
 | AI proxy usage (counts per day, sandbox, credential and model) | 365 days, whether or not the sandbox still exists; see [Usage of the AI credentials proxy](#usage-of-the-ai-credentials-proxy) | [api.md](api.md#ai-proxy) |
+| Usage periods (when each sandbox was up, its size, wallet, creator and the id of the API key that created it; no text a user wrote) | while the sandbox is up, then `-logs.usage-retention-days` (365 by default, at least 31) after the stretch ended, whether or not the sandbox still exists; needs the `logs` role | [api.md](api.md#machine-time) |
 | Deleted sandboxes | the tombstone row, for ever; everything else as above | |
 
 A retention sweep deletes in small transactions (at most 200 commands each), and
@@ -141,6 +142,19 @@ used from inside a sandbox) hold three settings:
   journal and no samples, and answer `409 monitoring_off` to the history and
   process list; `monitoring: true` is refused with `409
   monitoring_off_for_account`. Live output still works.
+
+The settings cover what the person makes, in their own wallet and in an
+[organization's](orgs.md#whose-settings-apply): sandboxes they created and
+snapshots they saved there. They do not cover a teammate's sandbox the person
+works in; that one follows the teammate's settings.
+
+What a person made in an organization they have left stays the organization's,
+and their zero data retention does not apply to it any more: a stop of a sandbox
+they left there, running or not, keeps its data, and enabling does not delete it.
+The impact and the operations below do not show it either: they cover the
+person's own wallet and the organizations they are a member of now.
+A deletion pass checks both again for each item, so it keeps what it had listed
+when the person left, or turned the setting off, before it got there.
 
 `GET /api/bbraft/data-retention/impact` counts what enabling zero data retention
 would delete, and `GET /api/bbraft/data-retention/operations` lists the sandbox

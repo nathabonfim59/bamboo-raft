@@ -38,6 +38,9 @@ type ResumeParams struct {
 	// MemorySnapshots is -lifecycle.memory-snapshots: off, a kept memory
 	// snapshot is erased instead of used.
 	MemorySnapshots bool
+	// Person is who resumes. In an organization's sandbox only the person who
+	// suspended it goes on from its memory.
+	Person uuid.UUID
 }
 
 // ResumeAcceptance is what one accepted resume produced. Superseded is set
@@ -86,10 +89,14 @@ func (s *Store) AcceptSandboxResume(ctx context.Context, p ResumeParams) (Resume
 		// The account's retention row first (see lockRetentionTx): the
 		// memory snapshot's decision reads it (resumeMemoryTx). It sets the
 		// lock timeout too.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 		account, err := s.lockQuotaTx(ctx, tx, p.Owner)
+		if err != nil {
+			return err
+		}
+		member, err := lockCreatorCapTx(ctx, tx, p.Owner, p.SandboxID)
 		if err != nil {
 			return err
 		}
@@ -215,6 +222,9 @@ func (s *Store) AcceptSandboxResume(ctx context.Context, p ResumeParams) (Resume
 		if err := admitStartsTx(ctx, tx, account, startResume, out.Sandbox); err != nil {
 			return err
 		}
+		if err := member.admitTx(ctx, tx, out.Sandbox); err != nil {
+			return err
+		}
 		// A kept memory snapshot is used once, by a resume that changes
 		// nothing it was taken with; any other resume erases it here.
 		memoryID, err := s.resumeMemoryTx(ctx, tx, sbx, memoryResume{
@@ -224,6 +234,7 @@ func (s *Store) AcceptSandboxResume(ctx context.Context, p ResumeParams) (Resume
 			ResumePin:  pinVersion(pin),
 			NoEnv:      pin.noEnv,
 			EnvChange:  p.Env.Set,
+			Person:     p.Person,
 		})
 		if err != nil {
 			return err
@@ -301,8 +312,8 @@ func missingResources(want, have Resources) Resources {
 // pinResumeTx decides the pin of a resume of the locked sandbox and checks that
 // its variables and the env the sandbox will have fit together.
 func (s *Store) pinResumeTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, p ResumeParams) (environmentPin, error) {
-	pin, err := pinChangeTx(ctx, tx, p.Owner, p.Environment, sbx.EnvironmentVersionID, sbx.NoEnv)
-	if err != nil || !p.Env.Set && p.Environment.Name == "" {
+	pin, err := pinChangeTx(ctx, tx, pinFor{wallet: sbx.OwnerID, creator: sbx.CreatedBy}, p.Environment, sbx.EnvironmentVersionID, sbx.NoEnv)
+	if err != nil || !p.Env.Set && !p.Environment.chosen() {
 		return pin, err // nothing changed that could break a limit
 	}
 	return pin, s.checkMergedEnvTx(ctx, tx, pin, func() (map[string]string, error) {
@@ -322,12 +333,18 @@ func (s *Store) pinResumeTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, p Resum
 // generation. reserved is what the sandbox holds on nodeID from now on; the
 // caller has already moved the node's counters to match. unsaved becomes
 // kept_disk_unsaved, which only READY or a later stop's own generation clears.
-// A sandbox that becomes noEnv loses the env it had.
+// A sandbox that becomes noEnv loses the env it had. holds_creator_logins only
+// ever becomes true here: what an earlier start left on the disk is still there.
 func transitionResumeTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, p ResumeParams, envSealed []byte, desired, reserved Resources, machineType, nodeID string, unsaved bool, pin environmentPin) (Sandbox, error) {
 	var ttlSeconds any
 	if p.TTL.Set && p.TTL.Seconds != nil {
 		ttlSeconds = *p.TTL.Seconds
 	}
+	logins, err := pin.holdsLoginsTx(ctx, tx, sbx.CreatedBy)
+	if err != nil {
+		return Sandbox{}, err
+	}
+	logins = logins || p.Env.Set && len(p.Env.Values) > 0
 	row := tx.QueryRow(ctx, `
 		UPDATE sandboxes SET
 			state = 'provisioning', version = version + 1,
@@ -339,6 +356,7 @@ func transitionResumeTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, p ResumePar
 			stopped_at = NULL, error_reason = '',
 			ssh_endpoint = NULL, ssh_host_key = NULL,
 			environment_version_id = $17::uuid, no_env = $18,
+			holds_creator_logins = holds_creator_logins OR $19,
 			env_sealed = CASE WHEN $9 THEN $10 ELSE env_sealed END,
 			ttl_seconds = CASE WHEN $11 THEN $12::integer ELSE ttl_seconds END,
 			expires_at = CASE
@@ -357,7 +375,7 @@ func transitionResumeTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, p ResumePar
 		p.Env.Set || pin.noEnv && !sbx.NoEnv, envSealed,
 		p.TTL.Set, ttlSeconds,
 		sbx.Version, reserved.MemoryMiB, reserved.DiskGiB, unsaved,
-		pin.versionID(), pin.noEnv)
+		pin.versionID(), pin.noEnv, logins)
 	out, err := scanSandbox(row)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Sandbox{}, ErrConflict
@@ -481,8 +499,9 @@ type FinalizeResumeParams struct {
 	// same-node resume ignores both: it never changes the hydration state.
 	Hydrated   bool
 	HydratedAt time.Time
-	// DiskScrubbed is as in [TransitionParams].
+	// DiskScrubbed and LoginsWiped are as in [TransitionParams].
 	DiskScrubbed bool
+	LoginsWiped  bool
 }
 
 // FinalizeSandboxResume completes a resume after StartVM succeeded, fenced by
@@ -540,6 +559,11 @@ func (s *Store) FinalizeSandboxResume(ctx context.Context, jobID uuid.UUID, work
 		}
 		if p.DiskScrubbed {
 			if err := scrubbedDiskTx(ctx, tx, p.SandboxID); err != nil {
+				return err
+			}
+		}
+		if p.LoginsWiped {
+			if err := wipedLoginsTx(ctx, tx, p.SandboxID); err != nil {
 				return err
 			}
 		}

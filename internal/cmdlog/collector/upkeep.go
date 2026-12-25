@@ -107,7 +107,10 @@ func (m *mover) move(ctx context.Context, seg db.OutputSegment) error {
 		// now would leave an object behind the deletion's listing.
 		return errFenced
 	}
-	if err := m.c.putObject(ctx, key, seg.Inline); err != nil {
+	err = m.c.putObject(ctx, key, seg.Inline)
+	// Deleted while the PUT ran: its object goes here, however the PUT ended.
+	fenced := m.c.dropIfFenced(ctx, seg.SandboxID, seg.CommandID, key)
+	if err != nil {
 		if ctx.Err() == nil {
 			m.c.storeRefused(segmentID{seg.CommandID, seg.Stream, seg.Start}, err)
 		}
@@ -115,6 +118,9 @@ func (m *mover) move(ctx context.Context, seg db.OutputSegment) error {
 		return err
 	}
 	m.c.storeWorks()
+	if fenced {
+		return errFenced
+	}
 	unsure := false
 	for try := range unspoolTries {
 		if try > 0 {

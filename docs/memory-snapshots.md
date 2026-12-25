@@ -75,6 +75,7 @@ only, and `GET .../memory` says why.
 | the snapshot expired (it is refused at the resume even when the reaper has not run yet) | `expired` |
 | the account turned on zero data retention (read again at the resume), or the sandbox has `snapshots: false` | `not_allowed` |
 | the server's setting is off | `disabled` |
+| somebody else than the person who suspended the sandbox resumes it (in an [organization](orgs.md#sharing-a-sandbox-and-taking-it-back)) | `other_person` |
 | the node's memory key, QEMU, CPU model or machine type changed since | `version` |
 | the node does not have the file, the disk changed, the file failed authentication, or QEMU could not load it | `missing`, `epoch`, `corrupt`, `load_failed` |
 | the suspend or the load did not finish, or the node restarted during a load | `interrupted` |
@@ -107,6 +108,7 @@ then ask the node to delete the file. Each erase records a reason, shown by
 | a git credential of the account is deleted and the sandbox had git access | `git_credential_deleted` |
 | `upgrade` moves the stopped sandbox to another environment version | `environment` |
 | zero data retention is turned on | `not_allowed` |
+| an organization's sandbox is shared or made private | `sharing_changed` |
 | the snapshot's expiry passes (`-lifecycle.memory-expiry`, capped by the server's stopped-sandbox retention and, with an object store, its data retention), or the stopped sandbox's data expires | `expired` |
 | the stopped sandbox's disk leaves its node (disk pressure, rebalance) | `evicted` |
 | the sandbox is moved to another node after its node was lost | `elsewhere` |

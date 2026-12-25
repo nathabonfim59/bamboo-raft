@@ -43,6 +43,12 @@ type jailRunner interface {
 	// SettleTools settles earlier processes' tool records by proof; New
 	// runs it after the store lock and before any storage cleanup.
 	SettleTools(ctx context.Context) (jailer.ToolReport, error)
+	// StartInspector launches a snapshot inspector; a nil jailRun means what
+	// it does for Start.
+	StartInspector(ctx context.Context, spec jailer.InspectorSpec) (jailRun, error)
+	// SettleInspectors kills and releases earlier processes' inspectors by
+	// proof; New runs it right after SettleTools.
+	SettleInspectors(ctx context.Context) (jailer.ToolReport, error)
 	// TargetHolder returns the attempt holding an inode (tool or VM).
 	TargetHolder(dev, ino uint64) (jailer.Ref, bool)
 	// EraseLeftovers removes the temporary records of an id without a
@@ -94,6 +100,19 @@ func (r jailerRunner) VerifyProcess(ctx context.Context, expected jailer.Record)
 
 func (r jailerRunner) SettleTools(ctx context.Context) (jailer.ToolReport, error) {
 	return r.m.SettleTools(ctx)
+}
+
+func (r jailerRunner) StartInspector(ctx context.Context, spec jailer.InspectorSpec) (jailRun, error) {
+	child, err := r.m.StartInspector(ctx, spec)
+	if child == nil {
+		// Never a typed nil, as in Start.
+		return nil, err
+	}
+	return childRun{child}, err
+}
+
+func (r jailerRunner) SettleInspectors(ctx context.Context) (jailer.ToolReport, error) {
+	return r.m.SettleInspectors(ctx)
 }
 
 func (r jailerRunner) EraseLeftovers(ctx context.Context, id string) error {

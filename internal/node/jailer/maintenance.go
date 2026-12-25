@@ -23,7 +23,7 @@ import (
 //	-append <guest kernel command line>   optional (never booted)
 //	-blockdev (one per Disks entry, exactly as for a VM; with
 //	          LaunchSpec.Lazy the one extra lazy node, exactly as for a VM)
-//	-chardev file,id=serial0,path=/serial.log,append=on
+//	-chardev null,id=serial0
 //	-serial chardev:serial0
 //	-qmp unix:/control/qmp.sock,server=on,wait=off
 //	-display none
@@ -111,7 +111,7 @@ func validateRecoveredMaintenanceArgv(sandboxID string, args []string, disks []s
 	for _, name := range disks {
 		files = append(files, Descriptor{Name: name})
 	}
-	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks, Maintenance: true, Lazy: lazy}
+	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks, Maintenance: true, Lazy: lazy, recovered: true}
 	qcow := make([]bool, len(disks))
 	for i := range qcow {
 		qcow[i] = true

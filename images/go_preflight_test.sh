@@ -178,7 +178,7 @@ cat >"$tmp/rootbin/go" <<'EOF'
 exit 1
 EOF
 chmod 0755 "$tmp/rootbin/id" "$tmp/rootbin/go"
-for tool in qemu-img apt-get dpkg; do
+for tool in qemu-img apt-get dpkg cpio; do
 	cat >"$tmp/rootbin/$tool" <<'EOF'
 #!/bin/sh
 exit 0

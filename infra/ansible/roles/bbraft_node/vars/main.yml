@@ -1,18 +1,17 @@
-# Internal role constants. A published image version contains exactly the four
-# manifest artifacts plus manifest.json, in sorted order. The node rejects any
+# Internal role constants. A published image version contains exactly its
+# manifest's artifacts plus manifest.json, in sorted order. The node rejects any
 # extra entry inside a version directory, so staging and verification markers
 # stay outside it.
-bbraft_node_image_files:
-  - initrd
-  - kernel
-  - packages.json
-  - root.qcow2
-bbraft_node_image_entries:
-  - initrd
-  - kernel
-  - manifest.json
-  - packages.json
-  - root.qcow2
+#
+# The artifact sets the node accepts: images up to v6 have four files, later
+# ones also the inspector's initramfs. tasks/validate.yml refuses any other
+# set, so the two lists below, read from the image being installed, are always
+# one of these.
+bbraft_node_image_artifact_sets:
+  - [initrd, kernel, packages.json, root.qcow2]
+  - [initrd, inspector.cpio.zst, kernel, packages.json, root.qcow2]
+bbraft_node_image_files: "{{ bbraft_node_image.manifest.artifacts.keys() | list | sort }}"
+bbraft_node_image_entries: "{{ (bbraft_node_image_files + ['manifest.json']) | sort }}"
 
 # The v1 data-root marker (D-b). The role writes it only into a data dir it
 # created or found empty; any other existing data dir without exactly these

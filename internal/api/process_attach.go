@@ -211,9 +211,23 @@ type attachResult struct {
 // The request's API key is read again while the stream is open
 // ([auth.WatchKey]); once it is revoked or expires the stream ends with an
 // api_key_revoked or api_key_expired error frame at the emitted offsets
-// (the process keeps running, as for any detach).
+// (the process keeps running, as for any detach). A teammate's stream ends the
+// same way, with sandbox_private, within 15 seconds after they lose the use of the
+// sandbox or the command becomes private.
 func (h *commandAttachHandler) serveAttach(w http.ResponseWriter, r *http.Request, client nodev1.NodeClient, state SandboxState, owner uuid.UUID, sandboxID string, processID uint32, stdoutOffset, stderrOffset int64) {
-	keyCtx, stopKeyWatch := auth.WatchKey(r.Context())
+	watched := r.Context()
+	if !readsPrivate(watched) {
+		// An unshare marks what runs as private for good: a sandbox that is
+		// shared again before the next check does not bring the stream back.
+		watched = auth.WithAccessCheck(watched, func(ctx context.Context) error {
+			record, err := h.commands.store.CommandRecord(ctx, owner, sandboxID, processID)
+			if err == nil && record.Private {
+				err = auth.ErrAccessEnded
+			}
+			return err
+		})
+	}
+	keyCtx, stopKeyWatch := auth.WatchKey(watched)
 	defer stopKeyWatch()
 	streamCtx, cancelStream := context.WithCancel(keyCtx)
 	results, pumpDone := h.startAttachPump(streamCtx, client, &nodev1.AttachProcessRequest{

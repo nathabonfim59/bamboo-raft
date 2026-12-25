@@ -165,13 +165,19 @@ func TestSetupErrorText(t *testing.T) {
 }
 
 // TestLabelSetup: the v1 fields of a list, with one read, and nulls for a
-// sandbox whose create gave neither.
+// sandbox whose create gave neither. A teammate's sandbox shows no error text.
 func TestLabelSetup(t *testing.T) {
 	reader := &setupFakeReader{outcomes: map[string]db.SetupOutcome{
 		"bx_aaaaaaaa": {Status: db.SetupStatusRunning},
 		"bx_bbbbbbbb": {Status: db.SetupStatusFailed, ExitCode: new(int32(1))},
+		"bx_dddddddd": {Status: db.SetupStatusFailed, ExitCode: new(int32(1))},
 	}}
-	rows := []db.Sandbox{{ID: "bx_aaaaaaaa"}, {ID: "bx_bbbbbbbb"}, {ID: "bx_cccccccc"}}
+	rows := []db.Sandbox{
+		{ID: "bx_aaaaaaaa", OwnerID: coreTestOwner},
+		{ID: "bx_bbbbbbbb", OwnerID: coreTestOwner},
+		{ID: "bx_cccccccc", OwnerID: coreTestOwner},
+		{ID: "bx_dddddddd", OwnerID: uuid.NewV7(), CreatedBy: uuid.NewV7(), Visibility: db.VisibilityShared},
+	}
 	views := make([]Sandbox, len(rows))
 	if err := labelSetup(t.Context(), reader, coreTestOwner, views, rows); err != nil {
 		t.Fatal(err)
@@ -180,6 +186,9 @@ func TestLabelSetup(t *testing.T) {
 		*views[1].SetupStatus != "failed" || *views[1].SetupError != "exit code 1" ||
 		views[2].SetupStatus != nil || views[2].SetupError != nil {
 		t.Errorf("views %+v", views)
+	}
+	if *views[3].SetupStatus != "failed" || views[3].SetupError != nil {
+		t.Errorf("a teammate's sandbox shows its setup's text: %+v", views[3])
 	}
 	body, err := json.Marshal(views[2])
 	if err != nil || !strings.Contains(string(body), `"setupStatus":null,"setupError":null`) {

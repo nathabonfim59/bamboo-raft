@@ -147,8 +147,10 @@ func TestOpenMemoryFile(t *testing.T) {
 	if _, err := s.OpenMemoryFile(id, "mem_2"); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("a missing file: %v", err)
 	}
+	// The link is relative: os.Root refuses an absolute one whatever the open
+	// does.
 	dir := filepath.Dir(f.Name())
-	if err := os.Symlink(f.Name(), filepath.Join(dir, "mem_3"+MemoryFileExt)); err != nil {
+	if err := os.Symlink(filepath.Base(f.Name()), filepath.Join(dir, "mem_3"+MemoryFileExt)); err != nil {
 		t.Fatal(err)
 	}
 	if r, err := s.OpenMemoryFile(id, "mem_3"); err == nil {

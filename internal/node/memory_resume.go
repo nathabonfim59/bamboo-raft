@@ -481,8 +481,9 @@ func migrateIncoming(ctx context.Context, q memoryQMP, started func()) (bool, er
 // finishResume runs the guest's Resumed (step 7) and ends the resume (step
 // 8), within ctx (resumeGuestBound from the cont on). It returns the guest's environment revision, or why the resume is
 // refused ("guest"; "load_failed" when the end could not be recorded). Resumed
-// is never retried: after a lost answer the preparation is gone.
-func (m *Manager) finishResume(ctx context.Context, v *vm, guest guestv1.GuestClient, nic *qemu.Network, load *memoryLoad) (uint64, string) {
+// is never retried: after a lost answer the preparation is gone. It calls
+// releaseConsole as soon as Resumed answered or failed.
+func (m *Manager) finishResume(ctx context.Context, v *vm, guest guestv1.GuestClient, nic *qemu.Network, load *memoryLoad, releaseConsole func()) (uint64, string) {
 	if r := m.memoryFault(v.id, MemoryStepResumed); r != "" {
 		return 0, r
 	}
@@ -500,6 +501,7 @@ func (m *Manager) finishResume(ctx context.Context, v *vm, guest guestv1.GuestCl
 		Hostname:   hostname,
 	}
 	res, err := guest.Resumed(ctx, req)
+	releaseConsole()
 	req.RandomSeed = nil
 	if err != nil {
 		// The error is the guest's; it never holds the seed (debug_redact,

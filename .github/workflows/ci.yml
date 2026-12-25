@@ -46,10 +46,11 @@ jobs:
 
   # On a v* tag, after the checks pass: build the bbraft CLI for Windows (amd64, arm64), macOS
   # (one universal binary) and Linux (tar.gz, .deb, .rpm and Arch packages, x86_64 and
-  # aarch64), and attach them and the install.sh/install.ps1 installers to the tag's GitHub
-  # release. Configuration: .goreleaser.yaml.
+  # aarch64) and the server, node and guest programs for Linux x86-64, and attach them and the
+  # install.sh/install.ps1 installers to the tag's GitHub release. Configuration:
+  # .goreleaser.yaml.
   release:
-    name: Release CLI
+    name: Release
     if: startsWith(github.ref, 'refs/tags/v')
     needs: [check, docs]
     runs-on: ubuntu-26.04

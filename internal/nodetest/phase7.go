@@ -2,7 +2,8 @@ package nodetest
 
 // Phase 7 cases: the inspector (OpenInspector, CloseInspector, InspectTree,
 // InspectRead), file search (SearchFiles, FindInFiles, ReplaceInFiles), and
-// logins (RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins).
+// logins (RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins), and
+// the SSH ingress on request (SetSSHIngress, phase7_sshingress.go).
 //
 // Each group runs when Options.Phase7 demands it or when Info reports the
 // capability; a demanded group the node does not support fails. The
@@ -41,11 +42,13 @@ type Phase7 struct {
 	FileSearch bool // SearchFiles, FindInFiles, ReplaceInFiles
 	SSHKeys    bool // RemoveSSHKeys
 	Wipe       bool // ApplyEnvironmentRequest.wipe_creator_logins
+	SSHIngress bool // SetSSHIngress, VM.ssh_ingress_closed
+	HostKernel bool // InfoResponse.host_kernel, vsock_kick_fix, ring_fills
 }
 
 // AllPhase7 returns a Phase7 that turns on every Phase 7 group.
 func AllPhase7() Phase7 {
-	return Phase7{Inspector: true, FileSearch: true, SSHKeys: true, Wipe: true}
+	return Phase7{Inspector: true, FileSearch: true, SSHKeys: true, Wipe: true, SSHIngress: true, HostKernel: true}
 }
 
 // BaseImageFile is a regular file that every image the suite runs against
@@ -69,6 +72,12 @@ func (s *suite) runPhase7(t *testing.T) {
 		{"FileSearch", p.FileSearch, info.FileSearch, s.testFileSearch},
 		{"SSHKeys", p.SSHKeys, info.Logins, s.testRemoveSSHKeys},
 		{"Wipe", p.Wipe, info.Logins && info.Environment, s.testWipe},
+		{"SSHIngress", p.SSHIngress, info.SshIngress, func(t *testing.T) { s.testSSHIngress(t, info) }},
+		{"HostKernel", p.HostKernel, info.HostKernel != "", func(t *testing.T) { s.testHostKernel(t, info) }},
+	}
+	if !info.SshIngress && !p.SSHIngress {
+		// An old node: the call it does not know is UNIMPLEMENTED.
+		t.Run("SSHIngressOld", s.testSSHIngressOld)
 	}
 	for _, g := range groups {
 		if !g.demanded && !g.capable {
@@ -845,10 +854,10 @@ func (s *suite) testRemoveSSHKeys(t *testing.T) {
 	ctx := s.groupCtx(t)
 	id := s.create(t, &nodev1.CreateVMRequest{}).SandboxId
 	k1, k2, k3 := TestPublicKey(t, "one"), TestPublicKey(t, "two"), TestPublicKey(t, "three")
-	for _, k := range []string{k1, k2} {
-		if _, err := s.c.AddSSHKey(ctx, &nodev1.AddSSHKeyRequest{SandboxId: id, PublicKey: k}); err != nil {
-			t.Fatalf("AddSSHKey: %v", err)
-		}
+	// Not with AddSSHKey, which needs a node with SSH ingress: removing keys
+	// does not.
+	if _, err := PutFile(ctx, s.c, id, ".ssh/authorized_keys", 0o600, []byte(k1+"\n"+k2+"\n"), 0); err != nil {
+		t.Fatalf("PutFile authorized_keys: %v", err)
 	}
 	// The same key once more, with options and another comment.
 	r := s.exec(t, id, `printf '%s\n' 'no-pty,from="203.0.113.1" `+strings.Join(strings.Fields(k2)[:2], " ")+` other' >> .ssh/authorized_keys`)
@@ -904,6 +913,16 @@ func (s *suite) testRemoveSSHKeys(t *testing.T) {
 		_, err := s.c.RemoveSSHKeys(ctx, &nodev1.RemoveSSHKeysRequest{SandboxId: "bx_unknown0", Fingerprints: []string{fingerprint(t, k1)}})
 		wantCode(t, err, codes.NotFound)
 	})
+	t.Run("Symlink", func(t *testing.T) {
+		if r := s.exec(t, id, "mv .ssh/authorized_keys keys && ln -s ../keys .ssh/authorized_keys"); r.Exit.GetExitCode() != 0 {
+			t.Fatalf("symlink: exit %v, stderr %q", r.Exit.GetExitCode(), r.Stderr)
+		}
+		_, err := remove(fingerprint(t, k1))
+		wantCode(t, err, codes.InvalidArgument)
+		if got := keys(); !strings.Contains(got, blob(k1)) {
+			t.Errorf("a refused call changed the symlink's target:\n%s", got)
+		}
+	})
 	t.Run("NoFile", func(t *testing.T) {
 		if _, err := s.c.DeleteFile(ctx, &nodev1.DeleteFileRequest{SandboxId: id, Path: ".ssh/authorized_keys"}); err != nil {
 			t.Fatalf("DeleteFile: %v", err)
@@ -920,6 +939,75 @@ func (s *suite) testRemoveSSHKeys(t *testing.T) {
 	})
 }
 
+// wipeTool is what the wipe does to the files of one tool. Paths are relative
+// to /home/user.
+type wipeTool struct {
+	name  string   // of the subtest
+	gone  []string // files with a login, removed whole
+	dirs  []string // directories of those files that go with them
+	kept  []string // files next to them that stay
+	check func(t *testing.T)
+}
+
+// wipeTools lists the tools whose login files the wipe takes (node.proto,
+// ApplyEnvironment). The checks are for the files that it rewrites.
+func wipeTools(docker, claude func(t *testing.T)) []wipeTool {
+	return []wipeTool{
+		{name: "GitHubCLI", gone: []string{".config/gh/hosts.yml"}, kept: []string{".config/gh/config.yml"}},
+		{
+			name: "GoogleCloud",
+			gone: []string{
+				".config/gcloud/credentials.db", ".config/gcloud/access_tokens.db",
+				".config/gcloud/application_default_credentials.json", ".config/gcloud/legacy_credentials/u@example.com/adc.json",
+			},
+			dirs: []string{".config/gcloud/legacy_credentials"},
+			kept: []string{".config/gcloud/configurations/config_default"},
+		},
+		{name: "Docker", check: docker},
+		{
+			name: "Codex",
+			gone: []string{".codex/auth.json", ".codex/.credentials.json", ".codex/secrets/codex_auth.age"},
+			dirs: []string{".codex/secrets"},
+			kept: []string{".codex/config.toml"},
+		},
+		{
+			name:  "ClaudeCode",
+			gone:  []string{".claude/.credentials.json", ".claude/backups/.claude.json.backup.1", ".config/anthropic/credentials/default.json"},
+			dirs:  []string{".claude/backups", ".config/anthropic/credentials"},
+			kept:  []string{".claude/settings.json", ".config/anthropic/configs/default.json"},
+			check: claude,
+		},
+		{
+			name: "GeminiCLI",
+			gone: []string{
+				".gemini/oauth_creds.json", ".gemini/gemini-credentials.json", ".gemini/mcp-oauth-tokens.json",
+				".gemini/mcp-oauth-tokens-v2.json", ".gemini/a2a-oauth-tokens.json", ".gemini/google_accounts.json",
+			},
+			kept: []string{".gemini/settings.json"},
+		},
+		{
+			name: "OpenCode",
+			gone: []string{
+				".local/share/opencode/auth.json", ".local/share/opencode/mcp-auth.json",
+				".local/share/opencode/opencode.db", ".local/share/opencode/opencode.db-wal", ".local/share/opencode/opencode.db-shm",
+				".local/share/opencode/opencode-next.db", ".local/share/opencode/opencode-next.db-wal", ".local/share/opencode/opencode-next.db-shm",
+			},
+			kept: []string{".config/opencode/opencode.json", ".local/share/opencode/log/a.log"},
+		},
+		{
+			name: "AzureCLI",
+			gone: []string{
+				".azure/msal_token_cache.json", ".azure/msal_token_cache.bin",
+				".azure/service_principal_entries.json", ".azure/service_principal_entries.bin",
+				".azure/accessTokens.json", ".azure/azureProfile.json",
+			},
+			kept: []string{".azure/config"},
+		},
+		{name: "Pi", gone: []string{".pi/agent/auth.json"}, kept: []string{".pi/agent/models.json"}},
+		{name: "PrimeAgent", gone: []string{".prime/agent/auth.json"}, kept: []string{".prime/agent/models.json"}},
+	}
+}
+
 func (s *suite) testWipe(t *testing.T) {
 	ctx := s.groupCtx(t)
 	id := s.create(t, &nodev1.CreateVMRequest{Env: map[string]string{"BBRAFT_CREATOR_VAR": plantedSecret}, HoldIngress: true}).SandboxId
@@ -929,21 +1017,72 @@ func (s *suite) testWipe(t *testing.T) {
 			t.Fatalf("PutFile(%s): %v", p, err)
 		}
 	}
+	read := func(t *testing.T, p string) (string, uint32) {
+		t.Helper()
+		fi, data, err := ReadFile(ctx, s.c, &nodev1.ReadFileRequest{SandboxId: id, Path: p})
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", p, err)
+		}
+		return string(data), fi.GetMode()
+	}
+	wantGone := func(t *testing.T, paths ...string) {
+		t.Helper()
+		for _, p := range paths {
+			_, err := s.c.StatFile(ctx, &nodev1.StatFileRequest{SandboxId: id, Path: p})
+			if status.Code(err) != codes.NotFound {
+				t.Errorf("%s after the wipe: %v, want NOT_FOUND", p, err)
+			}
+		}
+	}
+	wantKept := func(t *testing.T, paths ...string) {
+		t.Helper()
+		for _, p := range paths {
+			if got, _ := read(t, p); got != "kept\n" {
+				t.Errorf("%s after the wipe: %q, want it kept", p, got)
+			}
+		}
+	}
+	// object reads a rewritten JSON file; its bytes may differ between nodes.
+	object := func(t *testing.T, p string) map[string]any {
+		t.Helper()
+		data, _ := read(t, p)
+		var m map[string]any
+		if err := json.Unmarshal([]byte(data), &m); err != nil {
+			t.Fatalf("%s after the wipe: %v", p, err)
+		}
+		return m
+	}
+	tools := wipeTools(func(t *testing.T) {
+		cfg := object(t, ".docker/config.json")
+		if auths, ok := cfg["auths"].(map[string]any); !ok || len(auths) != 0 || cfg["credsStore"] != "desktop" {
+			t.Errorf(".docker/config.json after the wipe: %v, want empty auths and credsStore kept", cfg)
+		}
+	}, func(t *testing.T) {
+		cfg := object(t, ".claude.json")
+		servers, ok := cfg["mcpServers"].(map[string]any)
+		if len(cfg) != 2 || cfg["numStartups"] != 3.0 || !ok || len(servers) != 1 {
+			t.Errorf(".claude.json after the wipe: %v, want only numStartups and mcpServers", cfg)
+		}
+	})
+	for _, tool := range tools {
+		for _, p := range tool.gone {
+			put(p, 0o600, plantedSecret+"\n")
+		}
+		for _, p := range tool.kept {
+			put(p, 0o644, "kept\n")
+		}
+	}
+	put(".claude.json", 0o600, `{"numStartups":3,"primaryApiKey":"`+plantedSecret+`","oauthAccount":{"emailAddress":"u@example.com"},"mcpServers":{"x":{"command":"c"}}}`)
 	removed := []string{
-		".git-credentials", ".config/gh/hosts.yml",
-		".config/gcloud/credentials.db", ".config/gcloud/access_tokens.db",
-		".config/gcloud/application_default_credentials.json", ".config/gcloud/legacy_credentials",
-		".ssh/id_ed25519", ".config/team.env",
+		".git-credentials", ".config/git/credentials", ".ssh/id_ed25519", ".config/team.env",
 		// Symlinks: .netrc to a file and .aws to a directory, both in /tmp.
 		// The wipe removes each link itself and never its target.
 		".netrc", ".aws", ".aws/credentials",
 	}
-	for _, p := range removed[:5] {
+	for _, p := range removed[:3] {
 		put(p, 0o600, plantedSecret+"\n")
 	}
-	put(".config/gcloud/legacy_credentials/u@example.com/adc.json", 0o600, plantedSecret)
-	put(".ssh/id_ed25519", 0o600, plantedSecret)
-	kept := []string{"keep.txt", ".config/gcloud/configurations/config_default", ".ssh/authorized_keys"}
+	kept := []string{"keep.txt", ".ssh/authorized_keys"}
 	for _, p := range kept {
 		put(p, 0o644, "kept\n")
 	}
@@ -958,6 +1097,34 @@ func (s *suite) testWipe(t *testing.T) {
 	put(".gitconfig", 0o600, "[user]\n\tname = U\n[credential]\n\thelper = store\n[credential \"https://example.com\"]\n\tusername = u\n[alias]\n\tst = status\n"+
 		"[url \"https://u:"+plantedSecret+"@git.example/\"]\n\tinsteadOf = https://git.example/\n[url \"git@git.example:\"]\n\tpushInsteadOf = https://git.example/\n")
 	put(".config/git/config", 0o644, "[Credential]\n\thelper = cache\n[core]\n\teditor = vi\n")
+	// The configuration of repositories under /home/user, with a token in the
+	// places that have no password.
+	repoConfig := "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://" + plantedSecret + "@git.example/o/r.git\n" +
+		"\tpushurl = https://" + plantedSecret + "@git.example/o/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n" +
+		"[submodule \"s\"]\n\turl = https://" + plantedSecret + "@git.example/o/s.git\n" +
+		"[url \"https://" + plantedSecret + "@git.example/\"]\n\tinsteadOf = https://git.example/\n" +
+		"[http \"https://git.example\"]\n\textraHeader = Authorization: Basic " + plantedSecret + "\n\textraHeader = X-Trace: 1\n"
+	repoWant := "[core]\n\tbare = false\n[remote \"origin\"]\n\turl = https://git.example/o/r.git\n" +
+		"\tpushurl = https://git.example/o/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n" +
+		"[submodule \"s\"]\n\turl = https://git.example/o/s.git\n[http \"https://git.example\"]\n\textraHeader = X-Trace: 1\n"
+	// A bare repository, and one made of the home directory itself: git knows
+	// both by HEAD, objects and refs.
+	for _, git := range []string{"bare.git", ".git"} {
+		put(git+"/HEAD", 0o644, "ref: refs/heads/main\n")
+		put(git+"/objects/info/packs", 0o644, "\n")
+		put(git+"/refs/heads/main", 0o644, strings.Repeat("0", 40)+"\n")
+	}
+	repositories := []struct{ name, config string }{
+		{"Child", "repo/.git/config"},
+		{"Worktree", "repo/.git/worktrees/w/config.worktree"},
+		{"Submodule", "repo/.git/modules/s/config"},
+		{"SubmoduleWorktree", "repo/.git/modules/s/config.worktree"},
+		{"Bare", "bare.git/config"},
+		{"Home", ".git/config"},
+	}
+	for _, r := range repositories {
+		put(r.config, 0o644, repoConfig)
+	}
 	put(".npmrc", 0o644, "registry=https://registry.example/\n//registry.example/:_authToken="+plantedSecret+"\n_auth="+plantedSecret+"\nalways-auth=true\n")
 	put(".docker/config.json", 0o644, `{"auths":{"registry.example":{"auth":"`+plantedSecret+`"}},"credsStore":"desktop"}`)
 
@@ -971,26 +1138,29 @@ func (s *suite) testWipe(t *testing.T) {
 		t.Fatalf("ApplyEnvironment with the wipe = %v, want wiped at revision 2", res)
 	}
 
-	for _, p := range removed {
-		_, err := s.c.StatFile(ctx, &nodev1.StatFileRequest{SandboxId: id, Path: p})
-		if status.Code(err) != codes.NotFound {
-			t.Errorf("%s after the wipe: %v, want NOT_FOUND", p, err)
-		}
+	wantGone(t, removed...)
+	wantKept(t, kept...)
+	for _, tool := range tools {
+		t.Run(tool.name, func(t *testing.T) {
+			wantGone(t, tool.gone...)
+			wantGone(t, tool.dirs...)
+			wantKept(t, tool.kept...)
+			if tool.check != nil {
+				tool.check(t)
+			}
+		})
 	}
-	for _, p := range kept {
-		if _, err := s.c.StatFile(ctx, &nodev1.StatFileRequest{SandboxId: id, Path: p}); err != nil {
-			t.Errorf("%s after the wipe: %v, want it kept", p, err)
+	t.Run("Repositories", func(t *testing.T) {
+		for _, r := range repositories {
+			t.Run(r.name, func(t *testing.T) {
+				if got, mode := read(t, r.config); got != repoWant || mode != 0o644 {
+					t.Errorf("%s after the wipe: %q mode %o, want %q mode 644", r.config, got, mode, repoWant)
+				}
+			})
 		}
-	}
-	read := func(p string) (string, uint32) {
-		fi, data, err := ReadFile(ctx, s.c, &nodev1.ReadFileRequest{SandboxId: id, Path: p})
-		if err != nil {
-			t.Fatalf("ReadFile(%s): %v", p, err)
-		}
-		return string(data), fi.GetMode()
-	}
+	})
 	for _, p := range targets {
-		if got, _ := read(p); got != "target\n" {
+		if got, _ := read(t, p); got != "target\n" {
 			t.Errorf("%s, a symlink's target, after the wipe: %q, want it untouched", p, got)
 		}
 	}
@@ -1002,17 +1172,9 @@ func (s *suite) testWipe(t *testing.T) {
 		{".config/git/config", "[core]\n\teditor = vi\n", 0o644},
 		{".npmrc", "registry=https://registry.example/\nalways-auth=true\n", 0o644},
 	} {
-		if got, mode := read(tc.path); got != tc.want || mode != tc.mode {
+		if got, mode := read(t, tc.path); got != tc.want || mode != tc.mode {
 			t.Errorf("%s after the wipe: %q mode %o, want %q mode %o", tc.path, got, mode, tc.want, tc.mode)
 		}
-	}
-	docker, _ := read(".docker/config.json")
-	var cfg map[string]any
-	if err := json.Unmarshal([]byte(docker), &cfg); err != nil {
-		t.Fatalf(".docker/config.json after the wipe: %v", err)
-	}
-	if auths, ok := cfg["auths"].(map[string]any); !ok || len(auths) != 0 || cfg["credsStore"] != "desktop" {
-		t.Errorf(".docker/config.json after the wipe: %v, want empty auths and credsStore kept", cfg)
 	}
 	if r := s.exec(t, id, "grep -rlF -- '"+plantedSecret+"' . 2>/dev/null; printenv BBRAFT_CREATOR_VAR A; true"); r.Stdout != "" {
 		t.Errorf("after the wipe the guest still holds the creator's logins: %q", r.Stdout)
@@ -1032,5 +1194,19 @@ func (s *suite) testWipe(t *testing.T) {
 	t.Run("RevisionZero", func(t *testing.T) {
 		_, err := s.c.ApplyEnvironment(ctx, &nodev1.ApplyEnvironmentRequest{SandboxId: id, WipeCreatorLogins: true, OpenIngress: true})
 		wantCode(t, err, codes.InvalidArgument)
+	})
+
+	// A second wipe, with files where the first one found the symlinks.
+	put(".netrc", 0o600, plantedSecret+"\n")
+	put(".aws/credentials", 0o600, plantedSecret+"\n")
+	put(".aws/config", 0o644, "kept\n")
+	again := &nodev1.ApplyEnvironmentRequest{SandboxId: id, Revision: 3, WipeCreatorLogins: true, OpenIngress: true}
+	if res := s.apply(t, again); !res.Wiped || res.Revision != 3 {
+		t.Fatalf("ApplyEnvironment with a second wipe = %v, want wiped at revision 3", res)
+	}
+	t.Run("Netrc", func(t *testing.T) { wantGone(t, ".netrc") })
+	t.Run("AWS", func(t *testing.T) {
+		wantGone(t, ".aws/credentials")
+		wantKept(t, ".aws/config")
 	})
 }

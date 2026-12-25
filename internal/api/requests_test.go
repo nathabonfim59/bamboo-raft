@@ -300,7 +300,7 @@ func TestParseListSandboxesQueryErrors(t *testing.T) {
 		{"unknown", url.Values{"org": {"personal"}}, "org"},
 		{"unsupported stoppedBefore", url.Values{"stoppedBefore": {"2026-11-08T12:00:00Z"}}, "stoppedBefore"},
 		{"unsupported dataExpired", url.Values{"dataExpired": {"true"}}, "dataExpired"},
-		{"unsupported include", url.Values{"include": {"cost"}}, "include"},
+		{"undefined include", url.Values{"include": {"network"}}, "include"},
 		{"name repeated", url.Values{"name": {"a", "b"}}, "name"},
 		{"limit zero", url.Values{"limit": {"0"}}, "limit"},
 		{"limit high", url.Values{"limit": {"201"}}, "limit"},

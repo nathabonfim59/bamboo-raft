@@ -14,8 +14,8 @@ import (
 // denied. It matches the node's existing QEMU policy.
 const SandboxPolicy = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
 
-// Fixed option values. The QMP socket and serial log are the bind-mounted
-// control resources; the netdev uses the A8 TAP/vhost-net fds 3 and 4.
+// Fixed option values. The QMP and console sockets are in the bind-mounted
+// control directory; the netdev uses the A8 TAP/vhost-net fds 3 and 4.
 const (
 	// argMachine is the maintenance and probe machine: they hold no guest
 	// state, so they keep the q35 alias. A guest launch uses the versioned
@@ -23,10 +23,16 @@ const (
 	argMachine = "q35,accel=kvm"
 	argNetdev  = "tap,id=net0,fd=3,vhost=on,vhostfd=4"
 	argObject  = "rng-random,filename=/dev/urandom,id=rng0"
-	argChardev = "file,id=serial0,path=" + GuestSerialPath + ",append=on"
+	argChardev = "socket,id=serial0,path=" + GuestConsolePath + ",server=on,wait=off"
 	argSerial  = "chardev:serial0"
 	argQMP     = "unix:" + GuestQMPPath + ",server=on,wait=off"
 	argDisplay = "none"
+	// argNullChardev is the chardev of maintenance and probe launches: their
+	// guest never runs, so its console has no reader.
+	argNullChardev = "null,id=serial0"
+	// argOldChardev is the chardev of every QEMU an older node launched, which
+	// writes the console log itself. Only recovery accepts it.
+	argOldChardev = "file,id=serial0,path=" + GuestSerialPath + ",append=on"
 	// argIncoming is the one -incoming value, and only LaunchSpec.Resume
 	// accepts it: the stream comes later over QMP (migrate-incoming with a
 	// descriptor passed by getfd), never from a path or a socket in the argv.
@@ -99,6 +105,19 @@ func machineArg(spec LaunchSpec) string {
 	return spec.machine + ",accel=kvm"
 }
 
+// checkChardev checks the -chardev value: the console socket for a guest, the
+// null chardev for a maintenance launch, and for a recovered argv also an
+// older node's log file.
+func checkChardev(spec LaunchSpec, value string) error {
+	if spec.recovered && value == argOldChardev {
+		return nil
+	}
+	if spec.Maintenance {
+		return expectValue("-chardev", value, argNullChardev)
+	}
+	return expectValue("-chardev", value, argChardev)
+}
+
 // decimal reports whether v is 1..maxDigits digits without a leading zero.
 func decimal(v string, maxDigits int) bool {
 	if v == "" || len(v) > maxDigits || v[0] == '0' {
@@ -166,7 +185,8 @@ func validNodeName(v string) bool {
 //	-device virtio-balloon-pci[,free-page-reporting=on|off][,deflate-on-oom=on|off]
 //	-device vmgenid
 //	-object rng-random,filename=/dev/urandom,id=rng0
-//	-chardev file,id=serial0,path=/serial.log,append=on
+//	-chardev socket,id=serial0,path=/control/tty.sock,server=on,wait=off
+//	                                     recovery only: argOldChardev, see checkChardev
 //	-serial chardev:serial0
 //	-qmp unix:/control/qmp.sock,server=on,wait=off
 //	-display none
@@ -238,7 +258,7 @@ func validateArgs(spec LaunchSpec, qcow []bool) error {
 		case "-object":
 			err = expectValue(option, value, argObject)
 		case "-chardev":
-			err = expectValue(option, value, argChardev)
+			err = checkChardev(spec, value)
 		case "-serial":
 			err = expectValue(option, value, argSerial)
 		case "-qmp":
@@ -336,7 +356,7 @@ func validateRecoveredSpec(sandboxID string, args []string, disks []string, lazy
 	for _, name := range disks {
 		files = append(files, Descriptor{Name: name})
 	}
-	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks, Lazy: lazy, Resume: resume, machine: machine}
+	spec := LaunchSpec{SandboxID: sandboxID, Args: args, Files: files, Disks: disks, Lazy: lazy, Resume: resume, machine: machine, recovered: true}
 	if len(disks) == 0 {
 		return errors.New("jailer: disk chain is empty")
 	}

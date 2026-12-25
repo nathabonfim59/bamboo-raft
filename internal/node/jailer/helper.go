@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -27,6 +30,17 @@ const AdmitHelperArg = "__bbraft_jailer_admit_v1"
 // the exec'd program.
 const HelperExitCode = 125
 
+// init keeps the main goroutine of a selected helper on the process's first
+// thread, its leader. Go runs every init there but lets the main goroutine move
+// before main starts, so a lock taken in main can hold another thread. The
+// kernel keeps capabilities and groups per thread, and dropCredentials refuses
+// any thread but the leader. Every other invocation is left alone.
+func init() {
+	if len(os.Args) >= 2 && (os.Args[1] == HelperArg || os.Args[1] == AdmitHelperArg) {
+		runtime.LockOSThread()
+	}
+}
+
 // RunHelperIfSelected runs the selected helper and never returns when one is
 // selected: a helper that reaches exec becomes the program, and every other
 // outcome exits HelperExitCode. It must be the first thing the node command
@@ -41,8 +55,9 @@ func RunHelperIfSelected() {
 }
 
 // HelperMain runs the same-PID setup helper when os.Args selects HelperArg.
-// handled is false for every normal invocation. The helper locks its OS thread
-// until exec because Linux credentials and namespace operations are per-thread.
+// handled is false for every normal invocation. The helper stays on one OS
+// thread, the leader (see init), until exec because Linux credentials and
+// namespace operations are per-thread.
 // The parent, not this helper, created the mount/PID/IPC namespaces with clone
 // flags; there is no helper fork and QEMU remains the direct host child.
 func HelperMain() (handled bool, err error) {
@@ -177,6 +192,9 @@ func runHelper(configFD, releaseFD, statusFD int) (returnErr error) {
 			return err
 		}
 	}
+	if err := applyLogLimit(cfg); err != nil {
+		return err
+	}
 	if err := dropCredentials(cfg.UID); err != nil {
 		return err
 	}
@@ -250,7 +268,14 @@ func makePrivateDevice(target string, rdev uint64, uid uint32) error {
 	return unix.Chmod(target, 0o600)
 }
 
+// dropCredentials gives up every credential of the calling thread, which must
+// be the process's leader, and verifies it. The ids and the groups change on
+// every thread; the capability sets change on this one, whose credentials are
+// the ones exec keeps. The other threads end at exec.
 func dropCredentials(uid uint32) error {
+	if tid, pid := unix.Gettid(), unix.Getpid(); tid != pid {
+		return fmt.Errorf("jailer: credentials dropped on thread %d, not on the leader %d", tid, pid)
+	}
 	if err := unix.Prctl(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0); err != nil {
 		return fmt.Errorf("jailer: clear ambient capabilities: %w", err)
 	}
@@ -259,7 +284,8 @@ func dropCredentials(uid uint32) error {
 			return fmt.Errorf("jailer: drop bounding capability %d: %w", capability, err)
 		}
 	}
-	if err := unix.Setgroups([]int{}); err != nil {
+	// Not unix.Setgroups, which changes the calling thread alone.
+	if err := syscall.Setgroups(nil); err != nil {
 		return fmt.Errorf("jailer: clear supplementary groups: %w", err)
 	}
 	if err := unix.Setgid(int(uid)); err != nil {
@@ -279,35 +305,106 @@ func dropCredentials(uid uint32) error {
 	return nil
 }
 
+// verifyDroppedCredentials requires the calling thread to hold no capability in
+// any set, and every thread of the process to have the ids of uid and no
+// supplementary groups. The other threads' capability sets are not checked:
+// exec takes the credentials of the thread that calls it.
 func verifyDroppedCredentials(uid uint32) error {
-	raw, err := os.ReadFile("/proc/self/status")
+	raw, err := readThreadStatus()
 	if err != nil {
 		return fmt.Errorf("jailer: verify credentials: %w", err)
 	}
-	wantID := strconv.FormatUint(uint64(uid), 10)
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		key, value, ok := strings.Cut(line, ":")
+	if err := checkNoCapabilities(raw); err != nil {
+		return err
+	}
+	const tasks = "/proc/self/task"
+	entries, err := os.ReadDir(tasks)
+	if err != nil {
+		return fmt.Errorf("jailer: verify credentials: %w", err)
+	}
+	self, seen := strconv.Itoa(unix.Gettid()), false
+	for _, entry := range entries {
+		raw, err := os.ReadFile(filepath.Join(tasks, entry.Name(), "status"))
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, unix.ESRCH) {
+			continue // the thread ended since the listing
+		}
+		if err != nil {
+			return fmt.Errorf("jailer: verify credentials: %w", err)
+		}
+		if err := checkDroppedIDs(raw, uid); err != nil {
+			return fmt.Errorf("%w (thread %s)", err, entry.Name())
+		}
+		seen = seen || entry.Name() == self
+	}
+	if !seen {
+		return fmt.Errorf("jailer: verify credentials: thread %s is not in %s", self, tasks)
+	}
+	return nil
+}
+
+// readThreadStatus reads the calling thread's status. /proc/self/status is the
+// leader's, whatever thread reads it.
+func readThreadStatus() ([]byte, error) {
+	return os.ReadFile("/proc/thread-self/status")
+}
+
+// checkNoCapabilities requires the five capability sets of a status file to be
+// present and empty.
+func checkNoCapabilities(status []byte) error {
+	for _, key := range []string{"CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"} {
+		value, ok := statusField(status, key)
 		if !ok {
-			continue
+			return fmt.Errorf("jailer: the status has no %s", key)
 		}
-		value = strings.TrimSpace(value)
-		switch key {
-		case "Uid", "Gid":
-			for id := range strings.FieldsSeq(value) {
-				if id != wantID {
-					return fmt.Errorf("jailer: %s was not fully changed to %s", key, wantID)
-				}
-			}
-		case "Groups":
-			if value != "" {
-				return fmt.Errorf("jailer: supplementary groups survived: %s", value)
-			}
-		case "CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb":
-			capabilities, err := strconv.ParseUint(value, 16, 64)
-			if err != nil || capabilities != 0 {
-				return fmt.Errorf("jailer: %s was not cleared (%s)", key, value)
-			}
+		if capabilities, err := strconv.ParseUint(value, 16, 64); err != nil || capabilities != 0 {
+			return fmt.Errorf("jailer: %s was not cleared (%s)", key, value)
 		}
+	}
+	return nil
+}
+
+// checkDroppedIDs requires a status file whose four user and four group ids are
+// all uid, with no supplementary group.
+func checkDroppedIDs(status []byte, uid uint32) error {
+	want := strconv.FormatUint(uint64(uid), 10)
+	for _, key := range []string{"Uid", "Gid"} {
+		value, _ := statusField(status, key)
+		if ids := strings.Fields(value); len(ids) != 4 || slices.ContainsFunc(ids, func(id string) bool { return id != want }) {
+			return fmt.Errorf("jailer: %s was not fully changed to %s (%s)", key, want, value)
+		}
+	}
+	groups, ok := statusField(status, "Groups")
+	if !ok {
+		return errors.New("jailer: the status has no Groups")
+	}
+	if groups != "" {
+		return fmt.Errorf("jailer: supplementary groups survived: %s", groups)
+	}
+	return nil
+}
+
+// statusField returns the trimmed value of one line of a status file.
+func statusField(status []byte, key string) (string, bool) {
+	for line := range strings.SplitSeq(string(status), "\n") {
+		if name, value, ok := strings.Cut(line, ":"); ok && name == key {
+			return strings.TrimSpace(value), true
+		}
+	}
+	return "", false
+}
+
+// applyLogLimit sets the file size bound of a launch that has one
+// (helperConfig.LogBytes) and stops it from dumping core. Without one it
+// changes nothing.
+func applyLogLimit(cfg helperConfig) error {
+	if cfg.LogBytes == 0 {
+		return nil
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_FSIZE, &unix.Rlimit{Cur: cfg.LogBytes, Max: cfg.LogBytes}); err != nil {
+		return fmt.Errorf("jailer: log RLIMIT_FSIZE: %w", err)
+	}
+	if err := unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{}); err != nil {
+		return fmt.Errorf("jailer: log RLIMIT_CORE: %w", err)
 	}
 	return nil
 }

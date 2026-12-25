@@ -110,6 +110,7 @@ invalid usage. Cancellation is transport-specific: a foreground `exec`
 | `new --from NAME\|CODE --count N [...]` | Create `N` sandboxes (`1` to `1000`) from a saved snapshot or share code in one batch and print each id without waiting; cannot be combined with `--fail-fast`. |
 | `list [--all] [--json]` | List owner-scoped sandboxes. |
 | `info ID` | Show one sandbox, including `ttlSeconds`, `archiveAfter`, `stoppedAt`, stop metadata and `sshEndpoint` when known. It prints a `hydrated:` line: `yes`, `no (412/1024 chunks, 40%)` while the API returns restore progress, or plain `no` when it does not (see [Hydration](api.md#hydration)). `--json` passes the API through. |
+| `usage ID [--since T] [--until T]` | The [machine time](api.md#machine-time) one sandbox used, running or stopped, and its cost: for its whole life, or inside a window. A time is ISO 8601, a date or Unix epoch seconds. A server without a price shows `$0` and says so. `--json` passes the API through. |
 | `rename ID NAME` | PATCH the display name. |
 | `extend ID (--hours H \| --ttl N \| --no-auto-stop)` | Set the remaining auto-stop time from now. |
 | `stop ID [--force] [--memory]` | Stop a sandbox, keep its disk and return the stop operation. `--memory` also keeps its memory (see [Memory snapshots](api.md#memory-snapshots)): it waits for the stop to end and prints `memory kept: <size>, expires <time>` or `memory not kept: <reason> (during <during>)`. It cannot be used with `--status`. A server that keeps no memory (or an account that may not) answers 409 with the message and nothing is stopped. |
@@ -117,12 +118,14 @@ invalid usage. Cancellation is transport-specific: a foreground `exec`
 | `resume ID [--no-wait] [--fail-fast] [--type T] [--ttl N \| --no-auto-stop] [--env K=V ...] [--environment ENV \| --no-env] [--from-disk]` | Boot the retained disk on its node (or, when it has one that can be used, from its kept memory). `--from-disk` erases the sandbox's memory snapshot first, so it boots from the disk; a server without memory snapshots says so and resumes from the disk. `--environment` moves the sandbox to that environment at its latest version; `--no-env` removes the environment and scrubs the disk, cannot be undone and cannot be combined with `--environment`. |
 | `fork ID [--type T] [-e K=V ...] [--ttl N \| --no-auto-stop] [--fail-fast] [--label K=V ...] [--wait] [--snapshot SNAPSHOT] [--environment ENV \| --no-env] [--monitoring=false]` | Fork a sandbox into a new sandbox (a ready source is snapshotted first, a stopped one uses its last snapshot); `--wait` polls until ready. `--snapshot` forks from that older snapshot of the sandbox instead, to go back to a state from before a crash or a mistake: list the ids with `snapshots ID`. It checks first that the snapshot belongs to the sandbox ID and says so when it does not. |
 | `recover ID` | Power-cycle an unresponsive running sandbox without modifying its disk. |
+| `share ID [--wipe]` | Let every member of the organization use the sandbox (see [Sharing a sandbox](orgs.md#sharing-a-sandbox-and-taking-it-back)). It prints what the server answers: whether a restart is needed first, or that no logins were wiped. `--wipe` makes the next start wipe the logins in the usual places, also those typed in by hand. |
+| `unshare ID` | Make a shared sandbox private to its creator again and remove the others' SSH keys. |
 | `exec ID [COMMAND...]` | Run a command; see transports below. |
 | `exec ID --detach COMMAND` | Start a detached command and print its process id. |
 | `exec ID --status PID` | Read a detached process state and log tails. |
 | `exec ID --attach PID` | Follow a detached process from the start. |
 | `exec ID --kill PID` | Stop a detached process and every process it started. |
-| `run [--push DIR] [--cwd DIR] [--keep] [--environment ENV \| --no-env] [--monitoring=false] [--setup-script-file F] [--file REMOTE=LOCAL ...] -- COMMAND...` | Create a temporary sandbox, optionally push a directory, run the command and delete the sandbox. `--keep` leaves it with a renewed 900-second auto-stop timer. |
+| `run [--push DIR] [--cwd DIR] [--keep] [--environment ENV \| --no-env] [--monitoring=false] [--setup-script-file F] [--file REMOTE=LOCAL ...] -- COMMAND...` | Create a temporary sandbox, optionally push a directory, run the command and delete the sandbox. `--keep` leaves it with a renewed 900-second auto-stop timer. It ends with a [summary line](#run-lifetime). |
 | `push ID DIR [--to PATH]` | Upload a directory as a tar archive to the sandbox. |
 | `snapshot ID NAME` | Save a snapshot of the sandbox and poll until it is ready. |
 | `snapshot rm NAME` | Delete a saved snapshot name. |
@@ -140,6 +143,7 @@ invalid usage. Cancellation is transport-specific: a foreground `exec`
 | `data-retention [show\|enable [--confirm PHRASE]\|disable\|snapshots-off on\|off\|monitoring-off on\|off\|operations [--limit N] [--cursor C] [--all]]` | The account's zero data retention, snapshots-off and monitoring-off settings. |
 | `host ID PORT [--public] [--localhost] [--title T]` | Give a port an HTTPS URL; also `host list ID` and `host hide ID PORT` ([Hosted ports](#hosted-ports)). |
 | `desktop ID [--public] [--open] [--wait 2m]` | Print the URL of the sandbox's desktop ([Desktop](#desktop)). |
+| `desktop ID --forward [--local PORT] [--open] [--wait 2m]` | Open the desktop on this machine through SSH, without an edge domain; `browser` takes the same flags ([Desktop](#desktop)). |
 | `browser ID [--profile PATH] [--public] [--open] [--wait 2m]` | Print the URL of the sandbox's browser-only view ([Desktop](#desktop)). |
 | `port open\|list\|close ID [PORT] [--udp]` | Raw TCP or UDP ports ([Raw ports](#raw-ports)). |
 | `forward ID --remote PORT [--local PORT] [--bind ADDR] [--reverse]` | Forward a TCP port over SSH ([Port forwarding](#port-forwarding)). |
@@ -156,6 +160,7 @@ invalid usage. Cancellation is transport-specific: a foreground `exec`
 | `ai proxy [on\|off]` / `ai usage [ID]` / `ai block ID` / `ai unblock ID` | The [AI credentials proxy](#ai-credentials-proxy): its switch, proxied usage and blocking one sandbox. |
 | `webhook create\|list\|rotate\|remove` | Manage [webhooks](#webhooks). |
 | `api-key create\|list\|usage\|rotate\|revoke` | Manage scoped [API keys](#api-keys). |
+| `org list\|create\|delete\|transfer\|members\|set-member\|remove\|invite\|invites\|revoke-invite\|accept\|reassign\|snapshots\|delete-snapshot` | Manage [organizations](#organizations). |
 | `env list\|show\|create\|rename\|default\|delete\|flags\|var\|secret-file\|repo\|upgrade` | Manage [environments](#environments-secrets-and-git-credentials). |
 | `secrets show\|set` | The default environment's variables and secret files, pushed to running sandboxes. |
 | `git credential add\|list\|rm` | The git tokens sandboxes use to clone and push. |
@@ -206,6 +211,21 @@ renewal cannot be confirmed, the CLI reports it and leaves the sandbox at its
 last finite expiry. On an old server without the detached capability, `run`
 keeps the legacy fixed TTL derived from the command timeout and `--keep` exits
 1 with `keep_unsupported` before creating a sandbox.
+
+The last line, on stderr, has the exit status, the time, the size, the cost and
+what became of the sandbox:
+
+```text
+exit 0 · 4m 12s · xlarge · $0.0140 · bx_f7k2q9hd deleted
+```
+
+The cost is the sandbox's [machine time](api.md#machine-time), read just before
+the delete (with `--keep`, what it has cost so far). On a server without a price
+it is `$0 (no price set)`. When the server does not say within 5 seconds, or has
+no usage route, it is `cost unknown`; the run's exit status and the delete do not
+depend on it. With `--json` the summary line has the same members as before, and
+`dollars` is always a number: it is `0` without a price and also when the cost
+could not be read, which only the text line tells apart.
 
 ## SSH and SCP
 
@@ -271,6 +291,24 @@ directory inside the sandbox, an absolute path outside the system directories
 (`invalid_chrome_profile_dir` otherwise). A server whose node has no browser
 view answers `browser_view_unsupported`. With `--json` the answer has
 `browserUrl`, `publicAccess` and `provisioning`.
+
+Both URLs need a server with [an edge domain](edge.md); without one the commands
+fail with `hosting_disabled`. `--forward` needs none:
+
+```sh
+bbraft desktop bx_23456789 --forward --open
+bbraft browser bx_23456789 --forward --local 7000
+```
+
+It starts the view, prints `http://127.0.0.1:PORT/vnc.html?...` and forwards the
+port through SSH until you interrupt it, with the redials of
+[`forward`](#port-forwarding). `--local` picks this machine's port (6080 for the
+desktop, 6081 for the browser view otherwise), and `--open` waits for the tunnel
+before it opens the browser. There is no ticket, so `--public` is refused: other
+users of this machine can open the address while the command runs. After the
+sandbox was stopped and resumed, run the command again: the view does not start
+by itself. With `--json` the first line is
+`{"event":"view","id":...,"view":"desktop","url":...}`, then the events of `forward`.
 
 ## Raw ports
 
@@ -425,8 +463,8 @@ With it, each shell keeps its state in `shells/<id>.json` next to the saved
 sign-in (directory 0700, files 0600):
 
 - **`current`** in the sandbox position of any command that takes a sandbox id
-  (`exec`, `stop`, `resume`, `fork`, `recover`, `extend`, `rename`, `info`,
-  `delete`, `snapshot`, `snapshots`, `push`, `ssh`, `events`, `desktop`, `browser`,
+  (`exec`, `stop`, `resume`, `fork`, `recover`, `share`, `unshare`, `extend`,
+  `rename`, `info`, `delete`, `snapshot`, `snapshots`, `push`, `ssh`, `events`, `desktop`, `browser`,
   `forward`, `ps`, `host`, `port`, `history`, `prompt`, `conversations`,
   `steer`, `interrupt`, `agents install`) means the sandbox last created or
   forked in this shell (`new` and `fork`; `resume` does not change it, and
@@ -509,6 +547,24 @@ answer is one line with `secret`). `--preset` or `--actions` is required, one of
 the two, also with `--sandbox` or `--environment`. A key can hold only what the
 key that makes it holds. The presets, the subset rule and the TTLs are in
 [API keys](api-keys.md).
+
+## Organizations
+
+```sh
+bbraft org create acme
+bbraft org invite acme --role member     # prints the code once
+bbraft org accept - <invite-code         # the invited person
+bbraft org members acme
+bbraft org set-member acme bob --role admin --max-active 3
+bbraft org remove acme bob               # or yourself, to leave
+bbraft org reassign acme SANDBOX_ID carol   # a sandbox of someone who left
+```
+
+The roles and what each operation needs are in
+[Members and invites](orgs.md#members-and-invites). `accept -` reads the code
+from standard input, which keeps it out of the shell history. Install admins
+manage accounts [through the API](accounts.md#install-admins); there is no
+command for it.
 
 ## Environments, secrets and git credentials
 

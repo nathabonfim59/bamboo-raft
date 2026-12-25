@@ -38,6 +38,8 @@ type SuspendedCommand struct {
 	CommandID string
 	Command   string
 	StartedAt time.Time
+	// Private is the record's [CommandRecord.Private].
+	Private bool
 }
 
 // SandboxMemory reads a live sandbox's memory snapshot view. It is
@@ -79,7 +81,7 @@ func sandboxMemoryTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID 
 	default:
 		out.Snapshot = &m
 		rows, err := tx.Query(ctx, `
-			SELECT id, command, started_at FROM command_records
+			SELECT id, command, started_at, private FROM command_records
 			WHERE owner_id = $1 AND sandbox_id = $2 AND status = 'running'
 			ORDER BY created_at, id`, owner, sandboxID)
 		if err != nil {
@@ -87,7 +89,7 @@ func sandboxMemoryTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID 
 		}
 		out.SuspendedCommands, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (SuspendedCommand, error) {
 			var c SuspendedCommand
-			err := row.Scan(&c.CommandID, &c.Command, &c.StartedAt)
+			err := row.Scan(&c.CommandID, &c.Command, &c.StartedAt, &c.Private)
 			return c, err
 		})
 		if err != nil {

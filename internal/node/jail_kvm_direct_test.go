@@ -394,7 +394,11 @@ func TestKVMJailDirectHelper(t *testing.T) {
 		HealthInterval: s.HealthInterval, LazyFetchParallel: s.LazyFetchParallel, LazyFetchTimeout: s.LazyFetchTimeout,
 		ReadOrderWindow: s.ReadOrderWindow, LazyReconnectSeconds: s.LazyReconnectSeconds,
 		OutputJournalMax: s.OutputJournalMax, OutputJournalMaxPerSandbox: s.OutputJournalMaxPerSandbox,
+		ConsoleLogMax:      s.ConsoleLogMax,
 		MemorySnapshotsMax: s.MemorySnapshotsMax,
+		InspectorsMax:      s.InspectorsMax,
+		VsockKickFix:       s.VsockKickFix,
+		JailScratch:        rc,
 	})
 	if err != nil {
 		t.Fatalf("node: %v", err)

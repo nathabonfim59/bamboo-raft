@@ -32,7 +32,7 @@ func TestNewJailReclaimerRoots(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer rc.Close()
-		for _, p := range []string{data, filepath.Join(data, ProbeDirName)} {
+		for _, p := range []string{data, filepath.Join(data, ProbeDirName), filepath.Join(data, InspectorDirName)} {
 			info, err := os.Lstat(p)
 			if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
 				t.Fatalf("%s: %v %v", p, info, err)

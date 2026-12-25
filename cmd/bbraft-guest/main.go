@@ -34,6 +34,11 @@ import (
 )
 
 func main() {
+	// PID 1 of a snapshot inspector's initramfs. First: nothing of a sandbox
+	// exists there.
+	if guest.InspectorRequested() {
+		guest.InspectorMain(version.Version)
+	}
 	// Inside the VM this binary is also installed as /usr/local/bin/host:
 	// under that name it runs the hosted-port CLI against the agent's unix
 	// socket instead of the agent.

@@ -210,6 +210,43 @@ type Sandbox struct {
 	// SetupError says why it failed, null otherwise (sandbox_setup.go).
 	SetupStatus *string `json:"setupStatus"`
 	SetupError  *string `json:"setupError"`
+
+	// Whose the sandbox is and what the caller may do with it
+	// (sandbox_fields.go). Team is the org whose wallet it is in, null for a
+	// personal one; CreatedBy is the name of the person who made it. Access is
+	// owner, use or view. Visibility is shared or private in an org, null for a
+	// personal sandbox.
+	Team               *SandboxTeam `json:"team"`
+	CreatedBy          *string      `json:"createdBy"`
+	CreatedByID        *string      `json:"createdById"`
+	Access             string       `json:"access,omitzero"`
+	Visibility         *string      `json:"visibility"`
+	HoldsCreatorLogins bool         `json:"holdsCreatorLogins"`
+	// WipePendingUntilRestart is true from a share until the next start, which
+	// erases the creator's logins.
+	WipePendingUntilRestart bool `json:"wipePendingUntilRestart"`
+
+	// The members a request asks for with include=. Each is absent when it was
+	// not asked for. The outer pointer of the two nullable ones is that; the
+	// inner one is their null.
+	CreatedByAPIKey **SandboxAPIKey `json:"createdByApiKey,omitzero"`
+	EnvironmentID   **string        `json:"environmentId,omitzero"`
+	MadePrivate     *bool           `json:"madePrivate,omitzero"`
+	Variables       []string        `json:"variables,omitzero"`
+	// Cost is this month's machine time, with include=cost on the list.
+	Cost *Cost `json:"cost,omitzero"`
+}
+
+// SandboxTeam is the org a sandbox belongs to.
+type SandboxTeam struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+// SandboxAPIKey is the API key a sandbox was created with.
+type SandboxAPIKey struct {
+	ID   string  `json:"id"`
+	Name *string `json:"name"`
 }
 
 // The values of Sandbox.Health.
@@ -326,8 +363,9 @@ type HostedPortInfo struct {
 	Message     string `json:"message,omitzero"`
 }
 
-// Cost is machine time at list price. Billing is outside the Phase 0.5
-// subset, but the pinned list response may carry it with include=cost.
+// Cost is machine time since the start of a calendar month, at the server's
+// price. The sandbox list carries it with include=cost and
+// include=deletedCost.
 type Cost struct {
 	Since   time.Time `json:"since"`
 	Seconds int64     `json:"seconds"`

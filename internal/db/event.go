@@ -53,8 +53,8 @@ func (s *Store) AppendEvent(ctx context.Context, owner uuid.UUID, sandboxID stri
 		e.Data = "{}"
 	}
 	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data)
-		SELECT s.id, s.owner_id, $3, $4::jsonb
+		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data, private)
+		SELECT s.id, s.owner_id, $3, $4::jsonb, `+recordsPrivateSQL+`
 		FROM sandboxes s
 		WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL`,
 		sandboxID, owner, e.Type, e.Data)
@@ -73,8 +73,8 @@ func insertEventTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, e EventInput) er
 		e.Data = "{}"
 	}
 	_, err := tx.Exec(ctx,
-		`INSERT INTO sandbox_events (sandbox_id, owner_id, type, data) VALUES ($1, $2, $3, $4::jsonb)`,
-		sbx.ID, sbx.OwnerID, e.Type, e.Data)
+		`INSERT INTO sandbox_events (sandbox_id, owner_id, type, data, private) VALUES ($1, $2, $3, $4::jsonb, $5)`,
+		sbx.ID, sbx.OwnerID, e.Type, e.Data, sbx.recordsPrivate())
 	if err != nil {
 		return fmtError("insert event", err)
 	}

@@ -170,6 +170,16 @@ type Deps struct {
 	Taps Tapper
 	// Logger receives debug and info events. nil discards them.
 	Logger *slog.Logger
+	// Flows deletes the conntrack entries of a closed SSH ingress before it
+	// opens again. nil means ctnetlink in the node's network namespace.
+	Flows Flows
+}
+
+func (d Deps) flows() Flows {
+	if d.Flows != nil {
+		return d.Flows
+	}
+	return netlinkFlows{}
 }
 
 func (d Deps) runner() Runner {

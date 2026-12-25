@@ -61,6 +61,9 @@ table inet bbraft_net {
 		# connections; otherwise an established SSH flow could enter through
 		# it and bypass the ingress interface binding below.
 		oifname "bbraft0" iifname != "bbraft0" ct state established,related ct status and dnat != dnat accept
+		# A new SSH ingress flow starts with a SYN: one whose conntrack
+		# entry was deleted at an open cannot go on mid-stream.
+		oifname "bbraft0" iifname != "bbraft0" ip daddr @vm_addrs tcp dport 22 ct status dnat ct state new tcp flags & (fin|syn|rst|ack) != syn reject with tcp reset
 		oifname "bbraft0" drop
 		# Egress: routed IPv4 from a guest, sanitized by the bridge table.
 		# Routed IPv6 per VM is not part of Phase 1.

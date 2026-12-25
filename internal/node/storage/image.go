@@ -29,12 +29,18 @@ import (
 	"time"
 )
 
-// artifactNames are the only files an image directory may declare. They are
-// fixed filenames, never host paths chosen by a request.
+// artifactNames are the files every image directory declares; an image may
+// also declare InspectorArtifact, and nothing else. They are fixed filenames,
+// never host paths chosen by a request.
 var artifactNames = []string{"initrd", "kernel", "packages.json", "root.qcow2"}
 
-// imageFiles is the exact entry set of an image directory.
+// imageFiles is the entry set of an image directory without the optional
+// InspectorArtifact.
 var imageFiles = []string{"initrd", "kernel", "manifest.json", "packages.json", "root.qcow2"}
+
+// InspectorArtifact is the initramfs a snapshot inspector boots with its
+// image's kernel. Images before ubuntu-24.04-v7 have none.
+const InspectorArtifact = "inspector.cpio.zst"
 
 // ValidImageID reports whether s is a safe image version id: one component
 // of [a-z0-9][a-z0-9._-]{0,63} (the same rule images/build.sh enforces).
@@ -94,6 +100,8 @@ type Image struct {
 	// agent starts for the platform's desktop route). Unknown features are
 	// ignored; a manifest without the field has no desktop.
 	Desktop bool
+	// Inspector reports whether the image has a verified InspectorArtifact.
+	Inspector bool
 }
 
 // ImagePath returns the absolute directory of one image id, without checking
@@ -195,13 +203,19 @@ func (s *Store) checkImage(ctx context.Context, root *os.Root, id string, cost *
 	if m.ID != id {
 		return Image{}, fmt.Errorf("storage: image dir %s holds manifest id %q", id, m.ID)
 	}
-	if err := checkImageEntries(root, id); err != nil {
+	names, files := artifactNames, imageFiles
+	_, inspector := m.Artifacts[InspectorArtifact]
+	if inspector {
+		names = append(slices.Clone(names), InspectorArtifact)
+		files = append(slices.Clone(files), InspectorArtifact)
+	}
+	if err := checkImageEntries(root, id, files); err != nil {
 		return Image{}, err
 	}
-	if len(m.Artifacts) != len(artifactNames) {
-		return Image{}, fmt.Errorf("storage: image %s declares %d artifacts, want exactly %v", id, len(m.Artifacts), artifactNames)
+	if len(m.Artifacts) != len(names) {
+		return Image{}, fmt.Errorf("storage: image %s declares %d artifacts, want exactly %v", id, len(m.Artifacts), names)
 	}
-	for _, name := range artifactNames {
+	for _, name := range names {
 		a, ok := m.Artifacts[name]
 		if !ok {
 			return Image{}, fmt.Errorf("storage: image %s misses artifact %q", id, name)
@@ -267,12 +281,14 @@ func (s *Store) checkImage(ctx context.Context, root *os.Root, id string, cost *
 		RootVirtualSizeGiB: ceilGiB(qinfo.VirtualSize),
 		RootSHA256:         strings.ToLower(m.Artifacts["root.qcow2"].SHA256),
 		Desktop:            slices.Contains(m.Features, "desktop"),
+		Inspector:          inspector,
 	}, nil
 }
 
 // checkImageEntries rejects extra files and directories: the manifest
-// declares a fixed artifact set and the directory must match it exactly.
-func checkImageEntries(root *os.Root, id string) error {
+// declares a fixed artifact set and the directory must match it (files, the
+// manifest included) exactly.
+func checkImageEntries(root *os.Root, id string, files []string) error {
 	dir, err := root.Open(id)
 	if err != nil {
 		return fmt.Errorf("storage: image %s: %w", id, err)
@@ -289,11 +305,11 @@ func checkImageEntries(root *os.Root, id string) error {
 		if e.Type()&fs.ModeSymlink != 0 {
 			return fmt.Errorf("storage: image %s: entry %q is a symlink", id, e.Name())
 		}
-		if e.IsDir() || !slices.Contains(imageFiles, e.Name()) {
+		if e.IsDir() || !slices.Contains(files, e.Name()) {
 			return fmt.Errorf("storage: image %s: unexpected entry %q", id, e.Name())
 		}
 	}
-	for _, name := range imageFiles {
+	for _, name := range files {
 		found := slices.ContainsFunc(entries, func(e fs.DirEntry) bool { return e.Name() == name })
 		if !found {
 			return fmt.Errorf("storage: image %s misses %q", id, name)

@@ -217,6 +217,7 @@ func stopStartReopen(t *testing.T, h *harness, qemuExe string, configure func(*C
 		AllowUserNetworking: h.net == nil,
 		diskFree:            func() (uint64, error) { return free, nil },
 		qemuExe:             qemuExe,
+		consoleConnect:      consoleIdle,
 	}
 	if configure != nil {
 		configure(&cfg)

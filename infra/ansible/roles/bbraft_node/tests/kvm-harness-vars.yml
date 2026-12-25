@@ -14,6 +14,9 @@ bbraft_node_ssh_port_range: 30000-30010
 # the health conformance group sees DEGRADED and recovery within its bound.
 bbraft_node_raw_port_range: 30020-30030
 bbraft_node_health_interval: 1s
+# A small bound of the console logs, so that ConsoleFlood (jail_kvm_test.go)
+# writes four times as much in a short time.
+bbraft_node_console_log_max: 131072
 bbraft_node_token: placeholder-kvm-harness-token
 # Auto capacity (0): the node detects the throwaway VM's own CPUs, memory
 # and disk (minus the reserve) at ratio 1.0, so the actual main never offers
@@ -22,14 +25,19 @@ bbraft_node_capacity_vcpus: 0
 bbraft_node_capacity_memory_mib: 0
 bbraft_node_capacity_disk_gib: 0
 bbraft_node_manage_service: false
+# TestKVMJailInspector fills this limit and one place more has to fit in the
+# machine, so that the limit and not the room refuses the next inspector.
+bbraft_node_inspectors_max: 2
 # Phase 2 object store for the attempts that run Phase 2 conformance (link and
-# direct) and the lazy restore restart (lazy, TestKVMJailLazyRestart). The role renders the unit's EnvironmentFile=, LoadCredential= and
+# direct), the lazy restore restart (lazy, TestKVMJailLazyRestart) and the
+# snapshot inspector (inspector, TestKVMJailInspector). The role renders the
+# unit's EnvironmentFile=, LoadCredential= and
 # BBRAFT_S3_SECRET_ACCESS_KEY_FILE from bbraft_node_s3 exactly as in
 # production; these values only have to validate. The harness
 # (jail_kvm_infra_test.go, writeS3) writes the real files at the paths the
 # rendered unit names: the endpoint is the forwarder it listens on inside the
 # node namespace (jailKVMS3Addr) and the key is the test's own Garage key.
-kt_s3_attempts: [link, direct, lazy]
+kt_s3_attempts: [link, direct, lazy, inspector]
 kt_s3:
   endpoint: http://127.0.0.1:7702
   region: garage

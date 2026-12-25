@@ -62,7 +62,14 @@ func quotaCompatUnlimited() quota.Usage {
 
 func quotaCompatLimits(t *testing.T, reader api.QuotaReader) *api.Limits {
 	t.Helper()
-	limits, err := api.NewLimits(api.LimitsOptions{Store: reader})
+	// Every request here is personal: no org, header or active wallet.
+	people := orgsFakeNew()
+	people.personWithID(uuid.MustParse(coreCompatOwner), "limits-owner")
+	wallets, err := api.NewWalletResolver(api.WalletOptions{Store: people})
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits, err := api.NewLimits(api.LimitsOptions{Store: reader, Wallets: wallets})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -269,6 +276,10 @@ func TestStartRoutesQuotaCompat(t *testing.T) {
 			{
 				name: "wrapped refusal", err: fmt.Errorf("admit: %w", &quota.Refusal{Kind: quota.KindActive, RetryAfter: quota.ActiveRetryAfter, Message: "full"}),
 				status: http.StatusTooManyRequests, code: apierr.CodeLimitReached, retryAfter: "30", headers: true,
+			},
+			{
+				name: "member cap", err: &quota.Refusal{Kind: quota.KindMember, Limit: 2, RetryAfter: quota.ActiveRetryAfter, Message: "your share is used"},
+				status: http.StatusTooManyRequests, code: apierr.CodeMemberLimitReached, retryAfter: "30", headers: true,
 			},
 			{
 				name: "machine type", err: &quota.Refusal{Kind: quota.KindMachineType, Message: "not that size"},

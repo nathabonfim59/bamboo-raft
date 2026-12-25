@@ -27,8 +27,9 @@ const rawPortUnitSandbox = "bx_23456789"
 type rawPortUnitStore struct {
 	Store // nil: any other call panics
 
-	sandbox db.Sandbox
-	ports   []db.RawPort
+	sandbox   db.Sandbox
+	ports     []db.RawPort
+	suspended bool // the sandbox's account
 	// setErr is returned by SetRawPortPublished instead of recording.
 	setErr   error
 	recorded []db.RawPortPublication
@@ -41,6 +42,10 @@ func (s *rawPortUnitStore) SandboxAny(context.Context, uuid.UUID, string) (db.Sa
 
 func (s *rawPortUnitStore) RawPorts(context.Context, uuid.UUID, string) ([]db.RawPort, error) {
 	return slices.Clone(s.ports), nil
+}
+
+func (s *rawPortUnitStore) AccountSuspended(context.Context, uuid.UUID) (bool, error) {
+	return s.suspended, nil
 }
 
 func (s *rawPortUnitStore) SetRawPortPublished(_ context.Context, p db.RawPortPublication) (db.RawPort, error) {
@@ -171,6 +176,20 @@ func TestRepublishRawPortsContinuesPastAFailure(t *testing.T) {
 				t.Errorf("cleared: %v", e.store.cleared)
 			}
 		})
+	}
+}
+
+// The ports of a suspended account are taken back after a boot, not published.
+func TestRepublishRawPortsOfSuspendedAccount(t *testing.T) {
+	e := newRawPortUnitEnv(t)
+	e.store.suspended = true
+	e.store.ports[0].Host, e.store.ports[0].HostPort = new("203.0.113.10"), new(40000)
+	e.run(t)
+	if len(e.node.publishes) != 0 {
+		t.Errorf("published for a suspended account: %v", e.node.publishes)
+	}
+	if !slices.Equal(e.node.unpublishes, []uint32{53, 5432}) || !slices.Equal(e.store.cleared, []int{53}) {
+		t.Errorf("taken back %v, cleared %v, want both ports and the recorded address", e.node.unpublishes, e.store.cleared)
 	}
 }
 

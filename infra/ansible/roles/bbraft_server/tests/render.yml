@@ -154,6 +154,13 @@
         fail_msg: "-lifecycle.rebalance must be present exactly when bbraft_server_lifecycle_rebalance is true"
         quiet: true
 
+    - name: Snapshot download is rendered only when opted in
+      ansible.builtin.assert:
+        that:
+          - "('-api.snapshot-download' in bbraft_server_unit_content) == (bbraft_server_api_snapshot_download | default(false) | bool)"
+        fail_msg: "-api.snapshot-download must be present exactly when bbraft_server_api_snapshot_download is true"
+        quiet: true
+
     - name: Optional public URL and gateway client flags stay omitted by default
       ansible.builtin.assert:
         that:

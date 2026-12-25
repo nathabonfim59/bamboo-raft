@@ -153,6 +153,12 @@ type VMMeta struct {
 	// sets it to the value of its request; a stop clears it. It is always
 	// false when the node has a network: the allocation holds the truth then.
 	IngressHeld bool `json:"ingressHeld,omitzero"`
+	// SSHIngressClosed records a SetSSHIngress that closed the VM's SSH
+	// ingress (VM.ssh_ingress_closed), until one opens it. Unlike
+	// IngressHeld it is kept by every stop, start and restart: it is the
+	// master copy, and the network allocation's closed flag follows it. A
+	// record written before Phase 7 reads as open.
+	SSHIngressClosed bool `json:"sshIngressClosed,omitzero"`
 	// Pool marks a VM created for the warm pool (CreateVMRequest.pool) and not
 	// assigned yet: it has no hostname. AssignVM clears it together with
 	// writing Hostname. A record written before Phase 5 reads as false.
@@ -543,6 +549,36 @@ func (s *Store) CommitIngressOpen(id string) error {
 		return nil
 	}
 	meta.IngressHeld = false
+	return s.writeManifest(meta)
+}
+
+// CommitSSHIngressClosed durably records whether the VM's SSH ingress is
+// closed (VMMeta.SSHIngressClosed). It writes nothing when the record already
+// says so.
+func (s *Store) CommitSSHIngressClosed(id string, closed bool) error {
+	meta, err := s.ReadVM(id)
+	if err != nil {
+		return err
+	}
+	if meta.SSHIngressClosed == closed {
+		return nil
+	}
+	meta.SSHIngressClosed = closed
+	return s.writeManifest(meta)
+}
+
+// CommitEnvCleared durably drops the variables CreateVM or StartVM gave a VM
+// (VMMeta.Env); a later PrepareStart sets them again. It writes nothing for a
+// VM without any.
+func (s *Store) CommitEnvCleared(id string) error {
+	meta, err := s.ReadVM(id)
+	if err != nil {
+		return err
+	}
+	if len(meta.Env) == 0 {
+		return nil
+	}
+	meta.Env = nil
 	return s.writeManifest(meta)
 }
 

@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/mdlayher/vsock"
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/guestv1"
@@ -159,6 +161,52 @@ type jailerPrivVM struct {
 	stderr     string // QEMU's captured stderr
 	overlay    string
 	paths      []string // host paths of every inherited descriptor
+	console    *jailerPrivConsoleState
+}
+
+// jailerPrivConsoleState is what the test's console reader did, for the
+// message about a guest that never answers.
+type jailerPrivConsoleState struct {
+	mu                sync.Mutex
+	started, attached time.Time
+	read              int
+	ended             string // why the reader stopped, empty while it reads
+}
+
+// Write counts what the reader copied.
+func (s *jailerPrivConsoleState) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.read += len(p)
+	return len(p), nil
+}
+
+func (s *jailerPrivConsoleState) set(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	f()
+}
+
+func (s *jailerPrivConsoleState) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch {
+	case s.started.IsZero():
+		return "the console reader was never started"
+	case s.attached.IsZero():
+		return "the console reader never attached"
+	}
+	return fmt.Sprintf("the console reader attached after %v and read %d bytes; ended: %q", s.attached.Sub(s.started), s.read, s.ended)
+}
+
+// bootReport is what explains a guest that never answered. The guest is a test
+// image on a throwaway machine, so its console may be printed.
+func (vm jailerPrivVM) bootReport() string {
+	const tailBytes = 4 << 10
+	serial, err := os.ReadFile(vm.serialLog)
+	tail := serial[max(0, len(serial)-tailBytes):]
+	return fmt.Sprintf("%v\nthe last %d of %d bytes of the serial log (%v):\n%s\nQEMU's stderr:\n%s",
+		vm.console, len(tail), len(serial), err, tail, jailerPrivReadBounded(vm.stderr))
 }
 
 // jailerPrivTraversable makes dir and its parent traversable (not listable)
@@ -213,7 +261,8 @@ func jailerPrivSpec(t *testing.T, env jailerPrivEnv, id string, cid uint32) jail
 			t.Logf("%s QEMU stderr:\n%s", id, raw)
 		}
 	})
-	vm := jailerPrivVM{cid: cid, tapName: tapName, controlDir: controlDir, serialLog: serial, overlay: overlay, stderr: stderrPath}
+	vm := jailerPrivVM{cid: cid, tapName: tapName, controlDir: controlDir, serialLog: serial, overlay: overlay, stderr: stderrPath,
+		console: &jailerPrivConsoleState{}}
 	open := func(name, p string, flag int) Descriptor {
 		vm.paths = append(vm.paths, p)
 		return Descriptor{Name: name, File: jailerOpen(t, p, flag)}
@@ -327,7 +376,43 @@ func jailerPrivStart(t *testing.T, m *Manager, vm jailerPrivVM) (*Child, *jailer
 	if owner != nil {
 		owner.strict = true
 	}
+	if err == nil {
+		jailerPrivConsole(t, vm)
+	}
 	return child, owner, err
+}
+
+// jailerPrivConsole does the node's part of the console: it reads the console
+// socket and writes the log, until QEMU or the test ends.
+func jailerPrivConsole(t *testing.T, vm jailerPrivVM) {
+	t.Helper()
+	ctx := t.Context()
+	log, err := os.OpenFile(vm.serialLog, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state := vm.console
+	state.set(func() { state.started = time.Now() })
+	done := make(chan struct{})
+	t.Cleanup(func() { <-done }) // ctx ended before the cleanups
+	go func() {
+		defer close(done)
+		defer log.Close()
+		for ctx.Err() == nil {
+			conn, err := net.Dial("unix", filepath.Join(vm.controlDir, "tty.sock"))
+			if err != nil {
+				time.Sleep(10 * time.Millisecond) // QEMU does not listen yet
+				continue
+			}
+			state.set(func() { state.attached = time.Now() })
+			stop := context.AfterFunc(ctx, func() { conn.Close() })
+			_, err = io.Copy(io.MultiWriter(log, state), conn)
+			state.set(func() { state.ended = fmt.Sprintf("after %v: %v", time.Since(state.attached), err) })
+			stop()
+			conn.Close()
+			return
+		}
+	}()
 }
 
 // jailerPrivUntil polls cond until it holds or the deadline passes. Real
@@ -343,32 +428,76 @@ func jailerPrivUntil(t *testing.T, what string, timeout time.Duration, cond func
 	}
 }
 
+// jailerPrivConnectParams make the Ping's connection try again every second.
+// By default gRPC waits longer after each failure, up to 120 s: the attempts
+// near the end come about 113 and 182 s after the first, so it was up to the
+// jitter whether a guest that starts to answer after its 120 s wait for a
+// network was seen within jailerPrivBoot.
+var jailerPrivConnectParams = grpc.ConnectParams{
+	Backoff:           backoff.Config{BaseDelay: time.Second, Multiplier: 1, Jitter: 0.2, MaxDelay: time.Second},
+	MinConnectTimeout: 5 * time.Second,
+}
+
+// TestJailerPrivPingTriesInTime: between the end of the guest's wait for a
+// network and jailerPrivBoot, the Ping connects more than once.
+func TestJailerPrivPingTriesInTime(t *testing.T) {
+	const networkWait = 120 * time.Second // systemd-networkd-wait-online's
+	p := jailerPrivConnectParams
+	gap := max(p.MinConnectTimeout, p.Backoff.MaxDelay) + time.Duration(float64(p.Backoff.MaxDelay)*(1+p.Backoff.Jitter))
+	if left := jailerPrivBoot - networkWait; p.Backoff.MaxDelay <= 0 || gap > left/2 {
+		t.Errorf("up to %v between two attempts, with %v left after the guest's wait for a network", gap, left)
+	}
+}
+
 // jailerPrivPing proves the guest booted: bbraft-guest answers a guestv1
-// Ping over the VM's assigned vsock CID within the bounded boot deadline.
-func jailerPrivPing(t *testing.T, cid uint32) string {
+// Ping over the VM's assigned vsock CID within the bounded boot deadline. A
+// guest that does not is explained with its console and QEMU's stderr.
+func jailerPrivPing(t *testing.T, vm jailerPrivVM) string {
 	t.Helper()
+	start := time.Now()
+	var mu sync.Mutex
+	dials := 0
+	lastDial := "none"
 	conn, err := grpc.NewClient("passthrough:///bbraft-guest",
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithConnectParams(jailerPrivConnectParams),
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
-			return vsock.DialContext(ctx, cid, jailerPrivGuestPort, nil)
+			at := time.Since(start)
+			c, err := vsock.DialContext(ctx, vm.cid, jailerPrivGuestPort, nil)
+			mu.Lock()
+			dials++
+			lastDial = fmt.Sprintf("at %v for %v: %v", at, time.Since(start)-at, err)
+			mu.Unlock()
+			if err != nil {
+				return nil, err
+			}
+			return c, nil
 		}))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer conn.Close()
 	client := guestv1.NewGuestClient(conn)
-	var version string
-	jailerPrivUntil(t, fmt.Sprintf("guest Ping on cid %d", cid), jailerPrivBoot, func() bool {
+	ping := func() (string, error) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		resp, err := client.Ping(ctx, &guestv1.PingRequest{})
-		if err != nil {
-			return false
+		return resp.GetVersion(), err
+	}
+	for {
+		version, err := ping()
+		mu.Lock()
+		attempts := fmt.Sprintf("%d connection attempts, the last %s", dials, lastDial)
+		mu.Unlock()
+		if err == nil {
+			t.Logf("cid %d answered Ping after %v; %s", vm.cid, time.Since(start), attempts)
+			return version
 		}
-		version = resp.GetVersion()
-		return true
-	})
-	return version
+		if time.Since(start) > jailerPrivBoot {
+			t.Fatalf("timed out waiting for guest Ping on cid %d: %v\n%s\n%s", vm.cid, err, attempts, vm.bootReport())
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
 }
 
 func jailerPrivStatus(t *testing.T, pid int) map[string]string {
@@ -590,7 +719,7 @@ func jailerPrivConfinement(t *testing.T, env jailerPrivEnv, stateDir string, vm 
 		if err != nil {
 			t.Fatal(err)
 		}
-		allowed := append(slices.Clone(vm.paths), "/dev/null", vm.serialLog)
+		allowed := append(slices.Clone(vm.paths), "/dev/null")
 		// fd 2 is this VM's own test stderr fixture file (LaunchSpec.Stderr).
 		// It is admitted only as fd 2 and only when it is exactly that inode;
 		// no other stderr path or descriptor is allowed by it.
@@ -659,8 +788,8 @@ func jailerPrivConfinement(t *testing.T, env jailerPrivEnv, stateDir string, vm 
 		default:
 			t.Fatalf("QEMU fd 3 is TAP %q, want %q", iff, vm.tapName)
 		}
-		// No helper-only descriptor survived the exec. The serial log inode
-		// is open exactly once: QEMU's own chardev open of /serial.log.
+		// No helper-only descriptor survived the exec, the console log's
+		// included: only the node writes it.
 		if len(vm.setup) != 5 {
 			t.Fatalf("captured %d helper descriptors, want 5", len(vm.setup))
 		}
@@ -684,12 +813,8 @@ func jailerPrivConfinement(t *testing.T, env jailerPrivEnv, stateDir string, vm 
 			}
 		}
 		for i, identity := range vm.setup {
-			want := 0
-			if i == 4 { // the serial log
-				want = 1
-			}
-			if got := counts[identity]; got != want {
-				t.Errorf("helper descriptor #%d (%v) is open %d times in QEMU, want %d", i, identity, got, want)
+			if got := counts[identity]; got != 0 {
+				t.Errorf("helper descriptor #%d (%v) is open %d times in QEMU, want 0", i, identity, got)
 			}
 		}
 	})
@@ -750,7 +875,7 @@ func jailerPrivConfinement(t *testing.T, env jailerPrivEnv, stateDir string, vm 
 	})
 
 	t.Run("guest boots with staged runtime and firmware", func(t *testing.T) {
-		if version := jailerPrivPing(t, vm.cid); version == "" {
+		if version := jailerPrivPing(t, vm); version == "" {
 			t.Fatal("guest Ping returned no version")
 		}
 		// The guest booted from the disks, so QEMU long finished opening
@@ -804,11 +929,14 @@ func TestPrivilegedJailedQEMU(t *testing.T) {
 	t.Run("B", func(t *testing.T) { jailerPrivConfinement(t, env, stateDir, vmB, childB) })
 
 	t.Run("QEMU host uid boundary", func(t *testing.T) {
-		positive := []string{"rw:" + vmA.overlay, "rw:" + vmA.serialLog, "dir:" + vmA.controlDir}
+		positive := []string{"rw:" + vmA.overlay, "dir:" + vmA.controlDir}
 		denied := []string{
 			// B's resources, denied by their own owner and mode.
 			"r:" + vmB.overlay, "r:" + vmB.serialLog, "dir:" + vmB.controlDir,
 			"unix:" + filepath.Join(vmB.controlDir, "qmp.sock"),
+			"unix:" + filepath.Join(vmB.controlDir, "tty.sock"),
+			// A's own console log: only the node writes it.
+			"r:" + vmA.serialLog,
 			// B's jail (root-only by design) and B's QEMU view.
 			"dir:" + filepath.Join(stateDir, jailsDir, jailerPrivID4),
 			fmt.Sprintf("dir:/proc/%d/root", childB.Cmd.Process.Pid),
@@ -831,7 +959,7 @@ func TestPrivilegedJailedQEMU(t *testing.T) {
 		}
 		for i, probe := range denied {
 			if r := got[len(positive)+i]; r != "EACCES" && r != "EPERM" {
-				t.Errorf("host uid %d probing VM B %s = %s, want EACCES or EPERM", uidA, probe, r)
+				t.Errorf("host uid %d probing %s = %s, want EACCES or EPERM", uidA, probe, r)
 			}
 		}
 	})

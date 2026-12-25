@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,7 @@ const maxKmsg = 256 << 10
 type procInfo struct {
 	pid, ppid int
 	comm      string
+	cgroup    string // /proc/<pid>/cgroup, read only for processes named like the agent
 }
 
 // parseStatHead returns the comm (without parentheses) and the parent pid of
@@ -65,15 +67,29 @@ func pickByComm(procs []procInfo, name string) (int, error) {
 	return 0, fmt.Errorf("no process named %s", name)
 }
 
+// inUnit says whether a /proc/<pid>/cgroup text names the group of the agent's
+// systemd unit, or the group "agent" below it, where the agent moves itself
+// when it starts. The group "commands" beside that one has the user's
+// processes, which are not the agent whatever their name.
+func inUnit(cgroup, unit string) bool {
+	for line := range strings.Lines(cgroup) {
+		if group, ok := strings.CutPrefix(strings.TrimSpace(line), "0::"); ok {
+			return path.Base(strings.TrimSuffix(group, "/agent")) == unit
+		}
+	}
+	return false
+}
+
 // pickAgent returns the guest agent: the one process named name whose parent
-// is pid 1 (systemd runs it). The agent's file helper is the same binary with
-// the same comm, started by the agent, and /proc lists pids as strings
-// ("1042" before "612"), so the name alone can name the helper. When none or
-// more than one fits, the error says so instead of taking the first.
-func pickAgent(procs []procInfo, name string) (int, error) {
+// is pid 1 (systemd runs it) and that is in the agent's unit. Other units of
+// the image run the same binary with the same comm, and so does the agent's
+// file helper, started by the agent; /proc lists pids as strings ("1042"
+// before "612"), so the name alone can name any of them. When none or more
+// than one fits, the error says so instead of taking the first.
+func pickAgent(procs []procInfo, name, unit string) (int, error) {
 	var found []int
 	for _, p := range procs {
-		if p.comm == name && p.ppid == 1 {
+		if p.comm == name && p.ppid == 1 && inUnit(p.cgroup, unit) {
 			found = append(found, p.pid)
 		}
 	}
@@ -81,9 +97,34 @@ func pickAgent(procs []procInfo, name string) (int, error) {
 	case 1:
 		return found[0], nil
 	case 0:
-		return 0, fmt.Errorf("no process named %s with parent pid 1", name)
+		return 0, fmt.Errorf("no process named %s with parent pid 1 in %s", name, unit)
 	}
-	return 0, fmt.Errorf("more than one process named %s with parent pid 1: %v", name, found)
+	return 0, fmt.Errorf("more than one process named %s with parent pid 1 in %s: %v", name, unit, found)
+}
+
+// sendArgs is what the command send asks for: conns connections to the host's
+// vsock port, on each bytes bytes, all of them delay after the answer.
+type sendArgs struct {
+	port         uint32
+	conns, bytes int
+	delay        time.Duration
+}
+
+// parseSend reads "send <port> <conns> <bytes> <delay in ms>".
+func parseSend(cmd string) (sendArgs, error) {
+	f := strings.Fields(cmd)
+	if len(f) != 5 || f[0] != "send" {
+		return sendArgs{}, fmt.Errorf("want send <port> <conns> <bytes> <delay ms>, got %q", cmd)
+	}
+	var n [4]uint64
+	for i, limit := range []uint64{1<<32 - 1, 64, 1 << 20, 10_000} {
+		v, err := strconv.ParseUint(f[i+1], 10, 32)
+		if err != nil || v == 0 || v > limit {
+			return sendArgs{}, fmt.Errorf("argument %d of %q is not in 1..%d", i+1, cmd, limit)
+		}
+		n[i] = v
+	}
+	return sendArgs{port: uint32(n[0]), conns: int(n[1]), bytes: int(n[2]), delay: time.Duration(n[3]) * time.Millisecond}, nil
 }
 
 // kmsgText is the message of one /dev/kmsg record: "pri,seq,ts,flags;text\n"

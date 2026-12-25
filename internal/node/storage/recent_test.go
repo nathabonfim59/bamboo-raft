@@ -214,6 +214,30 @@ func TestRecentManifestsOversizeFile(t *testing.T) {
 	}
 }
 
+// TestRecentManifestsSymlink: a link in the file's place is not followed,
+// even a relative one to a valid list, and the next write replaces it.
+func TestRecentManifestsSymlink(t *testing.T) {
+	s := phase2TestStore(t, t.TempDir(), nil)
+	keys := recentTestKeys(1)
+	recentWriteFile(t, s, recentEncode(t, keys))
+	file := filepath.Join(s.DataDir(), phase2Dir, recentManifestsName)
+	if err := os.Rename(file, filepath.Join(filepath.Dir(file), "elsewhere")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("elsewhere", file); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ReadRecentManifests(); err == nil {
+		t.Fatalf("ReadRecentManifests followed a symlink: %v", got)
+	}
+	if err := s.WriteRecentManifests(keys); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := s.ReadRecentManifests(); err != nil || !slices.Equal(got, keys) {
+		t.Fatalf("ReadRecentManifests after the write = %v, %v; want %v", got, err, keys)
+	}
+}
+
 // TestRecentManifestsVersion1Dropped: a file of schema version 1 names no
 // sandbox per key, so no erase could take a key out: it reads as an empty
 // list, and the next write replaces it.

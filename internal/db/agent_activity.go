@@ -8,6 +8,8 @@ package db
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"time"
 
 	"uuid"
@@ -61,13 +63,27 @@ type AgentActivity struct {
 	Working []AgentWorkingPrompt
 }
 
-// AgentActivityOf reads the owner's agent activity as of now.
-func (s *Store) AgentActivityOf(ctx context.Context, owner uuid.UUID, now time.Time) (AgentActivity, error) {
+// AgentActivityOf reads the owner's agent activity as of now, over the
+// sandboxes of scope.
+func (s *Store) AgentActivityOf(ctx context.Context, owner uuid.UUID, scope SandboxScope, now time.Time) (AgentActivity, error) {
 	out := AgentActivity{
 		Since:     now.AddDate(0, 0, -AgentActivityDays).UTC(),
 		Harnesses: []AgentActivityHarness{},
 		Working:   []AgentWorkingPrompt{},
 	}
+	// scoped adds the scope's conditions after a query's own arguments.
+	scoped := func(args *[]any) string {
+		var sql strings.Builder
+		for _, condition := range scope.conditions("s.", func(arg any) string {
+			*args = append(*args, arg)
+			return "$" + strconv.Itoa(len(*args))
+		}) {
+			sql.WriteString(" AND " + condition)
+		}
+		return sql.String()
+	}
+	args := []any{owner, out.Since}
+	within := scoped(&args)
 	rows, err := s.pool.Query(ctx, `
 		SELECT r.provider,
 		       count(*) FILTER (WHERE r.status = 'running'),
@@ -76,9 +92,9 @@ func (s *Store) AgentActivityOf(ctx context.Context, owner uuid.UUID, now time.T
 		       max(r.created_at)
 		FROM prompt_runs r
 		JOIN sandboxes s ON s.id = r.sandbox_id AND s.owner_id = r.owner_id
-		WHERE r.owner_id = $1 AND s.deleted_at IS NULL AND r.created_at >= $2
+		WHERE r.owner_id = $1 AND s.deleted_at IS NULL AND r.created_at >= $2`+within+`
 		GROUP BY r.provider
-		ORDER BY max(r.created_at) DESC, r.provider`, owner, out.Since)
+		ORDER BY max(r.created_at) DESC, r.provider`, args...)
 	if err != nil {
 		return AgentActivity{}, fmtError("read agent activity", err)
 	}
@@ -97,13 +113,15 @@ func (s *Store) AgentActivityOf(ctx context.Context, owner uuid.UUID, now time.T
 	}
 	rows.Close()
 
+	args = []any{owner, out.Since, AgentActivityPreviewChars, MaxAgentActivityWorking}
+	within = scoped(&args)
 	work, err := s.pool.Query(ctx, `
 		SELECT r.sandbox_id, s.name, r.provider, r.id, left(r.prompt, $3), r.created_at
 		FROM prompt_runs r
 		JOIN sandboxes s ON s.id = r.sandbox_id AND s.owner_id = r.owner_id
-		WHERE r.owner_id = $1 AND s.deleted_at IS NULL AND r.created_at >= $2 AND r.status = 'running'
+		WHERE r.owner_id = $1 AND s.deleted_at IS NULL AND r.created_at >= $2 AND r.status = 'running'`+within+`
 		ORDER BY r.created_at DESC, r.id DESC
-		LIMIT $4`, owner, out.Since, AgentActivityPreviewChars, MaxAgentActivityWorking)
+		LIMIT $4`, args...)
 	if err != nil {
 		return AgentActivity{}, fmtError("read working prompts", err)
 	}

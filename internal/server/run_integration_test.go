@@ -924,8 +924,8 @@ func TestRunWaitsForHandlerBeforeStoreClose(t *testing.T) {
 	options.ShutdownTimeout = 20 * time.Millisecond
 	// The hook replaces both upload routes, so the route table still
 	// matches; the receiver (no bearer) is the handler that blocks.
-	options.APIHooks.RegisterUploads = func(mux authz.Mux, bearer func(http.Handler) http.Handler, _ UploadDeps) error {
-		mux.Handle("POST "+api.UploadsPath, bearer(http.NotFoundHandler()))
+	options.APIHooks.RegisterUploads = func(mux authz.Mux, _ UploadDeps) error {
+		mux.Handle("POST "+api.UploadsPath, http.NotFoundHandler())
 		mux.HandleFunc("PUT "+api.UploadReceiverPath, func(http.ResponseWriter, *http.Request) {
 			close(blocked)
 			<-release

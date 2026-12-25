@@ -183,7 +183,7 @@ func (s *Store) OpenMemoryFile(id, mid string) (*os.File, error) {
 		return nil, err
 	}
 	defer root.Close()
-	f, err := root.OpenFile(name, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	f, err := openChecked(root, name, os.O_RDONLY, false)
 	if err != nil {
 		return nil, fmt.Errorf("storage: vm %s: open memory file: %w", id, err)
 	}

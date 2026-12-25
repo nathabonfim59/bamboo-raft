@@ -142,7 +142,7 @@ func (w *Worker) resumeSandbox(ctx context.Context, job db.Job, lease *Lease) er
 		return retry("memory record failed", w.backoff(job.Attempts))
 	}
 
-	sbx, scrubbed, going, err := w.startResumed(ctx, opCtx, p, environmentBoot{
+	sbx, cleaned, going, err := w.startResumed(ctx, opCtx, p, environmentBoot{
 		job: job, lease: lease, guard: guard, client: client, sbx: sbx, vm: vm, feature: boot.feature,
 		fromMemory: resumedFromMemory(p, vm),
 	})
@@ -152,7 +152,7 @@ func (w *Worker) resumeSandbox(ctx context.Context, job db.Job, lease *Lease) er
 	if err != nil {
 		return w.terminateResumeFailure(ctx, job, lease, guard, opCtx, sbx, p, terminalResumeReason(err), "")
 	}
-	_, err = w.finalizeResumeReady(ctx, job, guard, opCtx, p, vm, scrubbed)
+	_, err = w.finalizeResumeReady(ctx, job, guard, opCtx, p, vm, cleaned)
 	return err
 }
 
@@ -180,29 +180,30 @@ func (w *Worker) bootOptionsFailed(ctx context.Context, job db.Job, lease *Lease
 // ingress. With going the caller finishes the resume: with a failure when the
 // error is set, an [environmentError], and sbx is then the row as it is now.
 // Without going the attempt ends with the error.
-func (w *Worker) startResumed(ctx, opCtx context.Context, p db.ResumePayload, b environmentBoot) (sbx db.Sandbox, scrubbed, going bool, _ error) {
-	scrubbed, err := w.startEnvironment(ctx, opCtx, b)
+func (w *Worker) startResumed(ctx, opCtx context.Context, p db.ResumePayload, b environmentBoot) (sbx db.Sandbox, cleaned cleanedDisk, going bool, _ error) {
+	none := cleanedDisk{}
+	cleaned, err := w.startEnvironment(ctx, opCtx, b)
 	switch {
 	case b.guard.Err() != nil:
-		return b.sbx, false, false, retry("sandbox guard lost", w.backoff(b.job.Attempts))
+		return b.sbx, none, false, retry("sandbox guard lost", w.backoff(b.job.Attempts))
 	case b.lease.Lost() || ctx.Err() != nil:
-		return b.sbx, false, false, nil
+		return b.sbx, none, false, nil
 	case err == nil:
-		return b.sbx, scrubbed, true, nil
+		return b.sbx, cleaned, true, nil
 	}
 	failed, ok := errors.AsType[*environmentError](err)
 	if !ok && !errors.Is(err, errStartSuperseded) && !errors.Is(err, errBootEnded) {
-		return b.sbx, false, false, err // the VM stays as it is, held
+		return b.sbx, none, false, err // the VM stays as it is, held
 	}
 	// A failure, somebody else's outcome, or a VM that stopped: the row decides.
 	sbx, err = w.readResumeTarget(ctx, b.job, b.sbx.OwnerID, b.sbx.ID, p)
 	if err != nil || !db.StartingState(sbx.State) {
-		return sbx, false, false, err
+		return sbx, none, false, err
 	}
 	if ok {
-		return sbx, false, true, failed
+		return sbx, none, true, failed
 	}
-	return sbx, false, false, retry("the VM stopped during its start", w.backoff(b.job.Attempts))
+	return sbx, none, false, retry("the VM stopped during its start", w.backoff(b.job.Attempts))
 }
 
 // prepareResumeStart readies the VM for this resume's first boot. A VM that is
@@ -269,9 +270,9 @@ func startVMRequest(sandboxID string, res db.Resources, boot bootOptions) *nodev
 // finalizeResumeReady finalizes a resume whose VM answered READY: it verifies
 // nothing superseded this generation while the RPC ran, then finalizes under
 // the claim. vm is the READY VM: a cross-node resume records it hydrated only
-// when it reports so. scrubbed is what [Worker.startEnvironment] returned.
+// when it reports so. cleaned is what [Worker.startEnvironment] returned.
 // finalized reports that this call committed the READY state.
-func (w *Worker) finalizeResumeReady(ctx context.Context, job db.Job, guard *db.SandboxGuard, opCtx context.Context, p db.ResumePayload, vm *nodev1.VM, scrubbed bool) (finalized bool, _ error) {
+func (w *Worker) finalizeResumeReady(ctx context.Context, job db.Job, guard *db.SandboxGuard, opCtx context.Context, p db.ResumePayload, vm *nodev1.VM, cleaned cleanedDisk) (finalized bool, _ error) {
 	owner, sandboxID := job.OwnerID, *job.SandboxID
 	sbx, err := w.readResumeTarget(ctx, job, owner, sandboxID, p)
 	if err != nil {
@@ -292,7 +293,7 @@ func (w *Worker) finalizeResumeReady(ctx context.Context, job db.Job, guard *db.
 	hydrated, hydratedAt := vmHydrated(vm)
 	_, err = w.store.FinalizeSandboxResume(ctx, job.ID, w.workerID, job.LeaseToken, db.FinalizeResumeParams{
 		Owner: owner, SandboxID: sandboxID, Generation: p.Generation, Version: sbx.Version,
-		Hydrated: hydrated, HydratedAt: hydratedAt, DiskScrubbed: scrubbed,
+		Hydrated: hydrated, HydratedAt: hydratedAt, DiskScrubbed: cleaned.scrubbed, LoginsWiped: cleaned.wiped,
 	})
 	switch {
 	case err == nil:

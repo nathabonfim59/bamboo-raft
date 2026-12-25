@@ -20,7 +20,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nathabonfim59/bamboo-raft/internal/node/qemu"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/storage"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
 )
@@ -44,7 +43,7 @@ func (a *jailKVMAttempt) freezeReportClient(t *testing.T, client nodev1.NodeClie
 // Context is the end of the console, whether the vCPUs run and the node's
 // lines that name the sandbox.
 func (r *jailKVMFreezeReporter) Context(_ context.Context, id string) string {
-	return freezeReportConsoleEnd(filepath.Join(r.a.rendered.DataDir, "vms", id, qemu.SerialFilename)) +
+	return freezeReportConsoleEnd(filepath.Join(r.a.rendered.DataDir, "vms", id, storage.ConsoleLogName)) +
 		"== qemu vCPU threads: " + r.a.vcpuProgress(id) + "\n" +
 		r.a.nodeLinesOf(id, 60)
 }

@@ -43,7 +43,7 @@ func TestJailedArgs(t *testing.T) {
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path=/serial.log,append=on",
+		"-chardev", "socket,id=serial0,path=/control/tty.sock,server=on,wait=off",
 		"-serial", "chardev:serial0",
 		"-qmp", "unix:/control/qmp.sock,server=on,wait=off",
 		"-display", "none",
@@ -75,7 +75,8 @@ func TestJailedDescriptorMapIsAppendOnly(t *testing.T) {
 	if want := []int{3, 4, 5, 6, 7, 8, 9}; !slices.Equal(got, want) {
 		t.Fatalf("descriptor map = %v, want %v", got, want)
 	}
-	if ControlDirName != "control" || JailQMPPath != "/control/qmp.sock" || JailSerialPath != "/serial.log" {
+	if ControlDirName != "control" || JailQMPPath != "/control/qmp.sock" || JailSerialPath != "/serial.log" ||
+		JailSerialSocketPath != "/control/tty.sock" {
 		t.Fatal("jailed control paths drifted")
 	}
 }

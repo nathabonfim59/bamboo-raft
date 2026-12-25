@@ -181,7 +181,11 @@ var _ EnvironmentLabeler = (*db.Store)(nil)
 // query for all of them and none when no row is pinned. A store without the
 // reader labels nothing.
 func labelEnvironments(ctx context.Context, store any, owner uuid.UUID, views []Sandbox, rows []db.Sandbox) error {
-	// The setup's outcome goes on every view that gets its environment.
+	// Whose the sandbox is and the setup's outcome go on every view that gets
+	// its environment.
+	if err := labelAccess(ctx, store, owner, views, rows); err != nil {
+		return err
+	}
 	if err := labelSetup(ctx, store, owner, views, rows); err != nil {
 		return err
 	}
@@ -189,18 +193,7 @@ func labelEnvironments(ctx context.Context, store any, owner uuid.UUID, views []
 	if !ok {
 		return nil
 	}
-	seen := make(map[uuid.UUID]bool, len(rows))
-	var versions []uuid.UUID
-	for _, row := range rows {
-		if id := row.EnvironmentVersionID; id != nil && !seen[*id] {
-			seen[*id] = true
-			versions = append(versions, *id)
-		}
-	}
-	if len(versions) == 0 {
-		return nil
-	}
-	labels, err := labeler.EnvironmentLabels(ctx, owner, versions)
+	labels, err := environmentLabels(ctx, labeler, owner, rows)
 	if err != nil {
 		return err
 	}
@@ -213,6 +206,23 @@ func labelEnvironments(ctx context.Context, store any, owner uuid.UUID, views []
 		}
 	}
 	return nil
+}
+
+// environmentLabels reads the labels of every version the rows are pinned to,
+// with one query and none when no row is pinned.
+func environmentLabels(ctx context.Context, labeler EnvironmentLabeler, owner uuid.UUID, rows []db.Sandbox) (map[uuid.UUID]db.EnvironmentLabel, error) {
+	seen := make(map[uuid.UUID]bool, len(rows))
+	var versions []uuid.UUID
+	for _, row := range rows {
+		if id := row.EnvironmentVersionID; id != nil && !seen[*id] {
+			seen[*id] = true
+			versions = append(versions, *id)
+		}
+	}
+	if len(versions) == 0 {
+		return nil, nil
+	}
+	return labeler.EnvironmentLabels(ctx, owner, versions)
 }
 
 // labelAccepted labels the view of a request whose effect is committed. A name

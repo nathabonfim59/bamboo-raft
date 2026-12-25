@@ -285,9 +285,17 @@ func (s *session) put(cmd *command) {
 		}
 		seg.putAt = time.Now()
 		err = s.c.putObject(s.ctx, seg.key, seg.encoded)
+		// Deleted while the try ran: its object goes here, however it ended.
+		fenced := s.c.dropIfFenced(s.ctx, cmd.key.sandbox, cmd.key.command, seg.key)
 		if err == nil {
-			seg.state = segUploaded
 			s.c.storeWorks()
+			if fenced {
+				// Nothing is uploaded: the append from the spool that follows
+				// is refused and acknowledged as for any erased sandbox.
+				seg.state, seg.key = segSpool, ""
+			} else {
+				seg.state = segUploaded
+			}
 			return
 		}
 		if s.ctx.Err() != nil {

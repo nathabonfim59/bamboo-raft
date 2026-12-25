@@ -85,7 +85,7 @@ func (s *retStore) RetentionImpact(context.Context, uuid.UUID) (db.RetentionImpa
 	return db.RetentionImpact{ArchivedSandboxes: 4, SavedSnapshots: 2}, s.fail
 }
 
-func (s *retStore) ZDROperations(_ context.Context, _ uuid.UUID, after *db.ZDRCursor, limit int) ([]db.DeletionOperation, *db.ZDRCursor, error) {
+func (s *retStore) ZDROperations(_ context.Context, _ uuid.UUID, _ db.SandboxScope, after *db.ZDRCursor, limit int) ([]db.DeletionOperation, *db.ZDRCursor, error) {
 	s.mu.Lock()
 	s.asked++
 	s.mu.Unlock()

@@ -1187,8 +1187,13 @@ wipe() { local p; for p; do [ ! -e "$p" ] || chmod -R u+w -- "$p"; done; rm -rf 
 wipe "$t"; mkdir -p "$t/in/img/ubuntu-x"
 _e2e_node_root() { shift; unshare -r "$@"; }
 printf 'bin' >"$t/in/node"; printf 'tok' >"$t/in/token"; printf 'unit' >"$t/in/unit"
-for n in kernel initrd root.qcow2 packages.json; do printf '%s' "$n" >"$t/in/img/ubuntu-x/$n"; done
-printf '{"id":"ubuntu-x"}' >"$t/in/img/ubuntu-x/manifest.json"
+# An image as images/build.sh writes it from v7 on: five files, all in the manifest.
+for n in kernel initrd inspector.cpio.zst root.qcow2 packages.json; do
+  printf '%s' "$n" >"$t/in/img/ubuntu-x/$n"
+  jq -n --arg n "$n" --arg sha "$(printf '%s' "$n" | sha256sum | cut -d' ' -f1)" --argjson size "${#n}" \
+    '{($n): {sha256: $sha, size: $size}}'
+done | jq -s '{id: "ubuntu-x", artifacts: add}' >"$t/in/manifest.json"
+mv "$t/in/manifest.json" "$t/in/img/ubuntu-x/manifest.json"
 printf -- '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n' >"$t/in/ca.pem"
 jq -n --arg ca "$t/in/ca.pem" '{bbraft_node_server_tls: true, bbraft_node_server_tls_ca_file: $ca}' >"$t/in/vars.json"
 _e2e_node_stage_dir=$t/stage _e2e_node_config_dir=$t/config _e2e_node_data_dir=$t/data
@@ -1200,6 +1205,7 @@ E2E_NODE_EXTRA_VARS_FILE=$t/in/vars.json _e2e_node_stage || { echo "staging fail
 cmp -s "$t/in/ca.pem" "$t/config/server-ca.pem" || exit 5
 [ "$(stat -c %a "$t/config/server-ca.pem")" = 644 ] || { echo "CA mode $(stat -c %a "$t/config/server-ca.pem")"; exit 6; }
 grep -q "\"path\": \"$t/config/server-ca.pem\"" "$t/stage/state/ownership.ndjson" || { echo "the CA is not in the ownership log"; exit 7; }
+cmp -s "$t/in/img/ubuntu-x/inspector.cpio.zst" "$t/images/ubuntu-x/inspector.cpio.zst" || { echo "the image's inspector file was not staged"; exit 12; }
 # Without TLS in the extra variables nothing extra is staged.
 wipe "$t/stage" "$t/config" "$t/data" "$t/images" "$t/unit.service"
 jq -n '{bbraft_node_capacity_vcpus: 2}' >"$t/in/vars.json"

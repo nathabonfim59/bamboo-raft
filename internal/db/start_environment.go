@@ -143,13 +143,20 @@ func parseUUIDs(texts []string) ([]uuid.UUID, error) {
 
 // EnvironmentChoice is what a request says about the environment.
 type EnvironmentChoice struct {
-	// Name names an environment of the account; its latest version is pinned.
-	// Empty means the default one on a create, and no change on a resume or a
-	// fork. It is checked even when NoEnv wins.
+	// ID is the environment the API resolved for the request (its access step has
+	// checked who may use it), of the wallet or of the sandbox's creator. It wins
+	// over Name. The zero id means that nothing was resolved.
+	ID uuid.UUID
+	// Name names an environment of the wallet; its latest version is pinned.
+	// Empty, without an ID, means the default one on a create, and no change on a
+	// resume or a fork. It is checked even when NoEnv wins.
 	Name string
 	// NoEnv asks for a sandbox without an environment. It is one-way.
 	NoEnv bool
 }
+
+// chosen reports whether the request asks for one environment.
+func (c EnvironmentChoice) chosen() bool { return c.ID != uuid.Nil() || c.Name != "" }
 
 // SetupInput is what a create hands to the first start.
 type SetupInput struct {
@@ -181,27 +188,35 @@ func (i SetupInput) Format(s fmt.State, _ rune) {
 // it before the admission's transaction: creating `base` takes the account's
 // environments lock.
 func (s *Store) ensurePinnable(ctx context.Context, owner uuid.UUID, c EnvironmentChoice) error {
-	if c.NoEnv || c.Name != "" {
+	if c.NoEnv || c.chosen() {
 		return nil
 	}
 	_, err := s.DefaultEnvironment(ctx, owner)
 	return err
 }
 
-// resolveEnvironmentTx returns the latest version of the named environment, or
-// of the default one for an empty name. An unknown name is
+// pinFor is whose environments a sandbox may be pinned to: its wallet's and its
+// creator's.
+type pinFor struct {
+	wallet, creator uuid.UUID
+}
+
+// resolveEnvironmentTx returns the latest version of the chosen environment: the
+// one resolved already, else the wallet's of the name, else the wallet's
+// default. One that is not there, is deleted, or is a stranger's is
 // [ErrUnknownEnvironment].
-func resolveEnvironmentTx(ctx context.Context, q rowQuerier, owner uuid.UUID, name string) (EnvironmentVersion, error) {
-	where, args := `e.is_default`, []any{owner}
-	if name != "" {
-		where, args = `e.name = $2`, append(args, name)
+func resolveEnvironmentTx(ctx context.Context, q rowQuerier, who pinFor, c EnvironmentChoice) (EnvironmentVersion, error) {
+	where, args := `e.owner_id = $1 AND e.is_default`, []any{who.wallet}
+	switch {
+	case c.ID != uuid.Nil():
+		where, args = `e.owner_id IN ($1, $2) AND e.id = $3`, append(args, who.creator, c.ID)
+	case c.Name != "":
+		where, args = `e.owner_id = $1 AND e.name = $2`, append(args, c.Name)
 	}
 	var id uuid.UUID
-	err := q.QueryRow(ctx, `
-		SELECT e.id FROM environments e
-		WHERE e.owner_id = $1 AND e.deleted_at IS NULL AND `+where, args...).Scan(&id)
+	err := q.QueryRow(ctx, `SELECT e.id FROM environments e WHERE e.deleted_at IS NULL AND `+where, args...).Scan(&id)
 	switch {
-	case errors.Is(err, pgx.ErrNoRows) && name != "":
+	case errors.Is(err, pgx.ErrNoRows) && c.chosen():
 		return EnvironmentVersion{}, ErrUnknownEnvironment
 	case err != nil:
 		return EnvironmentVersion{}, fmtError("resolve environment", err)
@@ -225,12 +240,12 @@ func (p environmentPin) versionID() any {
 
 // pinCreateTx decides the pin of a create. inherited is the noEnv of the copy
 // it restores: a copy of a noEnv sandbox is noEnv.
-func pinCreateTx(ctx context.Context, q rowQuerier, owner uuid.UUID, c EnvironmentChoice, inherited bool) (environmentPin, error) {
+func pinCreateTx(ctx context.Context, q rowQuerier, who pinFor, c EnvironmentChoice, inherited bool) (environmentPin, error) {
 	noEnv := c.NoEnv || inherited
-	if noEnv && c.Name == "" {
+	if noEnv && !c.chosen() {
 		return environmentPin{noEnv: true}, nil
 	}
-	v, err := resolveEnvironmentTx(ctx, q, owner, c.Name)
+	v, err := resolveEnvironmentTx(ctx, q, who, c)
 	if err != nil {
 		return environmentPin{}, err
 	}
@@ -242,18 +257,16 @@ func pinCreateTx(ctx context.Context, q rowQuerier, owner uuid.UUID, c Environme
 
 // pinChangeTx decides the pin of a resume or a fork from the one the sandbox (or
 // the source) has.
-func pinChangeTx(ctx context.Context, q rowQuerier, owner uuid.UUID, c EnvironmentChoice, current *uuid.UUID, noEnv bool) (environmentPin, error) {
-	if c.Name != "" || c.NoEnv || noEnv {
-		if c.Name == "" {
-			return environmentPin{noEnv: true}, nil
-		}
-		return pinCreateTx(ctx, q, owner, c, noEnv)
+func pinChangeTx(ctx context.Context, q rowQuerier, who pinFor, c EnvironmentChoice, current *uuid.UUID, noEnv bool) (environmentPin, error) {
+	if c.chosen() || c.NoEnv || noEnv {
+		return pinCreateTx(ctx, q, who, c, noEnv)
 	}
 	if current == nil {
-		return environmentPin{}, nil // from before migration 00026: stays unpinned
+		return environmentPin{}, nil // unpinned: from before migration 00026, or reassigned
 	}
 	v, err := scanEnvironmentVersion(q.QueryRow(ctx,
-		`SELECT `+versionColumns+` FROM environment_versions WHERE id = $1 AND owner_id = $2`, *current, owner))
+		`SELECT `+versionColumns+` FROM environment_versions WHERE id = $1 AND owner_id IN ($2, $3)`,
+		*current, who.wallet, who.creator))
 	if err != nil {
 		return environmentPin{}, errNoRows("read pinned environment version", err)
 	}
@@ -389,10 +402,29 @@ func restoreDiskTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, sandboxID st
 		return DiskRecord{}, err
 	}
 	r := c.recordFor(owner)
-	if _, err := tx.Exec(ctx,
-		`UPDATE sandboxes SET disk_env_versions = $2::text[]::uuid[], disk_foreign = $3 WHERE id = $1`,
-		sandboxID, uuidTexts(r.Versions), r.Foreign); err != nil {
+	var creator uuid.UUID
+	if err := tx.QueryRow(ctx, `
+		UPDATE sandboxes SET disk_env_versions = $2::text[]::uuid[], disk_foreign = $3 WHERE id = $1
+		RETURNING created_by`,
+		sandboxID, uuidTexts(r.Versions), r.Foreign).Scan(&creator); err != nil {
 		return DiskRecord{}, fmtError("restore disk record", err)
+	}
+	logins, err := copiedLoginsTx(ctx, tx, owner, creator, &generation, nil)
+	if err != nil {
+		return DiskRecord{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE sandboxes SET holds_creator_logins = holds_creator_logins OR $2, wipe_pending = wipe_pending OR $3,
+			foreign_logins = foreign_logins OR $3
+		WHERE id = $1 AND ($2 OR $3)`, sandboxID, logins.holds, logins.wipe); err != nil {
+		return DiskRecord{}, fmtError("restore the logins of a disk", err)
+	}
+	// Any key that was ever on it can be on the older disk.
+	if err := copySSHKeysTx(ctx, tx, owner, sandboxID, &generation, nil); err != nil {
+		return DiskRecord{}, err
+	}
+	if err := reopenSSHKeysTx(ctx, tx, sandboxID); err != nil {
+		return DiskRecord{}, err
 	}
 	return r, nil
 }
@@ -456,6 +488,10 @@ type EnvironmentPlan struct {
 	// another account's: they go to the node and nowhere else.
 	Scrub      bool
 	ScrubPaths []string
+	// Wipe is true for the start that must remove the logins its creator left on
+	// the disk (wipe_pending). It comes with Scrub. Only a node's answer that it
+	// wiped them lets the start go on.
+	Wipe bool
 	// MissingVersions counts versions of the disk record that no longer exist:
 	// their paths are unknown.
 	MissingVersions int
@@ -522,10 +558,11 @@ func (p EnvironmentPlan) MarshalJSON() ([]byte, error) { return json.Marshal(p.s
 
 // versionNeedsNode reports whether only a node with the environment feature can
 // give a sandbox what the version passes: variables, secret files, git when
-// the account has a credential, or AI credentials (keys or placeholders) when
-// its profile holds one.
-// It reads flags and sizes and opens nothing.
-func versionNeedsNode(ctx context.Context, q rowQuerier, owner uuid.UUID, version *uuid.UUID) (bool, error) {
+// the version's owner has a credential, or AI credentials (keys or placeholders)
+// when their profile holds one.
+// It reads flags and sizes and opens nothing. The caller has checked that the
+// sandbox may be pinned to the version.
+func versionNeedsNode(ctx context.Context, q rowQuerier, version *uuid.UUID) (bool, error) {
 	if version == nil {
 		return false, nil
 	}
@@ -533,29 +570,115 @@ func versionNeedsNode(ctx context.Context, q rowQuerier, owner uuid.UUID, versio
 	err := q.QueryRow(ctx, `
 		SELECT NOT v.safe_for_third_parties AND (
 			v.pass_secrets AND (v.env_bytes > 0 OR v.file_count > 0)
-			OR v.pass_github AND EXISTS (SELECT 1 FROM git_credentials WHERE owner_id = $2))
+			OR v.pass_github AND EXISTS (SELECT 1 FROM git_credentials g WHERE g.owner_id = v.owner_id))
 		OR (v.pass_agents_credentials AND NOT v.safe_for_third_parties
 		    OR v.proxy_ai_credentials AND v.safe_for_third_parties) AND EXISTS (
 				SELECT 1 FROM credential_profiles p
-				WHERE p.owner_id = $2
+				WHERE p.owner_id = v.owner_id
 				  AND CASE WHEN v.credential_profile_id IS NULL THEN p.is_default ELSE p.id = v.credential_profile_id END
 				  AND (EXISTS (SELECT 1 FROM credential_accounts a WHERE a.profile_id = p.id AND a.active)
 				       OR EXISTS (SELECT 1 FROM custom_apis c WHERE c.profile_id = p.id)))
-		FROM environment_versions v WHERE v.id = $1 AND v.owner_id = $2`, *version, owner).Scan(&needs)
+		FROM environment_versions v WHERE v.id = $1`, *version).Scan(&needs)
 	if err != nil {
 		return false, errNoRows("read what an environment needs", err)
 	}
 	return needs, nil
 }
 
+// versionHoldsLogins reports whether an environment version may put personal
+// logins of creator into a sandbox. Only a version creator owns does: what an
+// org's environment passes is the team's. It is derived from what the version is
+// set to pass, never from what creator has now: a git credential or an AI key
+// added while the sandbox runs reaches it without another look at the mark. So
+// it is true for
+//
+//   - variables or secret files that are passed (they are part of the version,
+//     so none now is none for good);
+//   - passGithub and passAgentsCredentials, with or without a credential;
+//   - placeholders for a third party (proxyAiCredentials with
+//     safeForThirdParties): whoever holds one spends creator's keys;
+//   - any repository: it is cloned, and its setup script runs, whatever the
+//     flags say.
+//
+// passSandboxCredentials delivers nothing and does not count.
+func versionHoldsLogins(ctx context.Context, q rowQuerier, creator uuid.UUID, version *uuid.UUID) (bool, error) {
+	if version == nil {
+		return false, nil
+	}
+	var holds bool
+	if err := q.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM environment_versions v
+			WHERE v.id = $1 AND v.owner_id = $2 AND (
+				NOT v.safe_for_third_parties AND (
+					v.pass_secrets AND (v.env_bytes > 0 OR v.file_count > 0)
+					OR v.pass_github OR v.pass_agents_credentials)
+				OR v.safe_for_third_parties AND v.proxy_ai_credentials
+				OR v.repo_count > 0))`,
+		*version, creator).Scan(&holds); err != nil {
+		return false, fmtError("read the logins an environment passes", err)
+	}
+	return holds, nil
+}
+
+// holdsLoginsTx is [versionHoldsLogins] of the pinned version.
+func (p environmentPin) holdsLoginsTx(ctx context.Context, q rowQuerier, creator uuid.UUID) (bool, error) {
+	if p.version == nil {
+		return false, nil
+	}
+	return versionHoldsLogins(ctx, q, creator, new(p.version.ID))
+}
+
+// copiedLogins is what a copied disk means for the logins of the sandbox that
+// starts from it.
+type copiedLogins struct {
+	// holds: the disk may have its sandbox's creator's logins.
+	holds bool
+	// wipe: they must go before anyone gets in. The sandbox was wiped after the
+	// copy was made, or its creator is not the one of the sandbox that starts.
+	wipe bool
+}
+
+// copiedLoginsTx reads what the disk that a start of creator in owner's wallet
+// restores may have of the logins of the sandbox it was copied from. A copy of
+// another account's disk is scrubbed at its first start instead. A saved snapshot
+// without a generation has no place in the order, so after a wipe it always
+// counts as one from before.
+func copiedLoginsTx(ctx context.Context, q rowQuerier, owner, creator uuid.UUID, generation, saved *uuid.UUID) (copiedLogins, error) {
+	var out copiedLogins
+	if generation == nil && saved == nil {
+		return out, nil
+	}
+	if err := q.QueryRow(ctx, `
+		SELECT COALESCE(bool_or(c.holds), false), COALESCE(bool_or(c.wiped OR c.holds AND c.created_by <> $2), false)
+		FROM (
+			SELECT s.created_by, w.wiped, s.holds_creator_logins OR w.wiped AS holds
+			FROM (
+				SELECT g.sandbox_id, g.generation FROM snapshots g WHERE g.id = $3::uuid
+				UNION ALL
+				SELECT sv.sandbox_id, (SELECT g.generation FROM snapshots g WHERE g.id = sv.generation_id)
+				FROM saved_snapshots sv WHERE sv.id = $4::uuid) d
+			JOIN sandboxes s ON s.id = d.sandbox_id AND s.owner_id = $1
+			CROSS JOIN LATERAL (SELECT s.logins_wiped_generation IS NOT NULL
+				AND COALESCE(d.generation <= s.logins_wiped_generation, true) AS wiped) w) c`,
+		owner, creator, generation, saved).Scan(&out.holds, &out.wipe); err != nil {
+		return copiedLogins{}, fmtError("read the logins of a copied disk", err)
+	}
+	return out, nil
+}
+
 // SandboxNeedsEnvironment reports whether a live sandbox can only start on a node
 // with the environment feature: its environment passes something, or its disk
 // must be scrubbed, which includes a copy that BeginEnvironment would mark
-// (foreignDisk). Any other sandbox also starts on a node without it.
+// (foreignDisk), or an SSH key must leave it before anyone gets in. Any other
+// sandbox also starts on a node without it.
 func (s *Store) SandboxNeedsEnvironment(ctx context.Context, owner uuid.UUID, sandboxID string) (bool, error) {
 	sbx, err := s.Sandbox(ctx, owner, sandboxID)
 	if err != nil {
 		return false, err
+	}
+	if held, err := s.needsHold(ctx, sbx, false); err != nil || held {
+		return held, err
 	}
 	if sbx.Disk.Foreign, err = foreignDisk(ctx, s.pool, sbx); err != nil {
 		return false, err
@@ -563,7 +686,25 @@ func (s *Store) SandboxNeedsEnvironment(ctx context.Context, owner uuid.UUID, sa
 	if scrub, err := needsScrub(ctx, s.pool, sbx); err != nil || scrub {
 		return scrub, err
 	}
-	return versionNeedsNode(ctx, s.pool, owner, sbx.EnvironmentVersionID)
+	return versionNeedsNode(ctx, s.pool, sbx.EnvironmentVersionID)
+}
+
+// needsHold reports whether something of a sandbox must go while its ingress is
+// held: its creator's logins, or the SSH key of someone who may not use it. older
+// is for a start that restores a generation, whose disk can have a key that was
+// removed since.
+func (s *Store) needsHold(ctx context.Context, sbx Sandbox, older bool) (bool, error) {
+	if sbx.WipesLogins() {
+		return true, nil
+	}
+	var due bool
+	if err := s.pool.QueryRow(ctx, `
+		SELECT `+sshKeysDueSQL()+` OR $2 AND EXISTS (
+			SELECT 1 FROM sandbox_ssh_keys k WHERE k.sandbox_id = s.id AND NOT `+sshKeyAllowedSQL("k")+`)
+		FROM sandboxes s WHERE s.id = $1`, sbx.ID, older).Scan(&due); err != nil {
+		return false, errNoRows("read what a start must remove", err)
+	}
+	return due, nil
 }
 
 // BeginEnvironment commits the next revision of a sandbox's environment under
@@ -624,9 +765,26 @@ func (s *Store) beginEnvironment(ctx context.Context, claim JobClaim, owner uuid
 		if plan.Scrub, err = needsScrub(ctx, tx, sbx); err != nil {
 			return err
 		}
+		// A sandbox that is running keeps what it has until its next start.
+		plan.Wipe = sbx.WipesLogins() && StartingState(sbx.State)
+		plan.Scrub = plan.Scrub || plan.Wipe
 		record := sbx.Disk
 		if sbx.EnvironmentVersionID != nil {
 			record = record.add(*sbx.EnvironmentVersionID)
+		}
+		// What this call delivers may be more than the admission saw: an upgrade.
+		// The mark is on the row before the plan is filled: no login goes to an
+		// unmarked sandbox (loginsReach).
+		logins, err := versionHoldsLogins(ctx, tx, sbx.CreatedBy, sbx.EnvironmentVersionID)
+		if err != nil {
+			return err
+		}
+		if logins && !sbx.HoldsCreatorLogins && sbx.Visibility == VisibilityShared && readyishState(sbx.State) {
+			// Teammates lose the use of it here, and their SSH keys with it. A
+			// start removes them itself.
+			if err := enqueueAccessJobTx(ctx, tx, owner, sandboxID); err != nil {
+				return err
+			}
 		}
 		var (
 			revision int64
@@ -635,10 +793,13 @@ func (s *Store) beginEnvironment(ctx context.Context, claim JobClaim, owner uuid
 		if err := tx.QueryRow(ctx, `
 			UPDATE sandboxes SET environment_revision = environment_revision + 1,
 				disk_env_versions = $2::text[]::uuid[], disk_foreign = $3,
-				env_applying_version_id = COALESCE($4::uuid, env_applying_version_id), updated_at = now()
+				env_applying_version_id = COALESCE($4::uuid, env_applying_version_id),
+				holds_creator_logins = holds_creator_logins OR $5,
+				logins_wipe_start = CASE WHEN $6 THEN lifecycle_generation ELSE logins_wipe_start END, updated_at = now()
 			WHERE id = $1
-			RETURNING environment_revision, env_sealed, clock_timestamp()`,
-			sandboxID, uuidTexts(record.Versions), record.Foreign, marker).Scan(&revision, &sealed, &now); err != nil {
+			RETURNING environment_revision, env_sealed, clock_timestamp(), holds_creator_logins`,
+			sandboxID, uuidTexts(record.Versions), record.Foreign, marker, logins, plan.Wipe).
+			Scan(&revision, &sealed, &now, &sbx.HoldsCreatorLogins); err != nil {
 			return fmtError("begin environment revision", err)
 		}
 		plan.Revision = uint64(revision)
@@ -659,7 +820,9 @@ func (s *Store) beginEnvironment(ctx context.Context, claim JobClaim, owner uuid
 	return plan, nil
 }
 
-// fillPlan opens what the plan applies and removes.
+// fillPlan opens what the plan applies and removes. The version's contents are
+// its owner's, and so are the logins it names, which only come along while they
+// may reach the sandbox (loginsReach).
 func (s *Store) fillPlan(ctx context.Context, plan *EnvironmentPlan, sbx Sandbox, sealed []byte) error {
 	own, err := s.sealedSandboxEnv(sealed, sbx.OwnerID, sbx.ID)
 	if err != nil {
@@ -670,7 +833,7 @@ func (s *Store) fillPlan(ctx context.Context, plan *EnvironmentPlan, sbx Sandbox
 		proxied         bool
 	)
 	if sbx.EnvironmentVersionID != nil {
-		_, cfg, err := s.EnvironmentVersionConfig(ctx, sbx.OwnerID, *sbx.EnvironmentVersionID)
+		version, cfg, err := s.pinnedVersionConfig(ctx, sbx, *sbx.EnvironmentVersionID)
 		if err != nil {
 			return err
 		}
@@ -681,18 +844,24 @@ func (s *Store) fillPlan(ctx context.Context, plan *EnvironmentPlan, sbx Sandbox
 		if passes.Secrets {
 			plan.Files = cfg.SecretFiles
 		}
-		plan.GitCredentials = passes.Github
-		mode, err := s.aiDeliveryOf(ctx, sbx, cfg)
+		logins, err := loginsReach(ctx, s.pool, sbx, version.OwnerID)
 		if err != nil {
 			return err
 		}
+		plan.GitCredentials = passes.Github && logins
+		mode := aiDeliverNothing
+		if logins {
+			if mode, err = s.aiDeliveryOf(ctx, sbx, version.OwnerID, cfg); err != nil {
+				return err
+			}
+		}
 		switch mode {
 		case aiDeliverKeys:
-			delivered, err = s.credentialVariables(ctx, sbx.OwnerID, cfg, ownNames(vars, own))
+			delivered, err = s.credentialVariables(ctx, version.OwnerID, cfg, ownNames(vars, own))
 		case aiDeliverProxy:
 			// Placeholders and the proxy's URLs, never a key
 			// (ai_placeholders.go).
-			delivered, err = s.proxyVariables(ctx, sbx, cfg, ownNames(vars, own))
+			delivered, err = s.proxyVariables(ctx, sbx, version.OwnerID, cfg, ownNames(vars, own))
 			proxied = true
 		case aiDeliverProxyOff:
 			plan.AIProxyUnavailable = true
@@ -843,6 +1012,43 @@ func scrubbedDiskTx(ctx context.Context, tx pgx.Tx, sandboxID string) error {
 	return nil
 }
 
+// wipedLoginsTx records that this start wiped the locked sandbox's disk of the
+// logins it held. What the same start then delivered of its creator's own (a
+// variable of the resume, an environment of theirs) is there again, so the mark
+// follows that. Every generation the sandbox has is from before the wipe: a start
+// that restores one of them wipes again (copiedLoginsTx). -1 stands for none.
+//
+// A share during the start found logins that the start may have delivered itself
+// ([Store.ShareSandbox]): the marks then stay, and the next start wipes again.
+func wipedLoginsTx(ctx context.Context, tx pgx.Tx, sandboxID string) error {
+	var (
+		creator uuid.UUID
+		version *uuid.UUID
+		covered bool
+	)
+	if err := tx.QueryRow(ctx, `
+		SELECT created_by, environment_version_id, COALESCE(logins_wipe_start = lifecycle_generation, false)
+		FROM sandboxes WHERE id = $1`, sandboxID).Scan(&creator, &version, &covered); err != nil {
+		return fmtError("read the wiped sandbox", err)
+	}
+	if !covered {
+		return nil
+	}
+	logins, err := versionHoldsLogins(ctx, tx, creator, version)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE sandboxes SET wipe_pending = false, foreign_logins = false,
+			holds_creator_logins = $2 OR env_sealed IS NOT NULL,
+			logins_wiped_generation = COALESCE((SELECT max(g.generation) FROM snapshots g WHERE g.sandbox_id = $1), -1)
+		WHERE id = $1`, sandboxID, logins); err != nil {
+		return fmtError("record wiped logins", err)
+	}
+	// Teammates may read the process list from now on.
+	return dropProcessSampleTx(ctx, tx, sandboxID)
+}
+
 // EnvironmentRecord is the outcome of one ApplyEnvironment call, or of the
 // replacement an old node or guest gets.
 type EnvironmentRecord struct {
@@ -965,22 +1171,15 @@ func (s *Store) CheckOpenIngress(ctx context.Context, claim JobClaim, owner uuid
 // whose guest agent is too old for ApplyEnvironment, and nil for every other
 // sandbox.
 func (s *Store) SandboxCallEnv(ctx context.Context, owner uuid.UUID, sandboxID string) (map[string]string, error) {
-	var (
-		delivery EnvDelivery
-		version  *uuid.UUID
-		sealed   []byte
-	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT env_delivery, environment_version_id, env_sealed FROM sandboxes
-		WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL`, sandboxID, owner).Scan(&delivery, &version, &sealed)
+	sbx, delivery, sealed, err := envSandbox(ctx, s.pool, owner, sandboxID)
 	if err != nil {
-		return nil, errNoRows("read call env", err)
+		return nil, err
 	}
 	if delivery != EnvDeliveryCall {
 		return nil, nil
 	}
 	var plan EnvironmentPlan
-	if err := s.fillPlan(ctx, &plan, Sandbox{ID: sandboxID, OwnerID: owner, EnvironmentVersionID: version}, sealed); err != nil {
+	if err := s.fillPlan(ctx, &plan, sbx, sealed); err != nil {
 		return nil, err
 	}
 	return plan.Env, nil
@@ -988,21 +1187,27 @@ func (s *Store) SandboxCallEnv(ctx context.Context, owner uuid.UUID, sandboxID s
 
 // EnvironmentLabel is what an answer shows of a pinned version.
 type EnvironmentLabel struct {
-	Name   string
-	Number int
+	// EnvironmentID is the environment the version belongs to.
+	EnvironmentID uuid.UUID
+	Name          string
+	Number        int
 }
 
 // EnvironmentLabels returns the current environment name and the number of each
-// version. A version whose environment was deleted has no entry.
+// version: one of the account, or one of the creator of a sandbox of the account
+// that is pinned to it. A version whose environment was deleted has no entry.
 func (s *Store) EnvironmentLabels(ctx context.Context, owner uuid.UUID, versions []uuid.UUID) (map[uuid.UUID]EnvironmentLabel, error) {
 	out := make(map[uuid.UUID]EnvironmentLabel, len(versions))
 	if len(versions) == 0 {
 		return out, nil
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT v.id, e.name, v.number FROM environment_versions v
+		SELECT v.id, e.id, e.name, v.number FROM environment_versions v
 		JOIN environments e ON e.id = v.environment_id AND e.deleted_at IS NULL
-		WHERE v.owner_id = $1 AND v.id = ANY ($2::text[]::uuid[])`, owner, uuidTexts(versions))
+		WHERE v.id = ANY ($2::text[]::uuid[]) AND (v.owner_id = $1 OR EXISTS (
+			SELECT 1 FROM sandboxes s
+			WHERE s.environment_version_id = v.id AND s.owner_id = $1 AND s.created_by = v.owner_id))`,
+		owner, uuidTexts(versions))
 	if err != nil {
 		return nil, fmtError("environment labels", err)
 	}
@@ -1012,7 +1217,7 @@ func (s *Store) EnvironmentLabels(ctx context.Context, owner uuid.UUID, versions
 			id uuid.UUID
 			l  EnvironmentLabel
 		)
-		if err := rows.Scan(&id, &l.Name, &l.Number); err != nil {
+		if err := rows.Scan(&id, &l.EnvironmentID, &l.Name, &l.Number); err != nil {
 			return nil, fmtError("environment labels", err)
 		}
 		out[id] = l
@@ -1023,14 +1228,15 @@ func (s *Store) EnvironmentLabels(ctx context.Context, owner uuid.UUID, versions
 	return out, nil
 }
 
-// SandboxCounts returns how many of the account's active sandboxes (the states
-// the active sandbox cap counts) are pinned to each version of an environment. A
-// version without one has no entry.
+// SandboxCounts returns how many active sandboxes (the states the active sandbox
+// cap counts) are pinned to each version of an environment of the account. For a
+// person that includes the ones they made in an organization's wallet. A version
+// without one has no entry.
 func (s *Store) SandboxCounts(ctx context.Context, owner, environment uuid.UUID) (map[uuid.UUID]int, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT s.environment_version_id, count(*) FROM sandboxes s
 		JOIN environment_versions v ON v.id = s.environment_version_id
-		WHERE s.owner_id = $1 AND v.environment_id = $2
+		WHERE v.owner_id = $1 AND v.environment_id = $2 AND `+pinOpenSQL+`
 		  AND s.deleted_at IS NULL AND s.state = ANY ($3)
 		GROUP BY s.environment_version_id`, owner, environment, activeStates)
 	if err != nil {
@@ -1062,15 +1268,17 @@ type GitPin struct {
 }
 
 // SandboxGitPin returns the git pin of a live sandbox of the account, read in one
-// statement. A sandbox without a pin, with noEnv or with a deleted environment has
-// none: [ErrNotFound], as for one that is not there.
+// statement. The credentials are those of the versions' owner, which may be the
+// sandbox's creator. A sandbox without a pin, with noEnv, with a deleted
+// environment, or that its creator's logins may not reach (pinLoginsSQL: they
+// left the organization) has none: [ErrNotFound], as for one that is not there.
 func (s *Store) SandboxGitPin(ctx context.Context, owner uuid.UUID, sandboxID string) (GitPin, error) {
 	rows, err := s.pool.Query(ctx, `
 		WITH pin AS (
-			SELECT p.id, p.environment_id FROM sandboxes s
-			JOIN environment_versions p ON p.id = s.environment_version_id AND p.owner_id = s.owner_id
-			JOIN environments e ON e.id = p.environment_id AND e.deleted_at IS NULL
-			WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL AND NOT s.no_env)
+			SELECT v.id, v.environment_id FROM sandboxes s
+			JOIN environment_versions v ON v.id = s.environment_version_id
+			JOIN environments e ON e.id = v.environment_id AND e.deleted_at IS NULL
+			WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL AND NOT s.no_env AND `+pinLoginsSQL+`)
 		SELECT `+versionColumns+` FROM environment_versions
 		WHERE id = (SELECT pin.id FROM pin)
 		   OR id = (SELECT v.id FROM environment_versions v WHERE v.environment_id = (SELECT pin.environment_id FROM pin)

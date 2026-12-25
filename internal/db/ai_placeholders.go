@@ -39,6 +39,11 @@ package db
 // a key changed or an account switched needs no new placeholder, since the
 // proxy reads the active account on each request.
 //
+// A row's owner is the sandbox's wallet. The profile is the pinned version's
+// owner's, which in an organization can be the person who made the sandbox: their
+// switch, their keys, and only while pinLoginsSQL holds. The proxy's lookup checks
+// that on each request, so a placeholder stops working when they leave.
+//
 // Placeholders are secrets like keys: they go into the plan, which prints no
 // value, and nowhere else (no row, log, error, event or answer).
 
@@ -102,8 +107,8 @@ const (
 // sandbox gets none.
 func (s *Store) RecordAICredentialsWithheld(ctx context.Context, owner uuid.UUID, sandboxID string, generation int64, reason string) error {
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data)
-		SELECT s.id, s.owner_id, $3, jsonb_build_object('reason', $4::text, 'generation', $5::bigint)
+		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data, private)
+		SELECT s.id, s.owner_id, $3, jsonb_build_object('reason', $4::text, 'generation', $5::bigint), `+recordsPrivateSQL+`
 		FROM sandboxes s
 		WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL
 		  AND NOT EXISTS (SELECT 1 FROM sandbox_events e
@@ -125,8 +130,12 @@ var aiPlaceholderStates = []SandboxState{StateProvisioning, StateProvisioned, St
 // AIPlaceholderGrant is what a valid placeholder stands for.
 type AIPlaceholderGrant struct {
 	SandboxID string
-	Owner     uuid.UUID
-	Profile   uuid.UUID
+	// Owner is the sandbox's wallet.
+	Owner   uuid.UUID
+	Profile uuid.UUID
+	// ProfileOwner is whose keys the profile holds: Owner, or in an organization
+	// the person who made the sandbox.
+	ProfileOwner uuid.UUID
 	// Credential is an API key id, or custom:<NAME>.
 	Credential string
 }
@@ -147,12 +156,14 @@ func (s *Store) AIPlaceholder(ctx context.Context, placeholder string) (AIPlaceh
 		blocked bool
 	)
 	err := s.pool.QueryRow(ctx, `
-		SELECT p.hash, p.sandbox_id, p.owner_id, p.profile_id, p.credential, s.ai_blocked
+		SELECT p.hash, p.sandbox_id, p.owner_id, p.profile_id, v.owner_id, p.credential, s.ai_blocked
 		FROM ai_placeholders p
 		JOIN sandboxes s ON s.id = p.sandbox_id AND s.owner_id = p.owner_id
+		JOIN credential_profiles v ON v.id = p.profile_id
 		WHERE p.hash = $1 AND p.revoked_at IS NULL AND p.boot = s.ai_boot
-		  AND s.deleted_at IS NULL AND s.state = ANY ($2::text[])`,
-		sum[:], statesToStrings(aiPlaceholderStates)).Scan(&stored, &g.SandboxID, &g.Owner, &g.Profile, &g.Credential, &blocked)
+		  AND s.deleted_at IS NULL AND s.state = ANY ($2::text[]) AND `+pinLoginsSQL,
+		sum[:], statesToStrings(aiPlaceholderStates)).
+		Scan(&stored, &g.SandboxID, &g.Owner, &g.Profile, &g.ProfileOwner, &g.Credential, &blocked)
 	if err != nil {
 		return AIPlaceholderGrant{}, errNoRows("read ai placeholder", err)
 	}
@@ -169,7 +180,8 @@ func (s *Store) AIPlaceholder(ctx context.Context, placeholder string) (AIPlaceh
 
 // BeginAIBoot records that the start of generation boots the sandbox's disk:
 // its placeholders of every earlier boot are revoked, the boot's set is made
-// by the plans that follow, and the owner's proxy switch is read for the boot.
+// by the plans that follow, and the proxy switch of the owner of its environment
+// (its wallet, without one) is read for the boot.
 // The lifecycle calls it once per start that boots the disk, before the
 // environment is applied, and never for a memory resume. It is fenced by the
 // job's claim and the generation: a stale worker changes nothing. A repeat in
@@ -196,9 +208,11 @@ func (s *Store) BeginAIBoot(ctx context.Context, claim JobClaim, owner uuid.UUID
 			return ErrConflict
 		}
 		tag, err := tx.Exec(ctx, `
-			UPDATE sandboxes SET ai_boot = $3,
-				ai_proxy = COALESCE((SELECT enabled FROM ai_proxy_settings WHERE owner_id = $2), false)
-			WHERE id = $1 AND owner_id = $2 AND (ai_boot <> $3 OR ai_proxy IS NULL)`,
+			UPDATE sandboxes s SET ai_boot = $3,
+				ai_proxy = COALESCE((SELECT a.enabled FROM ai_proxy_settings a WHERE a.owner_id = COALESCE((
+					SELECT v.owner_id FROM environment_versions v
+					WHERE v.id = s.environment_version_id AND `+pinOpenSQL+`), s.owner_id)), false)
+			WHERE s.id = $1 AND s.owner_id = $2 AND (s.ai_boot <> $3 OR s.ai_proxy IS NULL)`,
 			sandboxID, owner, generation)
 		if err != nil {
 			return fmtError("begin ai boot", err)
@@ -222,14 +236,15 @@ func revokeSandboxAIPlaceholdersTx(ctx context.Context, q pgxExecer, owner uuid.
 	return fmtErrorOrNil("revoke ai placeholders", err)
 }
 
-// revokeProfileAIPlaceholdersTx revokes the valid placeholders of the owner's
-// profile: of the credentials named, or of all of them when credentials is
-// nil. It is called in the transaction that removes them.
-func revokeProfileAIPlaceholdersTx(ctx context.Context, tx pgx.Tx, owner, profile uuid.UUID, credentials []string) error {
+// revokeProfileAIPlaceholdersTx revokes the valid placeholders of a profile the
+// caller has found to be its owner's, in every wallet: of the credentials named,
+// or of all of them when credentials is nil. It is called in the transaction that
+// removes them.
+func revokeProfileAIPlaceholdersTx(ctx context.Context, tx pgx.Tx, profile uuid.UUID, credentials []string) error {
 	_, err := tx.Exec(ctx, `
 		UPDATE ai_placeholders SET revoked_at = now()
-		WHERE owner_id = $1 AND profile_id = $2 AND revoked_at IS NULL
-		  AND ($3::text[] IS NULL OR credential = ANY ($3::text[]))`, owner, profile, credentials)
+		WHERE profile_id = $1 AND revoked_at IS NULL
+		  AND ($2::text[] IS NULL OR credential = ANY ($2::text[]))`, profile, credentials)
 	return fmtErrorOrNil("revoke ai placeholders of a credential", err)
 }
 
@@ -251,13 +266,14 @@ const (
 	aiDeliverProxyOff
 )
 
-// aiDeliveryOf decides the mode of a sandbox pinned to cfg (section 4.2 of the
-// design, docs/ai-credentials.md): safeForThirdParties gets placeholders only
+// aiDeliveryOf decides the mode of a sandbox pinned to cfg, a version of
+// versionOwner (section 4.2 of the design, docs/ai-credentials.md):
+// safeForThirdParties gets placeholders only
 // with proxyAiCredentials, and otherwise nothing; passAgentsCredentials gets
-// placeholders when the owner's proxy switch was on at the sandbox's disk boot
+// placeholders when versionOwner's proxy switch was on at the sandbox's disk boot
 // (the switch as it is now when no boot of this build recorded it), and the
 // keys when it was off.
-func (s *Store) aiDeliveryOf(ctx context.Context, sbx Sandbox, cfg environments.Config) (aiDelivery, error) {
+func (s *Store) aiDeliveryOf(ctx context.Context, sbx Sandbox, versionOwner uuid.UUID, cfg environments.Config) (aiDelivery, error) {
 	var proxy bool
 	switch {
 	case cfg.SafeForThirdParties && cfg.ProxyAICredentials:
@@ -266,8 +282,8 @@ func (s *Store) aiDeliveryOf(ctx context.Context, sbx Sandbox, cfg environments.
 		return aiDeliverNothing, nil
 	default:
 		if err := s.pool.QueryRow(ctx, `
-			SELECT COALESCE(s.ai_proxy, (SELECT enabled FROM ai_proxy_settings WHERE owner_id = s.owner_id), false)
-			FROM sandboxes s WHERE s.id = $1 AND s.owner_id = $2`, sbx.ID, sbx.OwnerID).Scan(&proxy); err != nil {
+			SELECT COALESCE(s.ai_proxy, (SELECT enabled FROM ai_proxy_settings WHERE owner_id = $3), false)
+			FROM sandboxes s WHERE s.id = $1 AND s.owner_id = $2`, sbx.ID, sbx.OwnerID, versionOwner).Scan(&proxy); err != nil {
 			return aiDeliverNothing, errNoRows("read ai proxy switch", err)
 		}
 	}
@@ -282,21 +298,22 @@ func (s *Store) aiDeliveryOf(ctx context.Context, sbx Sandbox, cfg environments.
 }
 
 // proxyVariables returns the variables a sandbox gets in proxy mode from the
-// profile of cfg, and makes and revokes the rows of its current boot so that
-// they are exactly the credentials delivered. Real keys are never opened here.
-func (s *Store) proxyVariables(ctx context.Context, sbx Sandbox, cfg environments.Config, own func(string) bool) (map[string]string, error) {
+// profile of cfg, a version of versionOwner, and makes and revokes the rows of
+// its current boot so that they are exactly the credentials delivered. Real keys
+// are never opened here.
+func (s *Store) proxyVariables(ctx context.Context, sbx Sandbox, versionOwner uuid.UUID, cfg environments.Config, own func(string) bool) (map[string]string, error) {
 	ax := s.aiProxy.Load()
 	if ax == nil {
 		return nil, nil
 	}
-	profile, ok, err := credentialProfileOf(ctx, s.pool, sbx.OwnerID, cfg.CredentialProfileID)
+	profile, ok, err := credentialProfileOf(ctx, s.pool, versionOwner, cfg.CredentialProfileID)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, revokeSandboxAIPlaceholdersTx(ctx, s.pool, sbx.OwnerID, sbx.ID)
 	}
-	keyIDs, apiNames, err := s.connectedCredentials(ctx, sbx.OwnerID, profile)
+	keyIDs, apiNames, err := s.connectedCredentials(ctx, versionOwner, profile)
 	if err != nil {
 		return nil, err
 	}

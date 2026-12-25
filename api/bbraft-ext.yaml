@@ -286,7 +286,7 @@ components:
                 The open commands of the sandbox while it has a memory
                 snapshot: they were running when it was suspended and show as
                 `running` in `/api/v1`. Always an array; empty without a
-                snapshot.
+                snapshot. A teammate does not see the private ones.
               items:
                 type: object
                 additionalProperties: false
@@ -297,6 +297,24 @@ components:
                     type: string
                     description: The recorded command text, as the v1 history shows it.
                   startedAt: { type: string, format: date-time }
+    ShareOptionsResponse:
+      description: |
+        Exactly the v1 `ShareResponse` (`api/bbraft-v1.yaml`), unchanged. This
+        document cannot reference that one, so `sandbox` is not checked further
+        here; the tests check the answer against both.
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandbox, restartRequired, message]
+          properties:
+            type: { type: string, const: sandbox.shared }
+            sandbox: { type: object }
+            restartRequired:
+              type: boolean
+              description: |
+                True when the sandbox runs and must be stopped and resumed
+                before the organization can use it.
+            message: { type: string }
     SuspendResponse:
       description: |
         Exactly the v1 `SandboxActionResponse` of the stop (`api/bbraft-v1.yaml`),
@@ -846,6 +864,259 @@ components:
               description: True while the view starts; call again.
             publicAccess: { type: boolean }
             message: { type: string }
+    DesktopStartRequest:
+      type: object
+      additionalProperties: true
+      description: Optional body of the desktop start call.
+      properties:
+        view:
+          type: string
+          enum: [desktop, browser]
+          default: desktop
+          description: The full desktop, or the browser-only view.
+        chromeProfileDir:
+          type: string
+          description: |
+            For the browser-only view: Chromium's profile directory, by the
+            rules of BrowserRequest.
+    DesktopStartResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          additionalProperties: true
+          required: [provisioning]
+          properties:
+            type:
+              type: string
+              enum: [desktop.started, desktop.provisioning]
+            view: { type: string, enum: [desktop, browser] }
+            port:
+              type: integer
+              minimum: 1
+              maximum: 65535
+              description: The noVNC port on the sandbox's loopback.
+            provisioning:
+              type: boolean
+              description: True while the view starts; call again.
+            message: { type: string }
+    MemberOrg:
+      type: object
+      required: [id, name, role]
+      additionalProperties: false
+      properties:
+        id: { type: string, description: "`team_` and the organization's uuid." }
+        name: { type: string }
+        role: { type: string, enum: [owner, admin, member] }
+    OrgMember:
+      type: object
+      required: [id, name, role, maxActiveSandboxes, joinedAt]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        role: { type: string, enum: [owner, admin, member] }
+        maxActiveSandboxes: { type: [integer, "null"], minimum: 0 }
+        joinedAt: { type: string, format: date-time }
+    OrgInvite:
+      type: object
+      description: An invite nobody has used. It never holds the code.
+      required: [id, role, createdBy, createdAt, expiresAt]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        role: { type: string, enum: [admin, member] }
+        createdBy: { type: string, format: uuid }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+    FormerMemberSnapshot:
+      type: object
+      description: A saved snapshot of someone who left, without anything it holds.
+      required: [name, createdBy, status, sizeBytes, createdAt]
+      additionalProperties: false
+      properties:
+        name: { type: string }
+        createdBy: { type: string, format: uuid }
+        status: { type: string, enum: [saving, ready] }
+        sizeBytes: { type: [integer, "null"] }
+        createdAt: { type: string, format: date-time }
+    AdminAccount:
+      type: object
+      required: [id, name, type, suspended, installAdmin, createdAt]
+      additionalProperties: false
+      properties:
+        id: { type: string, description: "An account id, or `team_` and an organization's uuid." }
+        name: { type: string }
+        type: { type: string, enum: [personal, org] }
+        suspended: { type: boolean }
+        installAdmin: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    NameRequest:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, description: "1 to 80 characters, not `personal` or an organization id." }
+    MemberRefRequest:
+      type: object
+      required: [member]
+      additionalProperties: false
+      properties:
+        member: { type: string, description: "A member's account id or name." }
+    OrgMemberPatchRequest:
+      type: object
+      description: At least one member.
+      additionalProperties: false
+      properties:
+        role: { type: string, enum: [admin, member] }
+        maxActiveSandboxes: { type: [integer, "null"], minimum: 0, description: "`null` removes the cap." }
+    InviteRequest:
+      type: object
+      required: [role]
+      additionalProperties: false
+      properties:
+        role: { type: string, enum: [admin, member] }
+    InviteAcceptRequest:
+      type: object
+      required: [code]
+      additionalProperties: false
+      properties:
+        code: { type: string }
+    MemberOrgResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [org]
+          properties:
+            org: { $ref: '#/components/schemas/MemberOrg' }
+    OrgDeletedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [orgId]
+          properties:
+            orgId: { type: string }
+    OrgTransferredResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [orgId, ownerId]
+          properties:
+            orgId: { type: string }
+            ownerId: { type: string, format: uuid }
+    MemberUsage:
+      type: object
+      description: >-
+        One person's machine time in the organization. Of someone who left, only
+        the account id and the figures.
+      required: [id, name, former, seconds, dollars]
+      additionalProperties: false
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: [string, "null"], description: "`null` for a former member." }
+        former: { type: boolean, description: "No longer a member." }
+        seconds: { type: integer, minimum: 0, description: "Billable machine-seconds, size multiplier applied." }
+        dollars: { type: number, minimum: 0, description: "`seconds / secondsPerDollar`; 0 when no price is set." }
+    OrgUsageResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [orgId, since, until, secondsPerDollar, members]
+          properties:
+            type: { type: string, const: org.usage }
+            orgId: { type: string }
+            since: { type: string, format: date-time }
+            until: { type: string, format: date-time }
+            secondsPerDollar: { type: integer, minimum: 0, description: "0 when the server has no price." }
+            members: { type: array, items: { $ref: '#/components/schemas/MemberUsage' } }
+    OrgMembersResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [members]
+          properties:
+            members: { type: array, items: { $ref: '#/components/schemas/OrgMember' } }
+    OrgMemberResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [member]
+          properties:
+            member: { $ref: '#/components/schemas/OrgMember' }
+    OrgMemberRemovedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [orgId, memberId]
+          properties:
+            orgId: { type: string }
+            memberId: { type: string, format: uuid }
+    OrgInviteCreatedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [invite, code]
+          properties:
+            invite: { $ref: '#/components/schemas/OrgInvite' }
+            code: { type: string, description: Shown once; the server keeps only its SHA-256. }
+    OrgInvitesResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [invites]
+          properties:
+            invites: { type: array, items: { $ref: '#/components/schemas/OrgInvite' } }
+    OrgInviteRevokedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [inviteId]
+          properties:
+            inviteId: { type: string, format: uuid }
+    SandboxReassignedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, createdBy]
+          properties:
+            sandboxId: { type: string }
+            createdBy: { type: string, format: uuid }
+    OrgSnapshotsResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [snapshots]
+          properties:
+            snapshots: { type: array, items: { $ref: '#/components/schemas/FormerMemberSnapshot' } }
+    OrgSnapshotDeletedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [name]
+          properties:
+            name: { type: string }
+    AccountCreatedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [account, keyId, key]
+          properties:
+            account: { $ref: '#/components/schemas/AdminAccount' }
+            keyId: { type: string }
+            key: { type: string, description: Shown once; the server keeps only its SHA-256. }
+    AccountsResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [accounts]
+          properties:
+            accounts: { type: array, items: { $ref: '#/components/schemas/AdminAccount' } }
+    AccountResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [account]
+          properties:
+            account: { $ref: '#/components/schemas/AdminAccount' }
 paths:
   /agent-settings:
     get:
@@ -1391,6 +1662,83 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '409':
           description: The sandbox or node cannot show the view (codes above).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: The node could not be reached (code `sandbox_direct_failed`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/desktop/start:
+    post:
+      tags: [Extensions]
+      summary: Start a desktop without hosting it
+      description: |
+        Starts the desktop or the browser-only view and returns the port noVNC
+        listens on inside the sandbox, on its loopback. It hosts nothing,
+        returns no URL and no ticket, and works on a server without an edge
+        domain: reach the port through SSH, as `bbraft desktop ID --forward`
+        does. A `desktop.provisioning` answer means the view is starting: call
+        again.
+
+        Only a ready, idle or running sandbox starts a view (409
+        `sandbox_not_ready` otherwise); a node or image without a desktop
+        answers 409 `desktop_unavailable`, and a node without the browser-only
+        view 409 `browser_view_unsupported`. Needs the `desktop` key action.
+      operationId: bbraftDesktopStart
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DesktopStartRequest' }
+      responses:
+        '200':
+          description: The view's port, or provisioning while it starts.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DesktopStartResponse' }
+              examples:
+                started:
+                  value:
+                    ok: true
+                    type: desktop.started
+                    view: desktop
+                    port: 6080
+                    provisioning: false
+                provisioning:
+                  value:
+                    ok: true
+                    type: desktop.provisioning
+                    provisioning: true
+                    message: starting the desktop
+        '400':
+          description: Invalid JSON, view, query or chromeProfileDir (code `invalid_chrome_profile_dir`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id belongs to the caller.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: The sandbox or node cannot start the view (codes above).
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -2100,7 +2448,8 @@ paths:
       summary: What zero data retention would delete now
       description: |
         The number of archived sandboxes and of saved snapshot names that
-        `PATCH /api/v1/account/data-retention` with `enabled: true` deletes. A
+        `PATCH /api/v1/account/data-retention` with `enabled: true` deletes, in
+        the person's own wallet and the organizations they are a member of now. A
         client shows it before it asks for the confirmation phrase. Owner
         only; the answer is not cached.
       operationId: bbraftDataRetentionImpact
@@ -2133,9 +2482,11 @@ paths:
       description: |
         The account's deletion operations with reason `zdr`, newest first: the
         archived sandboxes that enabling deleted, and each sandbox deleted when
-        it stopped. (A saved snapshot's delete is not an operation.) Follow one with
-        `GET /api/bbraft/deletion-operations/{operationId}`. Owner only; the
-        answer is not cached.
+        it stopped, with those the person created in an organization they are a
+        member of. (A saved snapshot's delete is not an operation.) Follow one with
+        `GET /api/bbraft/deletion-operations/{operationId}`. Owner only; an API
+        key limited to sandboxes or environments sees only the deletions of the
+        sandboxes in its limits. The answer is not cached.
       operationId: bbraftDataRetentionOperations
       parameters:
         - name: limit
@@ -2193,8 +2544,8 @@ paths:
         repository's clone and setup script, and the create's files and
         setupScript as `setupStatus` and `setupError` show them on the v1
         sandbox. A failed clone has a reason, never git's output: run the
-        clone by hand inside the sandbox to read it. Owner only; the answer is
-        not cached.
+        clone by hand inside the sandbox to read it. Only the sandbox's creator
+        reads it, also while the sandbox is shared; the answer is not cached.
       operationId: bbraftSandboxSetup
       parameters:
         - name: sandboxId
@@ -2239,6 +2590,81 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '404':
           description: No live sandbox with this id belongs to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/share:
+    post:
+      tags: [Extensions]
+      summary: Share a sandbox and choose whether to wipe it
+      description: |
+        The v1 share (`POST /api/v1/sandboxes/{sandboxId}/share`) with one
+        option. Without it the two do the same and answer the same.
+
+        The server knows which logins it delivered to a sandbox, not which ones
+        its creator typed in by hand. `wipe` true makes the next start wipe the
+        logins it finds in the usual places, also when the server delivered
+        none. Until that start the organization can only view the sandbox, and a
+        running one answers `restartRequired` true: stop and resume it.
+
+        On a sandbox that is shared already, `wipe` takes the use of it from the
+        other members until that start and removes their SSH keys, and the wipe
+        also takes the logins that they typed in. An environment that passes no
+        logins stays.
+
+        Only the creator shares a sandbox (403 `owner_only`), and a personal one
+        answers 400 `not_org_sandbox`.
+      operationId: bbraftShareSandbox
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                wipe:
+                  type: boolean
+                  default: false
+                  description: Wipe the logins in the usual places at the next start.
+      responses:
+        '200':
+          description: The sandbox is shared, or will be once its next start has wiped it.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ShareOptionsResponse' }
+        '400':
+          description: The body is not valid (`invalid_json`), or the sandbox is a personal one (`not_org_sandbox`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: The caller did not create the sandbox (`owner_only`), or the key may not do this.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: No live sandbox with this id is visible to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: A safe internal failure.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '503':
+          description: Other work on the sandbox is still running (`sandbox_busy`); nothing changed, try again after `Retry-After`.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
@@ -2435,6 +2861,898 @@ paths:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         '503':
           description: Other work on the sandbox is still running (`sandbox_busy`); nothing changed, try again after `Retry-After`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs:
+    post:
+      tags: [Extensions]
+      summary: Create an organization
+      operationId: bbraftCreateOrg
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NameRequest' }
+      responses:
+        '201':
+          description: The new organization; you own it.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemberOrgResponse' }
+        '400':
+          description: >-
+            `invalid_json` or `invalid_name`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `api_key_org_forbidden`, `api_key_action_forbidden`, or `api_key_sandbox_forbidden` for a limited key.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+    delete:
+      tags: [Extensions]
+      summary: Delete an organization
+      description: |
+        Owner only, and only an empty organization. Its memberships, invites,
+        organization keys and share codes go with it.
+      operationId: bbraftDeleteOrg
+      responses:
+        '200':
+          description: The organization is gone.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgDeletedResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `org_not_empty` (it still has sandboxes or saved snapshots) or `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/transfer:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+    post:
+      tags: [Extensions]
+      summary: Make another member the owner
+      description: |
+        Owner only.
+      operationId: bbraftTransferOrg
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MemberRefRequest' }
+      responses:
+        '200':
+          description: Ownership moved; you are an admin now.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgTransferredResponse' }
+        '400':
+          description: >-
+            `invalid_json`, or `invalid_request` when you name yourself.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no such member.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/members:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+    get:
+      tags: [Extensions]
+      summary: List the members
+      operationId: bbraftListOrgMembers
+      responses:
+        '200':
+          description: Every member.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgMembersResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/members/{member}:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+      - name: member
+        in: path
+        required: true
+        description: A member's account id or name.
+        schema: { type: string }
+    patch:
+      tags: [Extensions]
+      summary: Change a member's role or cap
+      description: |
+        Owners and admins; only the owner changes the owner. A cap of active
+        sandboxes applies to the next start, not to what runs.
+      operationId: bbraftUpdateOrgMember
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OrgMemberPatchRequest' }
+      responses:
+        '200':
+          description: The member as they are now.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgMemberResponse' }
+        '400':
+          description: >-
+            `invalid_json`, or `invalid_role` (only `admin` and `member`; ownership moves by transfer).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no such member.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `owner_cannot_leave` (the owner changing their own role) or `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    delete:
+      tags: [Extensions]
+      summary: Remove a member, or leave
+      description: |
+        Owners and admins remove others; anyone removes themselves. The person's
+        organization keys are revoked at once; their sandboxes stay with the organization.
+        A suspended organization lets a member leave and refuses other removals.
+      operationId: bbraftRemoveOrgMember
+      responses:
+        '200':
+          description: The member is gone.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgMemberRemovedResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no such member.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `owner_cannot_leave` or `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/invites:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+    post:
+      tags: [Extensions]
+      summary: Make an invite
+      description: |
+        Owners and admins. The code works once, for 7 days.
+      operationId: bbraftCreateOrgInvite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InviteRequest' }
+      responses:
+        '201':
+          description: The invite and its code, shown once.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgInviteCreatedResponse' }
+        '400':
+          description: >-
+            `invalid_json` or `invalid_role`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    get:
+      tags: [Extensions]
+      summary: List unused invites
+      operationId: bbraftListOrgInvites
+      responses:
+        '200':
+          description: The invites that can still be accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgInvitesResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/invites/{inviteId}:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+      - name: inviteId
+        in: path
+        required: true
+        description: The id of the invite.
+        schema: { type: string }
+    delete:
+      tags: [Extensions]
+      summary: Revoke an unused invite
+      operationId: bbraftRevokeOrgInvite
+      responses:
+        '200':
+          description: The code no longer works.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgInviteRevokedResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no unused invite with that id.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /invites/accept:
+    post:
+      tags: [Extensions]
+      summary: Join an organization with a code
+      operationId: bbraftAcceptOrgInvite
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InviteAcceptRequest' }
+      responses:
+        '200':
+          description: You are a member.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemberOrgResponse' }
+        '400':
+          description: >-
+            `invalid_json`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `org_suspended`, `api_key_org_forbidden`, `api_key_action_forbidden` or `api_key_sandbox_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `invite_invalid`: the code is unknown, expired, used or revoked. One answer for all four.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `already_member`; the code stays unused.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/sandboxes/{sandboxId}/reassign:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+      - name: sandboxId
+        in: path
+        required: true
+        description: The sandbox id.
+        schema: { type: string }
+    post:
+      tags: [Extensions]
+      summary: Hand the sandbox of someone who left to a member
+      description: |
+        Owners and admins, for a sandbox whose creator has left the
+        organization. Only who created it changes: the sandbox, its data and its
+        wallet stay.
+      operationId: bbraftReassignSandbox
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MemberRefRequest' }
+      responses:
+        '200':
+          description: The member is now its creator.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SandboxReassignedResponse' }
+        '400':
+          description: >-
+            `invalid_json`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no such sandbox in the organization, or no such member.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `creator_is_member` (its creator has not left), `sandbox_holds_logins` (it holds its creator's logins), `sandbox_holds_memory` (it has a memory snapshot) or `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '429':
+          description: >-
+            `member_limit_reached`: the sandbox is active and the member's cap is full.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/usage:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+    get:
+      tags: [Extensions]
+      summary: Get machine time by member
+      description: |
+        The machine time of the organization's sandboxes, deleted ones included,
+        by the person who was each one's creator while it ran. An owner or an
+        admin reads every member, those without time too, and everyone who left
+        and has time in the window; a plain member reads only their own entry. An
+        API key limited to some sandboxes or environments is refused. A closed
+        stretch of machine time is kept for a limited time, and since is raised to
+        the oldest kept moment as for one sandbox.
+      operationId: bbraftGetOrgUsage
+      parameters:
+        - name: since
+          in: query
+          schema: { type: string }
+          description: "ISO 8601 or Unix epoch seconds. Default: the start of this month (UTC)."
+        - name: until
+          in: query
+          schema: { type: string }
+          description: "ISO 8601 or Unix epoch seconds. Default and at most: now."
+      responses:
+        '200':
+          description: The usage by member.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgUsageResponse' }
+        '400':
+          description: >-
+            `invalid_query` (an unknown or repeated parameter, an unreadable
+            time, or `since` after `until`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden`, `api_key_action_forbidden` or `api_key_sandbox_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/saved-snapshots:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+    get:
+      tags: [Extensions]
+      summary: List saved snapshots of former members
+      description: |
+        Owners and admins. Nobody else can name these, and they keep the
+        organization from being deleted.
+      operationId: bbraftListFormerMemberSnapshots
+      responses:
+        '200':
+          description: Names and sizes only.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgSnapshotsResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /orgs/{org}/saved-snapshots/{name}:
+    parameters:
+      - name: org
+        in: path
+        required: true
+        description: The organization's id or name.
+        schema: { type: string }
+      - name: name
+        in: path
+        required: true
+        description: The snapshot name.
+        schema: { type: string }
+    delete:
+      tags: [Extensions]
+      summary: Delete a former member's saved snapshot
+      operationId: bbraftDeleteFormerMemberSnapshot
+      responses:
+        '200':
+          description: Deletion accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrgSnapshotDeletedResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `not_org_member` (no such organization among yours), `org_suspended`, `api_key_org_forbidden` or `api_key_action_forbidden`, or `forbidden` (your role does not allow this).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no former member saved that name.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `save_in_progress` or `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /admin/accounts:
+    post:
+      tags: [Extensions]
+      summary: Create an account and its first key
+      description: |
+        Install admins only.
+      operationId: bbraftCreateAccount
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NameRequest' }
+      responses:
+        '201':
+          description: The account and its key, shown once.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountCreatedResponse' }
+        '400':
+          description: >-
+            `invalid_json` or `invalid_name`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` (not an install admin, or a key limited to sandboxes or environments), `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `name_taken`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    get:
+      tags: [Extensions]
+      summary: List accounts and organizations
+      description: |
+        Install admins only.
+      operationId: bbraftListAccounts
+      responses:
+        '200':
+          description: Every account.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountsResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` (not an install admin, or a key limited to sandboxes or environments), `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /admin/accounts/{account}/suspend:
+    parameters:
+      - name: account
+        in: path
+        required: true
+        description: An account id, a `team_` id or a person's name.
+        schema: { type: string }
+    post:
+      tags: [Extensions]
+      summary: Suspend an account or organization
+      description: |
+        Install admins only. Every later request of its keys is 403
+        `org_suspended`. Running sandboxes keep running.
+      operationId: bbraftSuspendAccount
+      responses:
+        '200':
+          description: Suspended.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` (not an install admin, or a key limited to sandboxes or environments), `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            `conflict`: an install admin cannot be suspended.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /admin/accounts/{account}/unsuspend:
+    parameters:
+      - name: account
+        in: path
+        required: true
+        description: An account id, a `team_` id or a person's name.
+        schema: { type: string }
+    post:
+      tags: [Extensions]
+      summary: Lift a suspension
+      description: |
+        Install admins only.
+      operationId: bbraftUnsuspendAccount
+      responses:
+        '200':
+          description: Active again.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` (not an install admin, or a key limited to sandboxes or environments), `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }

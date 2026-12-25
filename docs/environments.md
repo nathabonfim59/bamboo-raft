@@ -47,6 +47,53 @@ environment's credential profile ([AI credentials](ai-credentials.md#what-a-sand
 `passSandboxCredentials` is stored for a later phase. One function decides this,
 `Config.Effective` in `internal/environments`; nothing else reads the flags.
 
+## Environments of an organization
+
+An [organization](orgs.md) has environments of its own, apart from its members'.
+It gets its `base` like any account. The environment routes act on them with
+`?org=` (the organization's id or name) or with an organization key, and with
+nothing else: the `X-Bbraft-Org` header, `teamId` and the active wallet do not
+apply there, so that a change meant for your own environments never reaches a
+team's. A sandbox in the organization's wallet may use either: `environment` names
+[your own environment first](orgs.md#which-environment-a-name-means), then the
+organization's, and without a name it gets the organization's default. One that
+uses your own and may pass your logins is
+[private to your teammates](orgs.md#your-own-environment-in-an-organizations-sandbox).
+`/secrets`, `GET /repos` and `POST /repos` always work on your own default
+environment.
+
+| | owner, admin | a member who may use it | a member the list leaves out |
+|---|---|---|---|
+| `GET /environments` | listed with its contents | listed, contents empty | not listed |
+| create, change, delete, variables, files, repositories | yes | `403 forbidden` | `404 not_found` (create is `403 forbidden`) |
+| upgrade their own sandboxes | yes | yes | `404 not_found` |
+| start a sandbox with it | yes | yes | `403 environment_forbidden` |
+
+**What a member reads.** `envContents`, the contents of the secret files and the
+setup scripts come back as empty strings; every member of the answer and every
+path is there. The sandboxes they start still get the real values, so a member
+can read in a sandbox what the API does not show them: the list decides who may
+use a secret, not who can find it out.
+
+**Access lists.** `access` is `{"restricted": false, "members": []}` by default:
+every member may use the environment. With `restricted: true` only the owner, the
+admins and the listed members (account ids) may. Owners and admins set it with
+`PUT /environments/{id}` or with the create; a given `members` replaces the list,
+`restricted: false` drops it, and neither writes a version. A member who leaves
+or is removed is taken off every list. The list is checked when a sandbox starts,
+resumes, is forked or recovered; a create that names no environment is judged by
+the default. **A change of a list does not touch running sandboxes**: they keep
+what they have. From then on an upgrade or a push skips a sandbox whose creator
+may no longer use the environment (off the list, or no longer a member), so it
+keeps its old values until it is stopped. An upgrade already under way when the
+list changes still finishes.
+
+An organization has no git credentials, repositories or credential profiles of
+its own yet, so its environments pass variables and secret files only, and
+`credentialProfileId` is always `null`.
+
+Deleting an organization deletes its environments and their versions.
+
 ## The variables: dotenv text
 
 The variables are the text of a `.env` file, kept byte for byte as it was
@@ -298,6 +345,7 @@ without either.
 |---|---|
 | the node or the guest does not answer | the step is repeated, by the same job and by its next deliveries |
 | the node answers three times that it cannot apply the environment | a first start ends in `error` and its VM is deleted; a resume, and a running sandbox that needed it again, ends `archived` and keeps its disk. The reason is `environment_failed`, or `scrub_failed` when a scrub was part of the call |
+| the logins of the creator of a [shared sandbox](orgs.md#sharing-a-sandbox-and-taking-it-back) are not proved wiped, or an SSH key of [someone who may not use it any more](orgs.md#ssh-keys-follow-access) cannot be removed | the start ends as above and does not open the sandbox. The reason is `logins_not_wiped` or `ssh_keys_not_removed` |
 | a secret file cannot be put at its path, for example because a file of the user's is there | the start goes on without that file; the user's file stays |
 | a secret file cannot be written because the file system at its path is read-only, full or failing (`not_writable`) | the start goes on without that file; the variables and the other files are there. Make room or mount the path writable, then stop and resume the sandbox: every start tries again |
 | the node has no environment feature (an older `bbraft-node`) | it only takes sandboxes that need nothing of it: no variable or file from an environment, no git credential to pass, no scrub. The others go to another node; with none, a create or fork answers `503 out_of_capacity` and a resume `503 no_ready_machine` |
@@ -517,7 +565,9 @@ made or last started, also when the environment has a newer one. Two things move
 it without a restart.
 
 **`POST /environments/{id}/upgrade`** moves the caller's sandboxes of that
-environment that are on an older version to its **latest version, read when the
+environment (of an [organization's](#environments-of-an-organization), those they
+created; of your own, also those you created in an organization you are a member
+of) that are on an older version to its **latest version, read when the
 request is accepted** (an edit made meanwhile changes nothing). The optional body
 `{agentIds}` limits it to at most 1000 sandboxes: an id that is unknown, deleted or
 another account's is `404 not_found` for the whole request, before anything
@@ -605,7 +655,8 @@ caller went away) releases only its own share; the job is withdrawn, with the
 that a worker has begun is never withdrawn. A request that is killed releases nothing, and
 its job ends at its own deadline, as before. So a hundred requests for one version cost the
 jobs of one, and every one of them counts the same outcome. An account has at most
-**2,000** queued and running upgrade and repair jobs; a sandbox that has no room for its
+**2,000** queued and running upgrade and repair jobs, where a job counts for the wallet of
+its sandbox, also when it applies the environment of the member who created it; a sandbox that has no room for its
 job is `failed` with the reason `unavailable` and its event, and repeating the request does
 the rest. A job for an older target is not cancelled by a newer one: it ends as already
 done (the sandbox is not older than it).
@@ -627,8 +678,9 @@ The operations are in `api/bbraft-v1.yaml` (tag *Environments*) and in the
 [operation table](api.md#operation-matrix); how they differ from the v1 API is in
 [Environments, secrets and repositories](api.md#environments-secrets-and-repositories).
 All of them take the account's bearer key and work on the account's own
-environments; an environment, repository, variable or file of another account is
-`404`, exactly the answer for one that does not exist.
+environments, or on an [organization's](#environments-of-an-organization); an
+environment, repository, variable or file of another account is `404`, exactly
+the answer for one that does not exist.
 
 | Operation | What it does |
 |---|---|
@@ -665,9 +717,9 @@ nothing, and neither does one with a name that is taken.
   by every answer (with `safeForThirdParties`, the sandbox gets placeholders of the
   [AI credentials proxy](ai-credentials.md#proxy-mode) instead of nothing); `true`
   is `400 ai_proxy_off` only while the server's proxy mode is off (no
-  `-aiproxy.guest-url` or no placeholder key file). `access` is refused as long as
-  there are no organizations; see
-  [api.md](api.md#environments-secrets-and-repositories).
+  `-aiproxy.guest-url` or no placeholder key file). `access` changes who in an
+  [organization](#environments-of-an-organization) may use the environment; on
+  your own environment it is `400 invalid_access`.
 - An unknown member, a `null` and a value of the wrong type are `400
   invalid_json`; a limit of [Limits](#limits) is `400 invalid_environment` whose
   message names the field (`secretFiles[1].path`) and the rule, and for a variable

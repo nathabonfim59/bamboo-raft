@@ -313,14 +313,17 @@ func (m *Manager) failedSuspend(v *vm, c *stopClaim, grace time.Duration, proc V
 	if procDone(proc) {
 		guest = nil // nothing to thaw or drain: the plain stop finds QEMU gone
 	} else {
+		var w *contWatch // nil for a VM that may still be paused
 		if q := m.memoryQMPOf(proc); q != nil {
 			ctx, cancel := context.WithTimeout(m.ctx, saveQMPTimeout)
 			if err := q.Execute(ctx, "cont", nil, nil); err != nil {
 				m.log.Warn("node: suspend: cont after a failed save", "sandbox", v.id, "error", err)
+			} else {
+				w = m.watchCont(v)
 			}
 			cancel()
 		}
-		m.thaw(v, guest, token)
+		_ = w.call("Thaw", func() error { return m.thaw(v, guest, token) }) // logged
 	}
 	for _, j := range suspended {
 		if err := j.Resume(); err != nil {
@@ -359,22 +362,24 @@ func (m *Manager) prepareSuspend(v *vm, guest guestv1.GuestClient) (token string
 		refused = m.memoryFault(v.id, MemoryStepPrepare)
 	}
 	if refused != "" {
-		m.thaw(v, guest, token)
+		_ = m.thaw(v, guest, token) // logged
 		return "", 0, refused
 	}
 	return token, res.GetLeaseRemainingMs(), ""
 }
 
-// thaw ends the guest's preparation; a failure is logged (the lease ends it).
-func (m *Manager) thaw(v *vm, guest guestv1.GuestClient, token string) {
+// thaw ends the guest's preparation; a failure is logged too (the lease ends it).
+func (m *Manager) thaw(v *vm, guest guestv1.GuestClient, token string) error {
 	if guest == nil || token == "" {
-		return
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(m.ctx, suspendThawTimeout)
 	defer cancel()
-	if _, err := guest.Thaw(ctx, &guestv1.ThawRequest{LeaseToken: token}); err != nil {
+	_, err := guest.Thaw(ctx, &guestv1.ThawRequest{LeaseToken: token})
+	if err != nil {
 		m.log.Warn("node: suspend: thaw", "sandbox", v.id, "error", err)
 	}
+	return err
 }
 
 // suspendCommands ends the VM's Execs LOST and drains its captured detached

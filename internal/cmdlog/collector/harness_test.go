@@ -151,6 +151,13 @@ type process struct {
 	listErr      error
 	event        func(ev *nodev1.OutputEvent) // may change it
 
+	// lostPut runs in PutIfAbsent once the object is written, after afterPut;
+	// its error is what the caller gets: a commit whose answer was lost.
+	lostPut       func(key string) error
+	beforeLookup  func(sandbox string) error // in OutputCommand, before the store
+	beforeUnspool func() error               // in UnspoolSegment, before the store
+	onSpooled     func()                     // in SpooledAfter: the mover reads the spool
+
 	puts, lookups atomic.Int64
 }
 
@@ -256,7 +263,19 @@ func (s *procStore) OutputCommand(ctx context.Context, sandbox, command string) 
 		return db.OutputCommandState{}, errDead
 	}
 	s.p.lookups.Add(1)
+	if f := s.p.beforeLookup; f != nil {
+		if err := f(sandbox); err != nil {
+			return db.OutputCommandState{}, err
+		}
+	}
 	return s.Store.OutputCommand(ctx, sandbox, command)
+}
+
+func (s *procStore) SpooledAfter(ctx context.Context, after *db.SpoolCursor, limit int) ([]db.OutputSegment, error) {
+	if f := s.p.onSpooled; f != nil {
+		f()
+	}
+	return s.Store.SpooledAfter(ctx, after, limit)
 }
 
 func (s *procStore) AppendSegment(ctx context.Context, a db.AppendSegmentParams) (int64, error) {
@@ -288,6 +307,11 @@ func (s *procStore) UnspoolSegment(ctx context.Context, command string, stream d
 	if s.p.dead.Load() {
 		return false, errDead
 	}
+	if f := s.p.beforeUnspool; f != nil {
+		if err := f(); err != nil {
+			return false, err
+		}
+	}
 	return s.Store.UnspoolSegment(ctx, command, stream, start, key)
 }
 
@@ -309,6 +333,9 @@ func (o *procObjects) PutIfAbsent(ctx context.Context, key string, r io.Reader, 
 	err := o.Store.PutIfAbsent(ctx, key, r, size)
 	if f := o.p.afterPut; f != nil && err == nil {
 		f(key)
+	}
+	if f := o.p.lostPut; f != nil && err == nil {
+		return f(key)
 	}
 	return err
 }
@@ -549,10 +576,17 @@ func (e *env) holds(sandbox, command string) bool {
 // objects lists the stored keys.
 func (e *env) objects() []string {
 	e.t.Helper()
+	return e.under("")
+}
+
+// under lists the stored keys under prefix. Hooks may call it.
+func (e *env) under(prefix string) []string {
+	e.t.Helper()
 	var keys []string
-	for info, err := range e.mem.List(e.t.Context(), "") {
+	for info, err := range e.mem.List(context.Background(), prefix) {
 		if err != nil {
-			e.t.Fatal(err)
+			e.t.Error(err)
+			break
 		}
 		keys = append(keys, info.Key)
 	}

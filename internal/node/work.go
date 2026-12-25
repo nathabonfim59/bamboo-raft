@@ -48,6 +48,8 @@ import (
 //     proves its QEMU gone before anything is removed. Exec and PutFile can
 //     also wait for their caller for ever, like a captured Exec;
 //   - followers and the other writers of journals: a dropped journal refuses;
+//   - the console's writer ends with its QEMU, and the delete waits for it
+//     before the directory goes (vm.joinConsole);
 //   - the exit watcher takes the VM operation gate and then finds the record
 //     gone; hydration and its persister are joined by closeLazy;
 //   - calls that only read, OpenPort, GuestCalls and the health probe keep

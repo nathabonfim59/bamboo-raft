@@ -17,11 +17,11 @@ import (
 
 func TestSmallV1RoutesHaveRules(t *testing.T) {
 	want := map[string]authz.Rule{
-		"GET " + api.PathNamedSnapshots:       {Action: authz.SnapshotRead, Level: authz.Account},
-		"POST " + api.PathNamedSnapshots:      {Action: authz.SnapshotWrite, Level: authz.SandboxOwner},
-		"GET " + api.PathNamedSnapshot:        {Action: authz.SnapshotRead, Level: authz.Account},
-		"DELETE " + api.PathNamedSnapshot:     {Action: authz.SnapshotWrite, Level: authz.Account},
-		"GET " + api.PathCallerAddress:        {Action: authz.AccountRead, Level: authz.Account},
+		"GET " + api.PathNamedSnapshots:       {Action: authz.SnapshotRead, Level: authz.Account, OrgKey: true},
+		"POST " + api.PathNamedSnapshots:      {Action: authz.SnapshotWrite, Level: authz.SandboxOwner, SandboxID: authz.SandboxIDBody},
+		"GET " + api.PathNamedSnapshot:        {Action: authz.SnapshotRead, Level: authz.Account, OrgKey: true},
+		"DELETE " + api.PathNamedSnapshot:     {Action: authz.SnapshotWrite, Level: authz.Account, OrgKey: true},
+		"GET " + api.PathCallerAddress:        {Action: authz.AccountRead, Level: authz.Account, OrgKey: true},
 		"GET " + api.PathSandboxHostedPorts:   {Action: authz.Host, Level: authz.SandboxUse},
 		"DELETE " + api.PathSandboxHostedPort: {Action: authz.Host, Level: authz.SandboxUse},
 	}

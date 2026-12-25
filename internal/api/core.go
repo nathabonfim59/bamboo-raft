@@ -41,6 +41,14 @@ type CoreStore interface {
 // CoreStoreContract keeps the database facade inside the accepted contract.
 var _ CoreStore = (*db.Store)(nil)
 
+// PersonReader reads the personal account behind a request, for GET /me. A
+// core store that implements it adds the account's name to the answer; one
+// that does not leaves it out.
+type PersonReader interface {
+	// Person returns the personal account id.
+	Person(ctx context.Context, id uuid.UUID) (db.Person, error)
+}
+
 // AdmissionRequest is the API-owned create admission contract. It carries
 // everything placement needs and nothing about a specific node or image:
 // admission chooses the node and the base image itself. MachineType and
@@ -52,7 +60,11 @@ var _ CoreStore = (*db.Store)(nil)
 // after that sandbox was soft-deleted. On a replay they return the stored
 // sandbox with Replayed set.
 type AdmissionRequest struct {
-	Owner       uuid.UUID
+	Owner uuid.UUID
+	// CreatedBy is the authenticated person; Owner is the wallet. Visibility is
+	// empty for a personal sandbox and private or shared for an org sandbox.
+	CreatedBy   uuid.UUID
+	Visibility  db.SandboxVisibility
 	SandboxID   string
 	MachineType string
 	Resources   db.Resources
@@ -166,12 +178,19 @@ type CoreOptions struct {
 	// when it implements [StopReader]; a store without it omits the stop
 	// member.
 	Stops StopReader
+	// People reads the account's name for GET /me. Nil falls back to the store
+	// when it implements [PersonReader]; without one /me omits login and
+	// displayName.
+	People PersonReader
 	// Clients dials the node that owns a sandbox. GET uses it only to read
 	// live hydration progress; nil leaves hydration null.
 	Clients NodeClientFactory
 	// Hosting serves a create's hostedPorts. Nil, or one without an edge
 	// domain, refuses them with 409 hosting_disabled.
 	Hosting *Hosting
+	// SecondsPerDollar is the price of machine time: the billable seconds one
+	// dollar buys. Zero is no price, and every dollar amount is 0.
+	SecondsPerDollar int64
 }
 
 // coreHandlers serves the core v1 routes. It deliberately keeps
@@ -185,8 +204,11 @@ type coreHandlers struct {
 	now           func() time.Time
 	capacityRetry int
 	stops         StopReader
+	people        PersonReader
 	clients       NodeClientFactory
 	hosting       *Hosting
+	// secondsPerDollar is CoreOptions.SecondsPerDollar.
+	secondsPerDollar int64
 }
 
 // NewCoreHandlers returns the handlers of GET /me, the sandbox CRUD subset and
@@ -198,6 +220,9 @@ func NewCoreHandlers(options CoreOptions) (Handlers, error) {
 	}
 	if options.Admission == nil {
 		return Handlers{}, errors.New("api: core handlers need an admission implementation")
+	}
+	if options.SecondsPerDollar < 0 {
+		return Handlers{}, errors.New("api: core handlers need a price that is not negative")
 	}
 	logger := options.Logger
 	if logger == nil {
@@ -215,6 +240,10 @@ func NewCoreHandlers(options CoreOptions) (Handlers, error) {
 	if stops == nil {
 		stops, _ = options.Store.(StopReader)
 	}
+	people := options.People
+	if people == nil {
+		people, _ = options.Store.(PersonReader)
+	}
 	handler := &coreHandlers{
 		store:         options.Store,
 		admission:     options.Admission,
@@ -223,17 +252,24 @@ func NewCoreHandlers(options CoreOptions) (Handlers, error) {
 		now:           now,
 		capacityRetry: capacityRetry,
 		stops:         stops,
+		people:        people,
 		clients:       options.Clients,
 		hosting:       options.Hosting,
+
+		secondsPerDollar: options.SecondsPerDollar,
 	}
-	return Handlers{
+	out := Handlers{
 		Me:                   handler.me,
 		ListSandboxes:        handler.listSandboxes,
 		CreateSandbox:        handler.createSandbox,
 		GetSandbox:           handler.getSandbox,
 		DeleteSandbox:        handler.deleteSandbox,
 		GetDeletionOperation: handler.getDeletionOperation,
-	}, nil
+	}
+	if _, ok := options.Store.(UsageReader); ok {
+		out.GetSandboxUsage = handler.sandboxUsage
+	}
+	return out, nil
 }
 
 // coreOwner reads the account UUID the server authenticated into the request

@@ -162,11 +162,14 @@ line, prints the version and exits (so do `bbraft-server` and
 | `-node.chunk-cache-bytes` | `BBRAFT_NODE_CHUNK_CACHE_BYTES` | `8589934592` (8 GiB) | Local chunk cache cap in bytes under `<data>/chunks` when an object store is configured; `0` disables disk caching. Must fit in `int64`. Below 1 GiB, every restore is eager (see [Lazy restore](#lazy-restore-and-hydration)). |
 | `-node.output-journal-max` | `BBRAFT_NODE_OUTPUT_JOURNAL_MAX` | `4294967296` (4 GiB) | Disk space under `<data>/output` for command output the server has not collected and acknowledged yet, in total over all sandboxes. At least 512 KiB. Leave room for it beside the chunk cache (`-node.chunk-cache-bytes`) and the VM disks: the journals are not part of the cache cap. Each journal also costs a fixed 16 KiB, bounded apart at a quarter of this value on top of it. |
 | `-node.output-journal-max-per-sandbox` | `BBRAFT_NODE_OUTPUT_JOURNAL_MAX_PER_SANDBOX` | `0` (a quarter of `-node.output-journal-max`) | One sandbox's share of that space, counted the same way, so that one sandbox cannot use it all. At least 128 KiB and not above `-node.output-journal-max`. |
+| `-node.console-log-max` | `BBRAFT_NODE_CONSOLE_LOG_MAX` | `2097152` (2 MiB) | Disk space in bytes of each VM's serial console log, `65536` (64 KiB) to `1073741824` (1 GiB). The oldest output goes first. See [The serial console](#the-serial-console). |
 | `-node.memory-snapshots-max` | `BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX` | `0` (off) | The disk space in **bytes** the memory snapshot files of suspended sandboxes may hold in all, under `<data>/vms`. `0` turns memory snapshots off: `Info` reports `memory_snapshots: false` and `SuspendVM` and `DropMemory` answer `UNIMPLEMENTED`. See [Memory snapshots](#memory-snapshots) for what counts against it. |
 | `-node.lazy-fetch-parallel` | `BBRAFT_NODE_LAZY_FETCH_PARALLEL` | `8` | Background chunk fetches one lazy restore runs at once, `1` to `64`. |
 | `-node.lazy-fetch-timeout` | `BBRAFT_NODE_LAZY_FETCH_TIMEOUT` | `2m` | How long a lazy restore retries a chunk the VM is waiting for before the VM fails, `10s` to `1h`. |
 | `-node.read-order-window` | `BBRAFT_NODE_READ_ORDER_WINDOW` | `30s` | How long a lazy restore records the guest's first reads before the background copy into the disk starts, `0` to `10m`; `0` records nothing and starts it at once. |
 | `-node.lazy-reconnect-seconds` | `BBRAFT_NODE_LAZY_RECONNECT_SECONDS` | `60` | How long QEMU keeps reconnecting a lost lazy restore export, for example across a node restart, `1` to `3600`. |
+| `-node.inspectors-max` | `BBRAFT_NODE_INSPECTORS_MAX` | `4` | [Snapshot inspectors](#snapshot-inspector) open at once, `0` to `64`; `0` turns them off. Each takes 1 vCPU and 512 MiB of the node's capacity while it is open. |
+| `-node.vsock-kick-fix` | `BBRAFT_NODE_VSOCK_KICK_FIX` | `auto` | What the node says of its host kernel's `vhost_vsock`: `auto` reads it from the kernel release, `present` or `absent` is your word, for a distribution kernel you know. Only reported: see [A guest that falls silent after a pause](#a-guest-that-falls-silent-after-a-pause). Any other value stops the node at start. |
 | `-node.self-fence-seconds` | `BBRAFT_NODE_SELF_FENCE_SECONDS` | `0` (off) | Stop every running VM after this many seconds without hearing from the server: `0`, or `30` to `3600` (see [Self-fence](#self-fence)). |
 | `-s3.endpoint` | `BBRAFT_S3_ENDPOINT` | empty | S3 endpoint URL such as `http://127.0.0.1:3900`; empty uses AWS S3. |
 | `-s3.region` | `BBRAFT_S3_REGION` | empty | Bucket region: the service's configured region, `auto` on R2, or the AWS region. |
@@ -563,9 +566,14 @@ durable record is the restart identity for a running VM.
     lazy.sock                  # lazy restore export in dev/test user mode (only until hydrated)
     fleece.qcow2               # temporary fleece image (only during a live snapshot)
     control/qmp.sock           # QEMU control socket, /control/qmp.sock in the jail
+    control/tty.sock           # guest serial console, /control/tty.sock in the jail
+    qmp.sock, tty.sock         # the same two in dev/test user mode
     control/nbd.sock           # QEMU NBD socket in jailed mode (/control/nbd.sock; only during an NBD session)
     nbd.sock                   # QEMU NBD socket in dev/test user mode (only during an NBD session)
-    serial.log                 # guest serial console, /serial.log in the jail
+    console.log, console.log.1 # bounded console log, written by the node (serial.log in dev/test user mode)
+  inspector/                   # snapshot inspectors' scratch, mode 0700; empty when none is open
+    <attempt>.control/         # sockets of one inspector: qmp.sock, tty.sock (its serial console), lazy.sock
+    <attempt>.serial           # its serial console's first 256 KiB, written by the node
   phase2/
     fleece-<size>.qcow2        # standalone empty qcow2 fleece templates, one per virtual size in bytes
     recent-manifests.json      # manifests this node restored or wrote recently, mode 0600
@@ -577,13 +585,15 @@ durable record is the restart identity for a running VM.
   <image-id>/                  # id: [a-z0-9][a-z0-9._-]{0,63}
     kernel                     # direct-boot kernel
     initrd                     # matching initramfs
+    inspector.cpio.zst         # the snapshot inspector's initramfs (images from v7 on)
     root.qcow2                 # immutable standalone base disk
     packages.json              # installed package record
     manifest.json              # schemaVersion/id/root/artifacts{sha256,size}
 ```
 
 Every image version directory is verified against its manifest before use:
-the entry set is exactly the files above, `root.qcow2` must be a standalone
+the entry set is exactly the files above (`inspector.cpio.zst` if and only if
+the manifest names it), `root.qcow2` must be a standalone
 qcow2 of the manifest's virtual size, and every artifact's sha256 and size
 must match. The manifest names fixed filenames, never host paths, and image
 ids never become unchecked path components. `-node.default-image` must name
@@ -622,6 +632,58 @@ leftover under `removing/`, which no start reads and the sandbox's erase
 removes. A half-removed `vms/<id>` without its `vm.json` (which a start would
 take for a corrupt VM, and with a jail reservation refuse to start over) no
 longer occurs.
+
+### The serial console
+
+Everything the guest prints on `/dev/ttyS0` (the kernel's messages, and
+whatever root in the guest writes there) goes to a log in the VM's directory,
+for the operator. No API returns it.
+
+QEMU doesn't write that log. Its console is a unix socket (`tty.sock`), and the
+node reads it and writes the log. The node checks with `SO_PEERCRED` that the
+socket belongs to the VM's own QEMU, by pid and uid, before it reads a byte.
+The log is two files of at most half of `-node.console-log-max` each:
+`console.log`, and `console.log.1` with what came before.
+
+The guest doesn't wait for the node's disk. When the node can't write fast
+enough, or can't write at all, output is dropped. The node logs `console output
+dropped` with the VM's id and the number of bytes, at most once a minute for
+each VM and once more when its QEMU ends. It never logs the output itself.
+While the node is down or restarting nobody reads the socket: QEMU drops the
+output and the guest goes on. The next node process attaches again.
+
+**A node that is alive but doesn't run makes the console wait.** When the node
+process is stopped (`SIGSTOP`, a debugger) or gets no CPU time at all, the
+socket stays connected and fills up. From then on, whatever writes to
+`/dev/ttyS0` in the guest waits until the node runs again or ends. The guest's
+CPUs, commands and disk go on, but its kernel prints its own messages slowly
+in that time, because it waits a moment for the console at every character.
+
+**A memory resume makes the console wait, on purpose.** The rule: during a memory
+resume, from the `cont` until `Resumed` answers and at most 30 s, the node may
+let the guest's console wait. `Resumed` thaws the user's processes as its last
+step. One of them that floods the console could otherwise keep the guest agent
+from answering in time, and the VM would lose its RAM. Nothing written in that
+time is lost: the node reads it as soon as the guest has answered.
+
+**A guest that floods its console can stall one of its own CPUs.** Every byte
+costs the VM an exit to QEMU, and the guest's kernel sends the bytes in the
+serial port's interrupt. When a program on another of its CPUs writes to
+`/dev/ttyS0` without a pause, that interrupt hardly ends: commands in the guest
+can hang, its kernel reports a `soft lockup`, and freezing its filesystem (which
+a snapshot needs) can take as long as the writer runs. The snapshot then fails
+and the VM stays `READY`, up to a bound (see [Snapshots](#snapshots)). The stall
+ends when the writer stops. Other VMs are not affected, and a node restart takes
+the VM over as usual.
+
+A VM starts only with its console attached: when the node can't attach within
+10 seconds, the start fails. Taking over a running VM after a node restart
+never fails for that. The node logs it and tries again.
+
+A VM that an older node launched has a QEMU that writes the log itself, without
+a bound, until its next start. The node cuts that log when it starts and then
+every 5 seconds, so it can pass the bound by what the guest writes in 5
+seconds. Logs of stopped and failed VMs are cut when the node starts.
 
 ## Lifecycle
 
@@ -718,7 +780,12 @@ registry when the machine reboots.
   it, after proving again that no process uses it; nothing else reads it.
 - Before an adopted VM becomes READY, the node resumes paused execution
   and discovers and thaws any surviving guest freeze lease. Ping alone does
-  not prove that the filesystem is writable. Failed recovery leaves a FAILED
+  not prove that the filesystem is writable. The node asks with a thaw that
+  names no lease and doesn't freeze a guest that isn't frozen. A freeze that
+  the old node had begun is found too: the guest answers only after it. The
+  node knows only its own freezes: when root in the guest froze the filesystem
+  itself (`fsfreeze`), the VM becomes READY and stays frozen until root thaws
+  it. Failed recovery leaves a FAILED
   record; process ownership and cleanup must be resolved before its resources
   can be reused.
 - An adopted VM that is still hydrating gets its export served again before
@@ -765,10 +832,28 @@ The node freezes the guest with a bounded lease, stops QEMU, copies and
 validates the stopped disk, resumes QEMU and thaws the guest before publishing
 the snapshot. It uses the guest's remaining lease to bound the copy and
 publication; retries never extend that deadline. Cancellation triggers
-independent, bounded resume and thaw cleanup. If cleanup cannot prove that
-the VM is running with an unfrozen filesystem, the VM becomes FAILED and
+independent, bounded resume and thaw cleanup. If the guest answers the cleanup
+with an error, or the VM's CPUs can't be resumed, the VM becomes FAILED and
 unavailable to Exec. Its process, disk and reservations remain protected
 until cleanup proves that they can be released.
+
+**A guest that is slow to freeze fails only the snapshot.** The first freeze
+ends with its lease (2 minutes for `SaveSnapshot`, 5 seconds for a live
+`SnapshotVM`). When the guest then doesn't answer the cleanup within 30
+seconds, the VM stays `READY` and the node goes on asking whether the guest is
+thawed. A freeze that began can't be called back: it takes effect when it is
+done, and the node then finds and thaws it. Programs that write to the guest's
+disk can wait until then.
+
+- The node logs one WARN when it starts to wait (`node: a snapshot failed while
+  its guest froze; waiting for the guest to thaw`) and one INFO when the guest
+  is thawed (`node: the guest is thawed after a failed snapshot`).
+- After about 10 minutes without a proof the VM becomes `FAILED`.
+- Until the proof, `SaveSnapshot` and `SnapshotVM` answer `UNAVAILABLE`. A
+  `SnapshotVM` with `freeze=false` works.
+- `StopVM`, `ResetVM` and `DeleteVM` don't wait for the guest.
+- A node restart ends the wait. The next node asks the guest again when it takes
+  the VM over, for at most 30 seconds.
 
 A `SaveSnapshot` or `SnapshotVM` that fails after its work began logs one
 WARN, `node: snapshot failed`, with `rpc`, `sandbox`, `snapshot` (the
@@ -790,6 +875,64 @@ private qcow2 disk and the guest root filesystem; shrinking is rejected.
 Deleting the source VM or the saved snapshot cannot break an existing child.
 Saves and VM deletion also serialize, so deletion waits for snapshot cleanup
 and still fences earlier creates.
+
+### A guest that falls silent after a pause
+
+A pause can cost a guest its connection to the node. The guest tells the host's
+`vhost_vsock` once that it has sent something. If QEMU pauses the VM at that
+moment, a host kernel before Linux 7.4 loses the message, and doesn't look for
+the guest's packets when the VM continues. The guest runs, but nothing it
+answers arrives.
+
+**The lasting fix is the host's kernel:** Linux 7.4 or newer, or a `vhost_vsock`
+with commit `bb52825eddec` ("vhost/vsock: re-scan TX virtqueue on device
+start"). Without it the node works around the bug:
+
+- When a guest doesn't answer its first call within half a second after its VM
+  continued, the node connects to vsock port 10790 of the guest, at most 128
+  times. Nothing listens there. The guest refuses each connection, and once its
+  queue is full of refusals it tells the host again. The node then closes all
+  these connections. The call that waited gets its answer, and the snapshot
+  succeeds.
+- It does this after the pause of a `SaveSnapshot`, after a suspend to memory
+  that failed, after a resume from memory, and when a restarted node takes a
+  running VM over. A live `SnapshotVM` doesn't pause the VM.
+- It does this at most once for each pause and three times an hour for each VM.
+  After that the snapshot fails as described above.
+
+| WARN line | meaning |
+|---|---|
+| `node: the guest fell silent after its VM continued; filled its vsock ring` | The node did this. `healed` says whether the guest answered after it, `call` which call waited. `vm_fills` and `node_fills` count since the node started. |
+| `node: the guest fell silent after its VM continued; its vsock ring is not filled again` | The VM had its three in the last hour. |
+
+If you see either line, update the host's kernel.
+
+**What the node reports.** `Info` carries four fields, and the server logs them
+when a node connects:
+
+| `Info` field | meaning |
+|---|---|
+| `host_kernel` | the host's `uname -r`, for example `7.0.0-1021-aws` |
+| `vsock_kick_fix` | `present`: Linux 7.4 or newer. `absent`: a mainline kernel before 7.4. `unknown`: a distribution kernel before 7.4, which may carry `bb52825eddec` as a backport, or a release the node cannot read. `-node.vsock-kick-fix=present` or `absent` overrides what the release says. |
+| `ring_fills` | the fills above since the node process started, for all its VMs |
+| `ring_fills_capped` | the times a silent guest was **not** filled because its VM had had its three of the hour |
+
+The counters never go down while the node runs; a restart starts them at 0. A
+node from before these fields reports no kernel, and the server shows it as
+`unknown`. Nothing depends on them: **a host that is `absent` or `unknown` is
+covered by the ring fill**, which is why those two only get a WARN, not a
+refusal. The WARN is there so you plan the kernel update.
+
+The server (`bbraft-server`, role `nodehub`) writes one line for each connection
+of a node, with `node`, `host_kernel`, `vsock_kick_fix`, `ring_fills` and
+`ring_fills_capped`:
+
+| Server log line | level | meaning |
+|---|---|---|
+| `node: host kernel` | INFO | The first `Info` after a node connected. |
+| `node: host kernel may lack the vsock kick fix; the ring fill covers it; the lasting fix is a host kernel with bb52825eddec` | WARN | The same node, when `vsock_kick_fix` is `absent` or `unknown`. |
+| `node: vsock ring fills grew` | INFO | A later `Info` of the same connection had a higher counter. It carries both counters and `ring_fills_delta` and `ring_fills_capped_delta`. The server reads `Info` every 30 seconds, so a line says that fills happened in that time; nothing is logged while the counters stand still. |
+| `node: vsock ring fill counters went down within one connection; counting again from here` | WARN | A counter went down. It should not happen; the next growth is measured from the new value. |
 
 ## Snapshots in the object store (Phase 2)
 
@@ -823,8 +966,8 @@ backed by `rootdisk`), marks `snapshotInProgress`, and (unless
 `bbraft-cut`, merges `bbraft-dirty` into `bbraft-cut`, clears
 `bbraft-dirty`, and starts a copy-before-write `blockdev-backup`
 (`sync=none`) job into the fleece node. After proving the same freeze lease
-held through the transaction and thawing the guest (an unproven thaw marks
-the VM `FAILED`, as in Phase 1), QEMU exports the fleece node read-only over
+held through the transaction and thawing the guest (for an unproven thaw see
+[Snapshots](#snapshots)), QEMU exports the fleece node read-only over
 NBD with `bbraft-cut` and `allocation-depth`. Four parallel workers read
 dirty (or allocated) chunks, upload missing chunks with `PutIfAbsent`, and
 write the manifest last. On success the node tears down the export, NBD
@@ -984,6 +1127,12 @@ roll back the node:
    archive them, and wait until `ListVMs` shows no `READY` VM. Stopped VMs
    keep version 1 records, which an older node reads and boots.
 2. Stop the node, install the older build and start it.
+
+The same rule covers the serial console. An older node takes a running QEMU
+whose console is a socket for a foreign process, and it preserves a jail's
+control directory that still holds a `tty.sock` instead of releasing it. After
+a clean stop there is none. An older node doesn't know `console.log.1`, which
+goes with the VM's directory, and it has no bound on the console log.
 
 An older node that rewrites a stopped VM's record drops its memory snapshot's
 record, its disk epoch and its machine. This build copes with that on its
@@ -1235,7 +1384,8 @@ Each QEMU and each `qemu-img` attempt:
 - reaches its disks only through descriptors: every disk graph names
   `/proc/self/fd/N`, the trusted base read-only and the overlay writable,
   and a qcow2's stored backing name is never opened. The QMP socket is
-  `/control/qmp.sock` and the console `/serial.log`, both node-pinned.
+  `/control/qmp.sock` and the console `/control/tty.sock`, in a directory the
+  node pinned. The console log belongs to the node: the VM's uid can't open it.
 
 The node is the only waiter of every jailed process. Its durable jail
 records under `<data>/jailer` hold each attempt's uid, cgroup, boot id,
@@ -1296,6 +1446,94 @@ Its argv and descriptors are strictly narrower than a normal VM launch:
   continues, adopts or boots it. After cleanup, a stopped VM returns to
   `STOPPED` and a creating VM becomes `FAILED` with its disk kept; an
   unsettled maintenance QEMU leaves the VM unresolved (`FAILED`).
+
+## Snapshot inspector
+
+An inspector is a small VM that reads one snapshot, so that its files can be
+listed and read without a sandbox and without the host ever parsing a disk a sandbox
+wrote. `OpenInspector` boots it from a manifest, `InspectTree` lists what the
+snapshot changed against its image, `InspectRead` reads one file (or a range of
+it) or a directory as a tar archive, `CloseInspector` ends it. It is not a
+sandbox: `ListVMs` does not show it and a restarted node does not adopt it.
+
+`Info` reports `inspector` when the node can run one; otherwise all four calls
+answer `UNIMPLEMENTED`. An inspector needs what a [lazy restore](#lazy-restore-and-hydration) needs, the
+jailed launch and an image with `inspector.cpio.zst`. The manifest's own image
+must be on the node, because the snapshot is compared with it. If that image
+is from before v7, the kernel and the initramfs come from the default image,
+or else from the first image that has them; the disk compared with stays the
+manifest's.
+
+### What it can reach
+
+- **Two disks, both read-only twice.** The image's `root.qcow2` and the
+  snapshot's disk over the chunk store are read-only in QEMU, and the guest
+  mounts them read-only without replaying the journal. It refuses a disk
+  that QEMU left writable. Nothing is copied: the node fetches the chunks
+  the guest reads, through the chunk cache.
+- **No network.** It has no network device; the node reaches its agent over
+  vsock, and the guest sees only `lo`.
+- **The jail of a VM.** Its own uid, cgroup, namespaces and chroot, a fixed
+  command line that the jailer builds itself, 1 vCPU and 512 MiB. The VM and
+  maintenance launches refuse an inspector's command line.
+- **A bounded log.** The node reads the serial console from a socket, as it
+  does [a sandbox's](#the-serial-console), and writes it to
+  `inspector/<attempt>.serial`. That log keeps the first 256 KiB; the node ends
+  an inspector that writes more. `-node.console-log-max` does not apply to it.
+  QEMU itself has no file to write to, and could not write one past 1 MiB
+  (`RLIMIT_FSIZE`; core dumps are off). The guest silences the kernel before it
+  mounts a disk, because file system errors can name files, and writes nothing
+  itself but one line for a fatal error.
+
+`InspectRead` serves only what the snapshot changed: a file of the image is
+refused, and a directory's archive leaves the image's files out and counts them.
+It follows no symlink, neither at the path nor on the way to it. An image whose
+inspector predates it answers `UNIMPLEMENTED`.
+
+The node checks everything the guest answers: paths, their order, sizes, kinds,
+link targets and the totals. The first answer that breaks a rule ends the call
+with `INTERNAL` and is not passed on. The guest's own error texts are not
+passed on either.
+
+### Time, room and restarts
+
+An inspector ends when it was idle for the time its caller asked for (5 minutes
+by default, at most 30), and in any case 30 minutes after it was ready. It also
+ends when its QEMU dies, when its serial log is full or when a chunk cannot be
+fetched within `-node.lazy-fetch-timeout`: a failed read is never handed to the
+guest, which could take it for a damaged disk and report files as missing. Calls
+in flight then get `UNAVAILABLE`.
+
+At most `-node.inspectors-max` are open at once, and each takes its vCPU and
+memory from the node's capacity; beyond either, `OpenInspector` answers
+`RESOURCE_EXHAUSTED`. Both come back only once the process is proven dead
+and its jail is gone. If that fails, the capacity stays held, `CloseInspector`
+answers `INTERNAL` and the node keeps trying.
+
+A stopping node ends its inspectors. After a crash, the next start removes what
+is left of them before it takes over any VM. If it cannot prove one gone, it
+refuses to start with
+`retained inspector jail reservation <id> attempt <attempt> could not be released`,
+as it does for a VM's jail without a record.
+A foreign entry in `inspector/` also stops the start, and is left alone.
+
+### Operator notes for inspectors
+
+- **An erase does not reach an open inspector.** `EraseSandbox` and
+  `DropChunks` remove data from the store and the chunk cache, but an open
+  inspector of that sandbox's snapshot keeps what it has read in its memory
+  until it ends, 30 minutes at most. The server has to close the inspectors
+  of a snapshot before it erases it.
+- **Update order.** A node from before image v7 skips an image with
+  `inspector.cpio.zst`; upgrade the node first (see
+  [Inspector initramfs](guest-image.md#inspector-initramfs)).
+- **Rolling back after a crash.** An older node does not know the jail record of
+  an inspector and refuses to start over one. Records are left only by a node
+  that did not stop cleanly: start this build once and stop it with
+  `systemctl stop`, then install the older one.
+
+`TestKVMJailInspector` covers this in the jailed production unit: the
+`inspector` stage of `internal/node/phase5-kvm-round.sh`.
 
 ## Upgrading from Phase 0.5
 
@@ -1559,6 +1797,110 @@ guest call ends with the session, and it opens the ingress only after
 checking, under the lock, that its session is still the VM's live one: a late
 open can never reach the next boot. The barrier waits for at most one ruleset,
 never for the guest and never for the operation gate a snapshot holds.
+
+### Logins before a sandbox is shared
+
+A sandbox can hold logins of the account that created it. A node whose `Info`
+reports `logins` has two calls for that; the guest agent does the work.
+
+**`RemoveSSHKeys`** takes keys out of `~/.ssh/authorized_keys` by fingerprint. A
+line that can't be read as a key stays. A `~/.ssh` or `authorized_keys` that is a
+symlink is `INVALID_ARGUMENT` and nothing changes. After any error of this call
+take the key as still there. SSH sessions that are already open go on.
+
+**`ApplyEnvironment` with `wipe_creator_logins`** removes the logins listed in
+`node.proto`, and the variables the node keeps from `CreateVM` and `StartVM`,
+before it opens the ingress. If something on the list can't be removed or
+rewritten, the call fails and the ingress stays held. A guest agent from before
+v7 does not know the wipe; the call is then `UNIMPLEMENTED` although the revision
+is in force. **Stop such a VM and do not repeat the call:** the same revision
+again is answered with its first result, without a wipe, and opens the ingress.
+
+**Deploy the node and image v7 together.** The node can tell that a guest agent
+wiped, but not which list of files that agent knows.
+
+The list has the login files of AI and dev tools in their default places. OpenCode
+keeps its logins in the database that also holds its sessions, so
+`~/.local/share/opencode/opencode.db` goes whole and the sessions with it.
+
+The git configuration of repositories loses its logins too:
+
+- **Always:** of every repository directly under `/home/user`, bare ones
+  included, with its worktrees and submodules. Every repository of an environment
+  is one of these. A symlink directly under `/home/user` is not followed.
+- **Best effort:** of repositories deeper than that. The agent looks for them
+  nearest first, for at most 100,000 directory entries, 5 seconds and 16 levels,
+  without following symlinks or entering other mounts. A bound that is hit does
+  not fail the call; one line of the guest agent's log names it, without a path
+  (`not every deeper directory was searched for repositories`). A configuration
+  that is found and can't be rewritten does fail it.
+
+**Not covered**, so a login there stays: files that a git configuration names
+with `include.path`, proxy URLs with a login, HTTP headers other than
+`Authorization`, other hard links to a rewritten file, `.gitmodules`, tool logins
+that a variable such as `CODEX_HOME` or `XDG_DATA_HOME` moved to another place,
+keys written into a tool's settings, and every other file that is not on the
+list.
+
+### Closing the SSH ingress
+
+A node whose `Info` reports `ssh_ingress` can close a running VM's SSH ingress
+and open it again with `SetSSHIngress`. The setting belongs to the VM on that
+node (`VM.ssh_ingress_closed`). It is kept across stop, start, reset, suspend and
+node restarts until a `SetSSHIngress` opens it. `DeleteVM` ends it, so a VM
+created again from the same sandbox, on this node or another (a recovery, a
+fork), starts open. The hold is a separate thing: `open_ingress` ends a hold
+and leaves a closed ingress closed.
+
+While closed:
+
+- A new connection to the forwarded port is refused with a TCP reset.
+- Every packet of a connection made before is reset too, in either direction.
+  An SSH session that was open ends at the next packet it sends or receives.
+- A connection that sends nothing while closed is reset when it next sends,
+  after an open too. It never reaches the VM again.
+- `Exec`, files, `OpenPort`, published and raw ports, and `AddSSHKey` work as
+  before.
+
+How the node does it:
+
+- **Ruleset.** A closed sandbox keeps its DNAT. Its forward and reply accepts
+  become two `reject with tcp reset` rules. They match the flow by its original
+  destination (the ingress address and port), so they also catch connections
+  opened before the close.
+- **Opening.** The open first deletes the port's conntrack entries over
+  ctnetlink, while the closed rules still reset each of their packets. Then it
+  renders the open ruleset. A packet of an old connection then arrives without
+  a conntrack entry. A rule placed before the SSH accepts resets every new SSH
+  ingress flow that does not start with a SYN.
+- **State.** The VM's manifest (`sshIngressClosed` in `vm.json`) is the
+  master copy. The network allocation's `ingressClosed` follows it. A close
+  writes the manifest first and then the allocation and ruleset. An open
+  changes the allocation and ruleset first and writes the manifest last. If
+  that last write fails, the ruleset is closed again.
+- **Restarts.** Before its first ruleset, a restarting node closes every
+  allocation whose manifest says closed. It also closes the manifest of every
+  allocation that is closed. A crash at any point therefore comes back closed,
+  never open under a closed record.
+- **Concurrency.** The call holds the VM's environment lock, which a start's
+  network setup, a stop and a delete pass as a barrier. So none of them runs
+  between its record and its ruleset.
+- **Limit.** The open deletes conntrack entries while it holds the network
+  manager's lock, so on a host with a large conntrack table the other VMs'
+  network calls wait for that dump.
+
+The call takes READY, STOPPED and FAILED VMs. A BOOTING or STOPPING VM gets
+`FAILED_PRECONDITION`; repeat the call once the boot or stop has ended. A
+repeated call is harmless and redoes its part. When it returns OK the state is
+in force. After any other result the state is unknown: repeat the call.
+
+**Fallback on an older node.** A node without `ssh_ingress` answers
+`UNIMPLEMENTED` and cannot close a running VM's ingress. The control plane
+then has two choices: leave the ingress open and drop the sandbox's keys
+(`RemoveSSHKeys`, which ends no open session), or stop the VM, which ends every
+session. Upgrading the node is the real fix. An upgraded node knows nothing
+of a close it never received, so its VMs are open: the control plane sends
+`SetSSHIngress` for them before it starts one or opens its ingress.
 
 ## Warm pool and machine id
 
@@ -2219,7 +2561,6 @@ start that was running when the stop began finishes completely.
   until then is final.
 - The self-fence takes no final snapshot: changes since the last snapshot stay
   only on the fenced node's disk.
-- No snapshot tree, snapshot file browsing or snapshot download yet.
 - Images are installed under `-node.image-dir` by the operator (or the
   Ansible role); the node verifies but does not yet pull them.
 - The guest agent is reached over vhost-vsock only; the guest holds no

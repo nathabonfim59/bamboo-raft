@@ -22,7 +22,9 @@
 //     stream to QEMU on the sink fd.
 //
 // Nothing here logs, and no status or error holds key bytes, sealed-key
-// bytes or plaintext.
+// bytes or plaintext. When a helper dies without a status, Run reports only
+// the first Go runtime or sanitizer fatal line from its stderr, bounded and
+// printable ASCII; every other stderr byte is discarded.
 package memhelper
 
 import (

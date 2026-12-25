@@ -402,16 +402,21 @@ func TestZDREnableQueuesArchivedAndSaved(t *testing.T) {
 	}
 	// The listing shows the four sandbox deletions (a saved snapshot's delete
 	// is not an operation).
-	ops, next, err := s.ZDROperations(t.Context(), own, nil, 3)
+	ops, next, err := s.ZDROperations(t.Context(), own, db.SandboxScope{}, nil, 3)
 	if err != nil || len(ops) != 3 || next == nil {
 		t.Fatalf("operations page 1: %d %v %v", len(ops), next, err)
 	}
-	rest, next2, err := s.ZDROperations(t.Context(), own, next, 3)
+	rest, next2, err := s.ZDROperations(t.Context(), own, db.SandboxScope{}, next, 3)
 	if err != nil || len(rest) != 1 || next2 != nil {
 		t.Fatalf("operations page 2: %d %v %v", len(rest), next2, err)
 	}
-	if got, _, err := s.ZDROperations(t.Context(), other, nil, 10); err != nil || len(got) != 0 {
+	if got, _, err := s.ZDROperations(t.Context(), other, db.SandboxScope{}, nil, 10); err != nil || len(got) != 0 {
 		t.Fatalf("another account's operations: %d %v", len(got), err)
+	}
+	// A key limited to one sandbox lists that sandbox's deletion only.
+	limited, _, err := s.ZDROperations(t.Context(), own, db.SandboxScope{SandboxIDs: archived[:1]}, nil, 10)
+	if err != nil || len(limited) != 1 || limited[0].TargetID != archived[0] {
+		t.Fatalf("operations of a limited key: %+v %v", limited, err)
 	}
 }
 

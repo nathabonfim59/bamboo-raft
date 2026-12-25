@@ -409,8 +409,16 @@ if [ "$now" = "$to" ]; then
 else
 	bad "the copy is at migration $now, not at $to"
 fi
-[ "$(sql "$copy" <<<"SELECT count(*) || ' ' || count(DISTINCT version_id) FROM goose_db_version WHERE is_applied AND version_id > 0")" = "$now $now" ] ||
-	bad "not every migration is recorded exactly once"
+# The numbers 54 to 69 were never used.
+wrong=$(
+	sql "$copy" <<EOF
+SELECT string_agg(n || ' (' || records || ' times)', ', ' ORDER BY n) FROM (
+	SELECT n, count(g.version_id) AS records FROM generate_series(1, $now) n
+	LEFT JOIN goose_db_version g ON g.version_id = n AND g.is_applied GROUP BY n) r
+WHERE records <> CASE WHEN n BETWEEN 54 AND 69 THEN 0 ELSE 1 END;
+EOF
+) || wrong="cannot read"
+[ -z "$wrong" ] || bad "not every migration is recorded exactly once: $wrong"
 digests "$dir/after"
 compare "$dir/after" "after the migrations"
 
@@ -435,6 +443,17 @@ brings() { ((from < $1 && to >= $1)); }
 ! brings 19 || none "no old event is sent to a webhook" "SELECT count(*) FROM sandbox_events WHERE webhook_fanout_at IS NULL"
 ! brings 23 || none "no sandbox is marked as a failed VM's" "
 	SELECT count(*) FROM sandboxes WHERE kept_disk_unsaved OR good_generation_id IS NOT NULL"
+! brings 72 || none "every sandbox and saved snapshot has its owner as creator" "
+	SELECT (SELECT count(*) FROM sandboxes WHERE created_by IS DISTINCT FROM owner_id)
+		+ (SELECT count(*) FROM saved_snapshots WHERE created_by IS DISTINCT FROM owner_id)"
+! brings 76 || none "no old desktop or browser link names a person" "
+	SELECT count(*) FROM view_open_tickets WHERE issued_to IS NOT NULL"
+! brings 77 || none "machine time is measured for the sandboxes that are up, and no other" "
+	SELECT count(*) FROM (SELECT id, owner_id, machine_type FROM sandboxes
+			WHERE deleted_at IS NULL AND state IN ('ready', 'idle', 'running')) s
+		FULL JOIN sandbox_usage_periods p ON p.sandbox_id = s.id
+	WHERE s.id IS NULL OR p.id IS NULL OR p.ended_at IS NOT NULL
+		OR p.owner_id <> s.owner_id OR p.created_by <> s.owner_id OR p.machine_type <> s.machine_type"
 
 # --- Again, on the migrated copy ---------------------------------------------
 

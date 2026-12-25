@@ -11,12 +11,13 @@
       - (bbraft_server_logs_command_retention_days | bbraft_int_in(1, 36500, 'bbraft_server_logs_command_retention_days')) >= 1
       - (bbraft_server_logs_process_retention_hours | bbraft_int_in(1, 876000, 'bbraft_server_logs_process_retention_hours')) >= 1
       - (bbraft_server_logs_agent_result_retention_days | bbraft_int_in(1, 36500, 'bbraft_server_logs_agent_result_retention_days')) >= 1
+      - (bbraft_server_logs_usage_retention_days | bbraft_int_in(31, 36500, 'bbraft_server_logs_usage_retention_days')) >= 31
       - (bbraft_server_setup_timeout_seconds | bbraft_int_in(1, 7200, 'bbraft_server_setup_timeout_seconds')) >= 1
     fail_msg: >-
       sync memory is 16 to 1048576 MiB; the logs hourly budget is -1 (no
       limit), 0 (the default) or a size in MiB; the spool is at least 8 MiB;
-      retention is at least 1 day and 1 hour; the setup timeout is 1 to 7200
-      seconds
+      retention is at least 1 day and 1 hour, and 31 days for machine time; the
+      setup timeout is 1 to 7200 seconds
     quiet: true
 
 - name: Normalize the command and logs settings to validated integers
@@ -27,6 +28,7 @@
     bbraft_server_logs_command_retention_days_int: "{{ bbraft_server_logs_command_retention_days | bbraft_int_in(1, 36500) }}"
     bbraft_server_logs_process_retention_hours_int: "{{ bbraft_server_logs_process_retention_hours | bbraft_int_in(1, 876000) }}"
     bbraft_server_logs_agent_result_retention_days_int: "{{ bbraft_server_logs_agent_result_retention_days | bbraft_int_in(1, 36500) }}"
+    bbraft_server_logs_usage_retention_days_int: "{{ bbraft_server_logs_usage_retention_days | bbraft_int_in(31, 36500) }}"
     bbraft_server_setup_timeout_seconds_int: "{{ bbraft_server_setup_timeout_seconds | bbraft_int_in(1, 7200) }}"
 
 - name: Telemetry settings are well formed

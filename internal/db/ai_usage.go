@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -164,11 +165,17 @@ type AIUsageRead struct {
 	Profile uuid.UUID
 	// Sandbox, when not empty, reads that sandbox of Wallet only.
 	Sandbox string
+	// Scope keeps the lines of the sandboxes the caller's key reaches, deleted
+	// ones included; the zero value keeps every line.
+	Scope SandboxScope
 }
 
-// AIUsageLine is one (day, credential, model) line of one sandbox.
+// AIUsageLine is one (day, credential, model) line of one sandbox, paid by one
+// wallet.
 type AIUsageLine struct {
-	Day        time.Time
+	Day time.Time
+	// Payer is the wallet whose key the requests used.
+	Payer      uuid.UUID
 	Credential string
 	Model      string
 	AIUsageCounters
@@ -180,14 +187,23 @@ type AIUsageSandbox struct {
 	SandboxID string
 	Name      string
 	Deleted   bool
-	Blocked   bool
-	Lines     []AIUsageLine
+	// Unnamed is a sandbox of an organization the reading wallet is no longer
+	// in: only its id and its lines are read, with Name empty and Blocked and
+	// Deleted false, whatever happened to it since.
+	Unnamed bool
+	Blocked bool
+	Lines   []AIUsageLine
 }
 
 // ReadAIUsage reads the lines of the days since r.Since, by sandbox, ordered by
-// day, credential and model. A sandbox that is deleted (or never existed here)
-// is not named: its lines are summed in one entry with Deleted set, as the v1
-// API shows them with a null sandboxId. A range without usage is empty.
+// day, credential, model and payer. Only the read of one sandbox can see more
+// than one payer. A sandbox that is deleted (or never existed here) is not
+// named: its lines are summed in one entry with Deleted set, as the v1 API
+// shows them with a null sandboxId. A range without usage is empty.
+//
+// A payer keeps reading what their key was used for after they leave an
+// organization, and nothing of the organization with it: see
+// [AIUsageSandbox.Unnamed]. A payer who joins again reads as a member.
 func (s *Store) ReadAIUsage(ctx context.Context, r AIUsageRead) ([]AIUsageSandbox, error) {
 	if r.Wallet == uuid.Nil() {
 		return nil, ErrNoOwner
@@ -200,19 +216,33 @@ func (s *Store) ReadAIUsage(ctx context.Context, r AIUsageRead) ([]AIUsageSandbo
 			WHERE p.id = u.profile_id AND p.owner_id = $2)`
 		args = append(args, r.Profile)
 	case r.Sandbox != "":
-		where += ` AND u.sandbox_id = $3 AND u.owner_id = $2`
+		// Whoever pays: in an organization that can be the sandbox's creator.
+		where = `u.sandbox_id = $3 AND u.owner_id = $2`
 		args = append(args, r.Sandbox)
 	}
+	for _, condition := range r.Scope.conditions("s.", func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
+	}) {
+		where += ` AND ` + condition
+	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT u.sandbox_id, u.day, u.credential, u.model,
+		SELECT u.sandbox_id, u.day, u.wallet_owner_id, u.credential, u.model,
 		       sum(u.requests)::bigint, sum(u.errors)::bigint, sum(u.input_tokens)::bigint,
 		       sum(u.output_tokens)::bigint, sum(u.cache_read_tokens)::bigint, sum(u.cache_write_tokens)::bigint,
-		       (s.id IS NULL OR s.deleted_at IS NOT NULL), COALESCE(s.name, ''), COALESCE(s.ai_blocked, false)
+		       (s.id IS NULL OR (s.deleted_at IS NOT NULL AND seen.ok)),
+		       (s.id IS NOT NULL AND NOT seen.ok),
+		       CASE WHEN seen.ok THEN COALESCE(s.name, '') ELSE '' END,
+		       (seen.ok AND COALESCE(s.ai_blocked, false))
 		FROM ai_usage u
 		LEFT JOIN sandboxes s ON s.id = u.sandbox_id AND s.owner_id = u.owner_id
+		-- What the wallet may still be told of the sandbox: it is its own, or
+		-- the wallet is a person in its organization now.
+		CROSS JOIN LATERAL (SELECT COALESCE(s.owner_id = $2 OR EXISTS (
+			SELECT 1 FROM org_members m WHERE m.org_id = s.owner_id AND m.account_id = $2), false) AS ok) seen
 		WHERE u.day >= $1::date AND `+where+`
-		GROUP BY u.sandbox_id, u.day, u.credential, u.model, s.id, s.deleted_at, s.name, s.ai_blocked
-		ORDER BY u.day, u.credential, u.model, u.sandbox_id`, args...)
+		GROUP BY u.sandbox_id, u.day, u.wallet_owner_id, u.credential, u.model, s.id, s.deleted_at, s.name, s.ai_blocked, seen.ok
+		ORDER BY u.day, u.credential, u.model, u.wallet_owner_id, u.sandbox_id`, args...)
 	if err != nil {
 		return nil, fmtError("read ai usage", err)
 	}
@@ -225,12 +255,13 @@ func (s *Store) ReadAIUsage(ctx context.Context, r AIUsageRead) ([]AIUsageSandbo
 			id      string
 			line    AIUsageLine
 			gone    bool
+			unnamed bool
 			name    string
 			blocked bool
 		)
 		c := &line.AIUsageCounters
-		if err := rows.Scan(&id, &line.Day, &line.Credential, &line.Model, &c.Requests, &c.Errors, &c.InputTokens,
-			&c.OutputTokens, &c.CacheReadTokens, &c.CacheWriteTokens, &gone, &name, &blocked); err != nil {
+		if err := rows.Scan(&id, &line.Day, &line.Payer, &line.Credential, &line.Model, &c.Requests, &c.Errors, &c.InputTokens,
+			&c.OutputTokens, &c.CacheReadTokens, &c.CacheWriteTokens, &gone, &unnamed, &name, &blocked); err != nil {
 			return nil, fmtError("scan ai usage", err)
 		}
 		line.Day = UTCDay(line.Day)
@@ -247,7 +278,7 @@ func (s *Store) ReadAIUsage(ctx context.Context, r AIUsageRead) ([]AIUsageSandbo
 			if !ok {
 				i = len(out)
 				index[id] = i
-				out = append(out, AIUsageSandbox{SandboxID: id, Name: name, Blocked: blocked})
+				out = append(out, AIUsageSandbox{SandboxID: id, Name: name, Unnamed: unnamed, Blocked: blocked})
 			}
 			at = i
 		}
@@ -260,10 +291,10 @@ func (s *Store) ReadAIUsage(ctx context.Context, r AIUsageRead) ([]AIUsageSandbo
 }
 
 // mergeAIUsageLine adds line to lines, summing it into an existing line of the
-// same day, credential and model (the rows of several deleted sandboxes).
+// same day, payer, credential and model (the rows of several deleted sandboxes).
 func mergeAIUsageLine(lines []AIUsageLine, line AIUsageLine) []AIUsageLine {
 	for i := range lines {
-		if lines[i].Day.Equal(line.Day) && lines[i].Credential == line.Credential && lines[i].Model == line.Model {
+		if lines[i].Day.Equal(line.Day) && lines[i].Payer == line.Payer && lines[i].Credential == line.Credential && lines[i].Model == line.Model {
 			lines[i].AIUsageCounters = lines[i].AIUsageCounters.Add(line.AIUsageCounters)
 			return lines
 		}
@@ -337,30 +368,33 @@ type SandboxAIState struct {
 	// Proxied: the sandbox holds placeholders for its current boot.
 	Proxied bool
 	// Profile is the credential profile its environment names; uuid.Nil is the
-	// owner's default (or no environment).
+	// default of the environment's owner (or no environment).
 	Profile uuid.UUID
+	// ProfileOwner is the owner of that environment, and so of the profile;
+	// uuid.Nil when Profile is.
+	ProfileOwner uuid.UUID
 }
 
 // SandboxAIState reads the AI state of the owner's sandbox; [ErrNotFound] for a
 // missing, deleted or foreign one.
 func (s *Store) SandboxAIState(ctx context.Context, owner uuid.UUID, sandboxID string) (SandboxAIState, error) {
 	var st SandboxAIState
-	var profile *uuid.UUID
+	var profile, profileOwner *uuid.UUID
 	err := s.pool.QueryRow(ctx, `
 		SELECT s.ai_blocked,
 		       EXISTS (SELECT 1 FROM ai_placeholders p
 		               WHERE p.sandbox_id = s.id AND p.owner_id = s.owner_id
 		                 AND p.revoked_at IS NULL AND p.boot = s.ai_boot),
-		       v.credential_profile_id
+		       v.credential_profile_id, v.owner_id
 		FROM sandboxes s
-		LEFT JOIN environment_versions v ON v.id = s.environment_version_id AND v.owner_id = s.owner_id
+		LEFT JOIN environment_versions v ON v.id = s.environment_version_id AND `+pinOpenSQL+`
 		WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL`, sandboxID, owner).
-		Scan(&st.Blocked, &st.Proxied, &profile)
+		Scan(&st.Blocked, &st.Proxied, &profile, &profileOwner)
 	if err != nil {
 		return SandboxAIState{}, errNoRows("read sandbox ai state", err)
 	}
 	if profile != nil {
-		st.Profile = *profile
+		st.Profile, st.ProfileOwner = *profile, *profileOwner
 	}
 	return st, nil
 }

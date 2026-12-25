@@ -42,10 +42,15 @@ type fakeNetwork struct {
 	unexpectedOps []string
 }
 
-func (n *fakeNetwork) Setup(context.Context, string, bool) (*nodenet.Lease, error) {
+func (n *fakeNetwork) SetupIngress(context.Context, string, nodenet.IngressState) (*nodenet.Lease, error) {
 	n.setupCalls++
-	n.unexpectedOps = append(n.unexpectedOps, "Setup")
-	return nil, errors.New("test: command startup must not call Setup")
+	n.unexpectedOps = append(n.unexpectedOps, "SetupIngress")
+	return nil, errors.New("test: command startup must not call SetupIngress")
+}
+
+func (n *fakeNetwork) SetIngressClosed(context.Context, string, bool) error {
+	n.unexpectedOps = append(n.unexpectedOps, "SetIngressClosed")
+	return errors.New("test: command startup must not call SetIngressClosed")
 }
 
 func (n *fakeNetwork) IngressHeld(string) bool {

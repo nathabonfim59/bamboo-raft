@@ -9,15 +9,20 @@ import (
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
+	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/quota"
 )
 
-// quotaFailure maps the quota refusal in err to its API error, or returns nil
-// when err holds none. A start window answers 429 rate_limited, the active
-// sandbox and saved snapshot caps 429 limit_reached, a machine type the
-// profile does not allow 403, and an auto-stop it does not allow 400. Every 429
-// carries Retry-After.
+// quotaFailure maps a refused admission in err to its API error, or returns nil
+// when err holds none. A person who is no member of the org wallet any more is
+// 403 not_org_member. Of the quota refusals, a start window answers 429 rate_limited, the active
+// sandbox and saved snapshot caps 429 limit_reached, the cap of an org member
+// 429 member_limit_reached, a machine type the profile does not allow 403, and
+// an auto-stop it does not allow 400. Every 429 carries Retry-After.
 func quotaFailure(err error) *apierr.Error {
+	if errors.Is(err, db.ErrNotOrgMember) {
+		return notOrgMember()
+	}
 	refusal, ok := errors.AsType[*quota.Refusal](err)
 	if !ok {
 		return nil
@@ -27,6 +32,8 @@ func quotaFailure(err error) *apierr.Error {
 		return quotaTooMany(apierr.CodeRateLimited, refusal).WithDetail("window", refusal.Window)
 	case quota.KindActive, quota.KindSnapshots:
 		return quotaTooMany(apierr.CodeLimitReached, refusal)
+	case quota.KindMember:
+		return quotaTooMany(apierr.CodeMemberLimitReached, refusal)
 	case quota.KindMachineType:
 		return apierr.New(http.StatusForbidden, apierr.CodeMachineClassPlanRequired, refusal.Message)
 	case quota.KindTTL:

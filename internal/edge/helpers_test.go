@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"uuid"
+
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 )
 
@@ -89,6 +91,12 @@ type fakeStore struct {
 	gate chan struct{}
 	// queryErr records the query context's state when a gated query resumed.
 	queryErr error
+	// s17Denied are the people who lost the use of every sandbox: their tickets
+	// are unknown and EdgeViewAccess answers false. s17AccessErr fails
+	// EdgeViewAccess; s17AccessCalls counts it.
+	s17Denied      map[uuid.UUID]bool
+	s17AccessErr   error
+	s17AccessCalls int
 }
 
 func newFakeStore() *fakeStore {
@@ -116,10 +124,20 @@ func (f *fakeStore) EdgeOpenTicket(_ context.Context, subdomain string, hash []b
 	id := fakeTicketID{subdomain: subdomain}
 	copy(id.hash[:], hash)
 	t, ok := f.tickets[id]
-	if !ok {
+	if !ok || f.s17Denied[t.Person] {
 		return db.OpenTicket{}, db.ErrNotFound
 	}
 	return t, nil
+}
+
+func (f *fakeStore) EdgeViewAccess(_ context.Context, _ string, person uuid.UUID, _ db.ViewKind, _ uint) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.s17AccessCalls++
+	if f.s17AccessErr != nil {
+		return false, f.s17AccessErr
+	}
+	return !f.s17Denied[person], nil
 }
 
 func (f *fakeStore) EdgeBrowserRoute(ctx context.Context, subdomain string) (db.EdgeRoute, error) {

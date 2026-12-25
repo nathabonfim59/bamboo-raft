@@ -190,10 +190,15 @@ func (s *Store) RecoverInterruptedSnapshot(id string, fullScan bool) error {
 	})
 }
 
-// readVMFile reads vms/<id>/name without following a symlink. limit > 0
+// readVMFile reads vms/<id>/name without following a symlink. A link or
+// anything else but a regular file wraps ErrPhase2StateCorrupt. limit > 0
 // bounds the size.
 func (s *Store) readVMFile(id, name string, limit int64) ([]byte, error) {
-	f, err := s.root.OpenFile(path.Join(vmsDir, id, name), os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	rel := path.Join(vmsDir, id, name)
+	f, err := openRewritten(s.root, rel)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("storage: vm %s: %s is a symlink: %w: %w", id, name, ErrPhase2StateCorrupt, err)
+	}
 	if err != nil {
 		return nil, err
 	}

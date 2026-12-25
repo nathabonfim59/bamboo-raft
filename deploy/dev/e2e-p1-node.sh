@@ -549,11 +549,19 @@ mkdir(version, 0o555)
 with open(image_src + "/manifest.json", "rb") as f:
     manifest = json.load(f)
 assert manifest["id"] == os.path.basename(image_src)
-assert set(os.listdir(image_src)) == {"kernel", "initrd", "root.qcow2", "packages.json", "manifest.json"}
-for name in ["kernel", "initrd", "root.qcow2", "packages.json", "manifest.json"]:
+# The role's rule (bbraft_node_image_artifact_sets): images up to v6 have four
+# files, later ones also the inspector's initramfs. The directory holds what the
+# manifest names, and nothing else.
+artifacts = manifest["artifacts"]
+names = sorted(artifacts)
+assert names in (["initrd", "kernel", "packages.json", "root.qcow2"],
+                 ["initrd", "inspector.cpio.zst", "kernel", "packages.json", "root.qcow2"]), names
+entries = sorted(os.listdir(image_src))
+assert entries == sorted(names + ["manifest.json"]), entries
+for name in entries:
     digest = copy(image_src + "/" + name, version + "/" + name, 0o444)
-    artifact = manifest.get("artifacts", {}).get(name)
-    if artifact and (artifact.get("sha256") != digest or artifact.get("size") != os.lstat(version + "/" + name).st_size):
+    artifact = artifacts.get(name)
+    if name != "manifest.json" and (artifact.get("sha256") != digest or artifact.get("size") != os.lstat(version + "/" + name).st_size):
         raise RuntimeError("staged image artifact mismatch: " + name)
 copy(unit_src, unit, 0o644, 1024 * 1024)
 PY

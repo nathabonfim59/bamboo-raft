@@ -238,10 +238,10 @@ const (
 
 var labelKeyPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$`)
 
-// ListSandboxesQuery is the strict parse of GET /api/v1/sandboxes. The Phase
-// 0.5 subset supports pagination plus the state, name, namePrefix and label
-// filters; every other pinned parameter is refused as unsupported instead of
-// being silently ignored.
+// ListSandboxesQuery is the strict parse of GET /api/v1/sandboxes: pagination,
+// the state, name, namePrefix and label filters, and the members include= adds.
+// The access step has already taken org and teamId. Every other parameter is
+// refused as unsupported instead of being silently ignored.
 type ListSandboxesQuery struct {
 	Limit      int
 	Cursor     *Cursor
@@ -250,6 +250,7 @@ type ListSandboxesQuery struct {
 	Name       *string
 	NamePrefix *string
 	Labels     []Label
+	Includes   SandboxIncludes
 }
 
 // ParseListSandboxesQuery parses and validates the list query. Unknown or
@@ -258,13 +259,19 @@ type ListSandboxesQuery struct {
 func ParseListSandboxesQuery(values url.Values) (ListSandboxesQuery, error) {
 	for name := range values {
 		switch name {
-		case "limit", "cursor", "sort", "state", "name", "namePrefix", "label":
+		case "limit", "cursor", "sort", "state", "name", "namePrefix", "label", "include":
 		default:
 			return ListSandboxesQuery{}, &QueryError{Param: name, Reason: "unsupported query parameter"}
 		}
 	}
 
 	q := ListSandboxesQuery{Limit: DefaultListLimit, Sort: SortDescending}
+
+	includes, err := parseSandboxIncludes(values, true)
+	if err != nil {
+		return ListSandboxesQuery{}, err
+	}
+	q.Includes = includes
 
 	if raw, ok, err := singleValue(values, "limit"); err != nil {
 		return ListSandboxesQuery{}, err

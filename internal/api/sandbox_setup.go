@@ -4,8 +4,9 @@ package api
 // create's files and setupScript only, and the extension
 // GET /api/bbraft/sandboxes/{sandboxId}/setup with everything of the latest
 // start (api/bbraft-ext.yaml). Reasons this build does not know show as
-// "unknown". Only the owner reads either; the texts are the cleaned ends of
-// outputs, never git's.
+// "unknown". The texts are the cleaned ends of outputs, never git's. In an
+// organization's sandbox they are its creator's alone: the others see
+// setupStatus, no setupError and no extension.
 
 import (
 	"cmp"
@@ -39,7 +40,8 @@ type SetupReader interface {
 
 var _ SetupReader = (*db.Store)(nil)
 
-// labelSetup sets setupStatus and setupError of each view, with one query. A
+// labelSetup sets setupStatus and setupError of each view, with one query. The
+// error, which quotes the setup's output, only shows to the sandbox's creator. A
 // store without the reader leaves both null.
 func labelSetup(ctx context.Context, store any, owner uuid.UUID, views []Sandbox, rows []db.Sandbox) error {
 	reader, ok := store.(SetupReader)
@@ -54,10 +56,13 @@ func labelSetup(ctx context.Context, store any, owner uuid.UUID, views []Sandbox
 	if err != nil {
 		return err
 	}
+	person := requestPerson(ctx, owner)
 	for i, row := range rows {
 		if o, ok := outcomes[row.ID]; ok && o.Status != "" {
 			views[i].SetupStatus = new(string(o.Status))
-			views[i].SetupError = setupErrorText(o)
+			if sandboxLevel(person, row) == authz.SandboxOwner {
+				views[i].SetupError = setupErrorText(o)
+			}
 		}
 	}
 	return nil

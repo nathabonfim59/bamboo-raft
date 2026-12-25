@@ -90,6 +90,14 @@ func (n *sshTestNetwork) IngressHeld(string) bool { return false }
 // OpenIngress changes nothing: this fake holds nothing.
 func (n *sshTestNetwork) OpenIngress(context.Context, string) error { return nil }
 
+// SetIngressClosed changes nothing: this fake closes nothing.
+func (n *sshTestNetwork) SetIngressClosed(context.Context, string, bool) error { return nil }
+
+// SetupIngress is Setup; this fake ignores the ingress state.
+func (n *sshTestNetwork) SetupIngress(ctx context.Context, id string, _ nodenet.IngressState) (*nodenet.Lease, error) {
+	return n.Setup(ctx, id, false)
+}
+
 // Leftovers counts an allocation the test network still holds.
 func (n *sshTestNetwork) Leftovers(_ context.Context, sandboxID string) (int, error) {
 	n.mu.Lock()

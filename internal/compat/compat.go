@@ -36,8 +36,14 @@ const SpecPath = "api/bbraft-v1.yaml"
 // NDJSON validates one line at a time through Response.
 const NDJSONMediaType = "application/x-ndjson"
 
+// TarMediaType is the media type of a folder archive: opaque bytes to the
+// document.
+const TarMediaType = "application/x-tar"
+
 func init() {
 	openapi3filter.RegisterBodyDecoder(NDJSONMediaType, decodeNDJSONFrame)
+	// kin-openapi knows application/octet-stream and not this one.
+	openapi3filter.RegisterBodyDecoder(TarMediaType, openapi3filter.FileBodyDecoder)
 }
 
 func decodeNDJSONFrame(r io.Reader, _ http.Header, _ *openapi3.SchemaRef, _ openapi3filter.EncodingFn) (any, error) {
@@ -219,8 +225,8 @@ var forkErrorResponses = map[int]undocumentedError{
 		"unknown_environment",
 		"ttl_limit_exceeded",
 	}},
-	http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired"}},
-	http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached"}},
+	http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired", "environment_forbidden"}},
+	http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached", "member_limit_reached"}},
 	// A source whose pinned generation vanished between the read and the
 	// admission transaction is a missing snapshot, not a missing
 	// sandbox.
@@ -252,6 +258,16 @@ var forkErrorResponses = map[int]undocumentedError{
 	},
 }
 
+// shareErrors is the error-code matrix of share and unshare.
+var shareErrors = map[int]undocumentedError{
+	http.StatusBadRequest:          {Codes: []string{"not_org_sandbox"}},
+	http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	http.StatusServiceUnavailable: {
+		Codes:                    []string{"sandbox_busy"},
+		RequireRetryAfterSeconds: true,
+	},
+}
+
 // undocumentedErrorResponses is the narrow, explicit error-code matrix for
 // error statuses whose codes the document's generic ErrorEnvelope does not
 // pin down. It is keyed by operationId and HTTP status. When an entry exists
@@ -267,7 +283,34 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	"me": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
+	// GET /limits reads the wallet a request names: a malformed query is 400,
+	// an organization the caller does not belong to, a suspended one and an
+	// organization key that names another wallet are 403, a name that two of the
+	// caller's organizations share is 409.
 	"limits": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusForbidden:           {Codes: []string{"not_org_member", "org_suspended", "api_key_org_mismatch"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// The organization operations. 403 not_org_member is also an organization
+	// key whose organization its person left; "forbidden" is a role that may
+	// not make the change; api_key_sandbox_forbidden a key limited to some
+	// sandboxes or environments, which may not change an organization.
+	"listOrganizations": {
+		http.StatusForbidden:           {Codes: []string{"not_org_member"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"updateOrganization": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden", "not_org_member", "org_suspended", "api_key_sandbox_forbidden"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	"setActiveOrganization": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json"}},
+		http.StatusForbidden:           {Codes: []string{"not_org_member", "org_suspended", "api_key_sandbox_forbidden"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"sandboxes": {
@@ -280,6 +323,11 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 			"invalid_name",
 			"invalid_query",
 			"unknown_environment",
+			// A key limited to several environments, none of them the
+			// default, and a create that names none.
+			"environment_required",
+			// Shared visibility in a personal wallet.
+			"not_org_sandbox",
 			"invalid_files",
 			"invalid_setup_script",
 			"count_requires_from",
@@ -289,14 +337,16 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 			"fail_fast_with_hosted_ports",
 			"ttl_limit_exceeded",
 		}},
-		http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired"}},
-		http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached"}},
+		http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired", "environment_forbidden"}},
+		http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached", "member_limit_reached"}},
 		// Approved by the orchestrator: a create-from whose saved snapshot
 		// is missing, foreign, not ready or has an unknown legacy disk.
 		http.StatusNotFound:            {Codes: []string{"snapshot_not_found"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"get": {
+		// An include= name the route does not define.
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"update": {
@@ -327,8 +377,8 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 			"unknown_environment",
 			"ttl_limit_exceeded",
 		}},
-		http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired"}},
-		http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached"}},
+		http.StatusForbidden:       {Codes: []string{"machine_class_plan_required", "api_key_expired", "environment_forbidden"}},
+		http.StatusTooManyRequests: {Codes: []string{"rate_limited", "limit_reached", "member_limit_reached"}},
 		// Every resume conflict, snapshots_disabled included (a stopped
 		// sandbox created with snapshots off has no disk).
 		http.StatusConflict: {Codes: []string{
@@ -469,6 +519,8 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"saveSavedSnapshot": {
+		// name_taken: another member of the organization holds the name.
+		http.StatusConflict: {Codes: saveSnapshotConflicts},
 		// The saved snapshot cap of the account's quota profile.
 		http.StatusTooManyRequests:     {Codes: []string{"limit_reached"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
@@ -485,6 +537,7 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"saveNamedSnapshot": {
+		http.StatusConflict:            {Codes: saveSnapshotConflicts},
 		http.StatusTooManyRequests:     {Codes: []string{"limit_reached"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
@@ -508,9 +561,23 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		http.StatusNotFound:            {Codes: []string{"not_found", "port_not_hosted"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
+	// Only an organization's sandbox can be shared or made private.
+	"share":   shareErrors,
+	"unshare": shareErrors,
+	// The same share with a body.
+	"bbraftShareSandbox": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "not_org_sandbox"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusServiceUnavailable: {
+			Codes:                    []string{"sandbox_busy"},
+			RequireRetryAfterSeconds: true,
+		},
+	},
 	"recover": {
 		http.StatusUnauthorized: {Codes: []string{"unauthorized"}},
-		http.StatusNotFound:     {Codes: []string{"not_found"}},
+		// The sandbox's pinned org environment leaves the caller out.
+		http.StatusForbidden: {Codes: []string{"environment_forbidden"}},
+		http.StatusNotFound:  {Codes: []string{"not_found"}},
 		http.StatusConflict: {Codes: []string{
 			"no_machine",
 			"too_soon",
@@ -554,10 +621,60 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 		http.StatusBadGateway:          {Codes: []string{"sandbox_direct_failed"}},
 	},
+	// Starting a view without hosting it: the same gates without the edge.
+	"bbraftDesktopStart": {
+		http.StatusBadRequest: {Codes: []string{"invalid_json", "invalid_query", "invalid_chrome_profile_dir"}},
+		http.StatusConflict: {Codes: []string{
+			"sandbox_not_ready",
+			"desktop_unavailable",
+			"browser_view_unsupported",
+		}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusBadGateway:          {Codes: []string{"sandbox_direct_failed"}},
+	},
 	"listSnapshots": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"listSandboxSnapshots": {
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
+	// Reading a snapshot: its tree, its files and the signed URLs of its data.
+	"getSnapshotTree": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusUnauthorized:        {Codes: []string{"unauthorized"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusTooManyRequests:     {Codes: []string{"rate_limited"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+		http.StatusBadGateway:          {Codes: []string{"sandbox_direct_failed"}},
+		http.StatusServiceUnavailable:  {Codes: []string{"out_of_capacity"}, RequireRetryAfterSeconds: true},
+	},
+	"getSnapshotFile": {
+		http.StatusBadRequest:                   {Codes: []string{"invalid_query", "invalid_path"}},
+		http.StatusUnauthorized:                 {Codes: []string{"unauthorized"}},
+		http.StatusNotFound:                     {Codes: []string{"not_found"}},
+		http.StatusConflict:                     {Codes: []string{"base_image_file", "is_symlink", "snapshot_unreadable"}},
+		http.StatusRequestEntityTooLarge:        {Codes: []string{"file_too_large"}},
+		http.StatusRequestedRangeNotSatisfiable: {Codes: []string{"range_not_satisfiable"}},
+		http.StatusTooManyRequests:              {Codes: []string{"rate_limited"}},
+		http.StatusInternalServerError:          {Codes: []string{"http_500"}},
+		http.StatusBadGateway:                   {Codes: []string{"sandbox_direct_failed"}},
+		http.StatusServiceUnavailable:           {Codes: []string{"out_of_capacity"}, RequireRetryAfterSeconds: true},
+	},
+	"artifact": {
+		http.StatusBadRequest:            {Codes: []string{"invalid_query", "invalid_path"}},
+		http.StatusUnauthorized:          {Codes: []string{"unauthorized"}},
+		http.StatusNotFound:              {Codes: []string{"not_found"}},
+		http.StatusConflict:              {Codes: []string{"machine_not_running", "sandbox_not_ready", "sandbox_starting"}},
+		http.StatusRequestEntityTooLarge: {Codes: []string{"file_too_large"}},
+		http.StatusInternalServerError:   {Codes: []string{"http_500"}},
+		http.StatusBadGateway:            {Codes: []string{"sandbox_direct_failed"}},
+	},
+	"getSnapshotDownload": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusUnauthorized:        {Codes: []string{"unauthorized"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"download_unavailable"}},
+		http.StatusTooManyRequests:     {Codes: []string{"rate_limited"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"getLatestSandboxSnapshot": {
@@ -729,13 +846,17 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	},
 	// Environments, secrets and repository selection (api/bbraft-v1.yaml).
 	// A request that names a foreign or unknown environment, repository,
-	// variable or file is not_found.
+	// variable or file is not_found, and so is an org environment whose access
+	// list leaves the caller out. 403 forbidden is a member's write to an org's
+	// environment; 409 ambiguous_org an org name two of the caller's share.
 	"environments": {
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"createEnvironment": {
-		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name"}},
-		http.StatusConflict:            {Codes: []string{"conflict"}},
+		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_name", "invalid_access"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
+		http.StatusConflict:            {Codes: []string{"conflict", "ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"updateEnvironment": {
@@ -744,7 +865,9 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		}},
 		// credential_profile_not_found: a credentialProfileId that names no
 		// credential profile of the account.
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
 		http.StatusNotFound:            {Codes: []string{"not_found", "credential_profile_not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	// AI credential profiles (api/bbraft-v1.yaml). A profile, an account or a
@@ -828,6 +951,13 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		http.StatusNotFound:            {Codes: []string{"credential_profile_not_found"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
+	// Machine time of one sandbox. invalid_query is a since or until that is not
+	// a time, given twice or in the wrong order, and an unknown parameter.
+	"usage": {
+		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	},
 	"getSandboxAiUsage": {
 		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
@@ -841,6 +971,7 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	"upgradeEnvironment": {
 		http.StatusBadRequest:          {Codes: []string{"invalid_json"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 		http.StatusServiceUnavailable: {
 			Codes:                    []string{"sandbox_busy"},
@@ -848,37 +979,50 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 		},
 	},
 	"deleteEnvironment": {
-		http.StatusNotFound: {Codes: []string{"not_found"}},
+		http.StatusForbidden: {Codes: []string{"forbidden"}},
+		http.StatusNotFound:  {Codes: []string{"not_found"}},
 		// The default environment and the last one.
-		http.StatusConflict:            {Codes: []string{"is_default"}},
+		http.StatusConflict:            {Codes: []string{"is_default", "ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"setEnvironmentVar": {
 		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"deleteEnvironmentVar": {
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"setEnvironmentSecretFile": {
 		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"deleteEnvironmentSecretFile": {
 		http.StatusBadRequest:          {Codes: []string{"invalid_query"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"addEnvironmentRepo": {
 		http.StatusBadRequest:          {Codes: []string{"invalid_json", "invalid_environment"}},
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"deleteEnvironmentRepo": {
+		http.StatusForbidden:           {Codes: []string{"forbidden"}},
 		http.StatusNotFound:            {Codes: []string{"not_found"}},
+		http.StatusConflict:            {Codes: []string{"ambiguous_org"}},
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
 	"secrets": {
@@ -934,6 +1078,41 @@ var undocumentedErrorResponses = map[string]map[int]undocumentedError{
 	"bbraftGetDeletionSteps": {
 		http.StatusInternalServerError: {Codes: []string{"http_500"}},
 	},
+	// The members extension and the admin account routes (Phase 7). An
+	// organization or role refusal every operation shares is in
+	// everyOperationForbiddenCodes.
+	"bbraftCreateOrg":                  membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_json", "invalid_name"}}),
+	"bbraftDeleteOrg":                  membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusConflict: {"org_not_empty", "ambiguous_org"}}),
+	"bbraftTransferOrg":                membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_json", "invalid_request"}, http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}, http.StatusConflict: {"ambiguous_org"}}),
+	"bbraftListOrgMembers":             membersErrorResponses(map[int][]string{http.StatusConflict: {"ambiguous_org"}}),
+	"bbraftUpdateOrgMember":            membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_json", "invalid_role"}, http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}, http.StatusConflict: {"owner_cannot_leave", "ambiguous_org"}}),
+	"bbraftRemoveOrgMember":            membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}, http.StatusConflict: {"owner_cannot_leave", "ambiguous_org"}}),
+	"bbraftCreateOrgInvite":            membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_json", "invalid_role"}, http.StatusForbidden: {"forbidden"}, http.StatusConflict: {"ambiguous_org"}}),
+	"bbraftListOrgInvites":             membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusConflict: {"ambiguous_org"}}),
+	"bbraftRevokeOrgInvite":            membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}, http.StatusConflict: {"ambiguous_org"}}),
+	"bbraftAcceptOrgInvite":            membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_json"}, http.StatusNotFound: {"invite_invalid"}, http.StatusConflict: {"already_member"}}),
+	"bbraftReassignSandbox":            membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_json"}, http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}, http.StatusConflict: {"creator_is_member", "sandbox_holds_logins", "sandbox_holds_memory", "ambiguous_org"}, http.StatusTooManyRequests: {"member_limit_reached"}}),
+	"bbraftListFormerMemberSnapshots":  membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusConflict: {"ambiguous_org"}}),
+	"bbraftGetOrgUsage":                membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_query"}, http.StatusConflict: {"ambiguous_org"}}),
+	"bbraftDeleteFormerMemberSnapshot": membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}, http.StatusConflict: {"save_in_progress", "ambiguous_org"}}),
+	"bbraftCreateAccount":              membersErrorResponses(map[int][]string{http.StatusBadRequest: {"invalid_json", "invalid_name"}, http.StatusForbidden: {"forbidden"}, http.StatusConflict: {"name_taken"}}),
+	"bbraftListAccounts":               membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}}),
+	"bbraftSuspendAccount":             membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}, http.StatusConflict: {"conflict"}}),
+	"bbraftUnsuspendAccount":           membersErrorResponses(map[int][]string{http.StatusForbidden: {"forbidden"}, http.StatusNotFound: {"not_found"}}),
+}
+
+// membersErrorResponses is the approved table of a members or admin operation:
+// 401 unauthorized and 500 http_500 beside codes. A 429 of its own carries the
+// retry hint.
+func membersErrorResponses(codes map[int][]string) map[int]undocumentedError {
+	out := map[int]undocumentedError{
+		http.StatusUnauthorized:        {Codes: []string{"unauthorized"}},
+		http.StatusInternalServerError: {Codes: []string{"http_500"}},
+	}
+	for status, list := range codes {
+		out[status] = undocumentedError{Codes: list, RequireRetryAfterSeconds: status == http.StatusTooManyRequests}
+	}
+	return out
 }
 
 // everyOperationErrorResponses approves responses the middleware stack can
@@ -948,14 +1127,35 @@ var everyOperationErrorResponses = map[int]undocumentedError{
 // handlers can answer on any authenticated operation, before the handler runs:
 // the route table's refusal of a key that lacks the route's action
 // (api_key_action_forbidden), its refusal of an organization key on an
-// account.admin operation (api_key_org_forbidden), and the key middleware's
-// refusal of an expired key (api_key_expired). Each is approved on every
-// operation as a 403 with exactly that code, the body still checked as the
-// error envelope; no other 403 code is widened.
+// account.admin operation (api_key_org_forbidden), the key middleware's
+// refusal of an expired key (api_key_expired), and the access step's refusals:
+// a sandbox or environment outside the key's limits
+// (api_key_sandbox_forbidden), a member's use of another member's sandbox
+// (owner_only, sandbox_private) and a wallet the caller may not use
+// (not_org_member, org_suspended, api_key_org_mismatch). Each is approved on
+// every operation as a 403 with exactly that code, the body still checked as
+// the error envelope; no other 403 code is widened.
 var everyOperationForbiddenCodes = []string{
 	"api_key_action_forbidden",
 	"api_key_org_forbidden",
 	"api_key_expired",
+	"api_key_sandbox_forbidden",
+	"owner_only",
+	"sandbox_private",
+	"not_org_member",
+	"org_suspended",
+	"api_key_org_mismatch",
+}
+
+// saveSnapshotConflicts are the 409 codes of a save of a saved snapshot, under
+// either of its two paths.
+var saveSnapshotConflicts = []string{
+	"name_taken",
+	"sandbox_not_ready",
+	"save_in_progress",
+	"snapshot_data_expired",
+	"snapshots_disabled",
+	"zero_data_retention",
 }
 
 // responseCode is the top-level code of an error body, or "".

@@ -270,6 +270,31 @@ prefer a stable network to a laptop-grade one.
 - Node disks are working copies. A sandbox with snapshots on can be restored
   from the object store.
 
+## Getting the programs
+
+An install needs `bbraft-server`, `bbraft-node` and a guest image.
+
+- **From a release** (0.6.0 or later; the ones before have only the CLI). The files
+  `bbraft-server_<version>_linux_amd64`, `bbraft-node_<version>_linux_amd64` and
+  `bbraft-guest_<version>_linux_amd64` are the programs themselves, and `checksums.txt` has their sha256.
+  The node role downloads its own:
+
+  ```yaml
+  bbraft_node_binary_url: https://github.com/nathabonfim59/bamboo-raft/releases/download/v<version>/bbraft-node_<version>_linux_amd64
+  bbraft_node_binary_sha256: "<its line in checksums.txt>"
+  ```
+
+  Download the server's file to the machine you run Ansible on, check it with
+  `sha256sum -c --ignore-missing checksums.txt` and name it in `bbraft_server_binary_src`. The guest program
+  is only for those who build an image of their own; the image has it.
+- **From source:** `make configure` and `make build` in a checkout of the release's tag put the programs into
+  `bin/`; `sha256sum bin/bbraft-node` is the sum the role asks for.
+- **The guest image** is built from source ([Guest image](guest-image.md#host-requirements)), unless the
+  release has a `bbraft-image_<id>` file ([Publishing an image](guest-image.md#publishing-an-image) shows how to
+  unpack it). Build it once and use the same directory for every node: two builds with one id can differ.
+
+`-version` on each program prints the release it is from.
+
 ## Upgrading the server
 
 `bbraft-server` migrates its database by itself: every start applies the
@@ -278,7 +303,17 @@ lock. **Stop every old server process, on every host and in every role, before t
 first new one starts and migrates the database**: an old one that goes on working
 does not know the new columns, and would start a copy of another account's snapshot
 without the [scrub](environments.md#the-scrub) that removes what the other account
-left. There is no way back to an older release except a backup. So before an
+left.
+
+**The next redeploy restarts PostgreSQL.** The `postgres` role now sets
+`max_connections` to 300 (it was 200): the server's connection budget is larger
+than earlier builds counted. Run it before or with the server role
+(`--tags bbraft` runs both, in order). PostgreSQL restarts once, a short planned
+interruption in which requests that need the database fail. A database you size
+by hand is not changed: compare its `max_connections` with the
+[budget](#connections-to-postgresql) first.
+
+There is no way back to an older release except a backup. So before an
 upgrade that brings new migrations (new files in `internal/db/migrations/`),
 try them on a copy:
 
@@ -294,10 +329,10 @@ try them on a copy:
 [`infra/rehearse-upgrade.sh`](../infra/rehearse-upgrade.sh) does steps 1 to 3 in one
 go, compares the data before and after, and cleans up. Copy it and the new binary to
 the control host, and run it as root with the migration numbers you come from and go
-to (0.3.1 is at 13, 0.5.0 at 70):
+to (0.3.1 is at 13, 0.5.0 and 0.5.1 at 70, 0.6.0 at 78):
 
 ```sh
-./rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 70
+./rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 78
 ```
 
 It only reads the live database. The [upgrade checklist](upgrade-checklist.md) explains
@@ -413,34 +448,38 @@ operator resolves that record ([Operator cleanup](node.md#operator-cleanup)).
 
 ## Upgrading from the previous release
 
-0.3.1's database is at migration 13, 0.5.0's at 70. An inventory from 0.3.1 still works: every
+This is the way to 0.6.0, whose database is at migration 78, from 0.2.0, 0.3.0 or 0.3.1 (all at 13)
+and from 0.5.0 or 0.5.1 (both at 70). An inventory from any of them still works: every
 new role variable has a default, and the new parts stay off until you set them. Work through the
 [upgrade checklist](upgrade-checklist.md): it has these steps with what to see after each, and
 when to stop. In short:
 
-1. **Rehearse** the migrations on a copy of the database, `--from 13 --to 70`
+1. **Rehearse** the migrations on a copy of the database, `--from 13 --to 78`, or `--from 70 --to 78`
    ([Upgrading the server](#upgrading-the-server)).
-2. **Set `postgres_max_connections: 300` or more** in the inventory and run
-   `ansible-playbook site.yml --tags postgres` (it restarts PostgreSQL). 0.5.0 holds more database
+2. **Give PostgreSQL 300 connections or more.** That is the `postgres` role's default now; raise
+   `postgres_max_connections` if your inventory sets less. Run
+   `ansible-playbook site.yml --tags postgres` (it restarts PostgreSQL). 0.6.0 holds more database
    connections than 0.3.1: the `bbraft_server` role adds up what its roles can open and
-   **stops the play before installing** when PostgreSQL allows fewer (the role's default of 200 is
-   not enough on large hosts that run every role). `psql` must be installed on the control host
+   **stops the play before installing** when PostgreSQL allows fewer (the old
+   default of 200 is not enough on large hosts that run every role). `psql` must be installed on the control host
    for that check, or give `bbraft_server_postgres_max_connections` yourself
    ([Connections to PostgreSQL](#connections-to-postgresql)).
-3. **Build** the new binaries and the `ubuntu-24.04-v6` guest image, add it to
+3. **Get** the new binaries ([Getting the programs](#getting-the-programs)), build the
+   `ubuntu-24.04-v7` guest image, add it to
    `bbraft_node_images` next to the one you have, and name the default:
 
    ```yaml
    bbraft_node_images:
-     - "{{ playbook_dir }}/../../images/out/ubuntu-24.04-v1"
-     - "{{ playbook_dir }}/../../images/out/ubuntu-24.04-v6"
-   bbraft_node_default_image: ubuntu-24.04-v6
+     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v1') | realpath }}"
+     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v7') | realpath }}"
+   bbraft_node_default_image: ubuntu-24.04-v7
    ```
 
-   Keep every image a sandbox still uses (the node refuses to start without it).
+   Keep every image a sandbox still uses (the node refuses to start without it). The role refuses
+   a path with `..`, so write one relative to the playbook with `| realpath`.
 4. **Upgrade the server first** (`--tags bbraft_server`), **then each node**
    (`--tags bbraft_node`), always with tags: without them the host baseline can reboot the host.
-   A node of 0.5.0 under a server of 0.3.1 is not supported, and a server of 0.5.0 keeps the disk
+   A newer node under an older server is not supported, and a server from 0.5.0 on keeps the disk
    of a VM its node could not take over ([Upgrading a node](#upgrading-a-node)).
 5. **The way back** is the same as from 0.1.0: until the node is upgraded, restore the dump of step 7
    of the checklist ([The way back](upgrade-checklist.md#the-way-back)).
@@ -449,7 +488,13 @@ Nothing in the roles asks an upgrading install for a new required variable. Sand
 the upgrade keep their old image (no agent server, desktop or `bbraft prompt` in them): create new
 ones.
 
+What is different for an install at 0.5.0 or 0.5.1, and what 0.6.0 adds, is in
+[What this version adds](upgrade-checklist.md#what-this-version-adds).
+
 ### New settings since the previous release
+
+The table is for an install at 0.3.1. One at 0.5.0 or 0.5.1 has all of it already; the four settings
+0.6.0 added are in [What this version adds](upgrade-checklist.md#what-this-version-adds).
 
 Role variables are in the roles' `defaults/main.yml` and READMEs; each renders the flag next to it
 (every flag also reads `BBRAFT_*`: dots and dashes become underscores, upper-cased). **Must set** says
@@ -457,7 +502,7 @@ whether an upgrading install has to set it.
 
 | Role variable | Flag | Default | Must set |
 |---|---|---|---|
-| `postgres_max_connections` | (PostgreSQL's `max_connections`) | `200` | **Yes: 300 or more** |
+| `postgres_max_connections` | (PostgreSQL's `max_connections`) | `300` (was `200`) | **Yes, if your inventory sets less than 300** |
 | `bbraft_server_roles` | `-roles` | `all`; also `edge`, `webhooks`, `logs` (the collector, in `all`) | No |
 | `bbraft_server_connections_check`, `_postgres_max_connections`, `_postgres_reserved_connections`, `_connections_other`, `_pool_cpus` | none (the role's check) | check on; read with `psql`; reserve 3; other 0; CPUs from `nproc` | No; set the second one when the control host has no `psql` |
 | `bbraft_server_nodes`, `_gomemlimit_mib`, `_memory_max_mib`, `_sync_memory_mib` | `-commands.sync-memory-mib`, `GOMEMLIMIT` and `MemoryMax` of the unit | 4 nodes, 256 MiB sync memory, limits computed (896 and 1152 MiB) | No; the unit now has a memory limit, check it against your server's size |
@@ -465,6 +510,7 @@ whether an upgrading install has to set it.
 | `bbraft_server_logs_loki_url`, `_tenant`, `_output`, `_retention`, `_queue_mib` | `-logs.loki-*` | off | No |
 | `bbraft_server_setup_timeout_seconds` | `-lifecycle.setup-timeout-seconds` | `3600` | No |
 | `bbraft_server_lifecycle_rebalance` | `-lifecycle.rebalance` | `false` | No |
+| `bbraft_server_api_snapshot_download` | `-api.snapshot-download` | `false` | No; read [what it shows tenants](api.md#signed-urls-of-a-snapshot) first |
 | `bbraft_server_lifecycle_memory_snapshots`, `_memory_expiry` | `-lifecycle.memory-snapshots`, `-lifecycle.memory-expiry` | `false`, `72h` | No |
 | `bbraft_server_pool_size`, `_pool_max_age`, `_pool_interval`, `_pool_agents`, `_pool_agents_timeout` | `-pool.*` | off, `24h`, `10s`, none, `10m` | No |
 | `bbraft_server_edge_*` (domain, url port, listen, api host and upstream, TLS mode, certificate and key, ACME directory, email and CA, DNS provider, DNSimple token, challenge server URL, nameservers) | `-edge.*` | all empty: edge off | No; needed only for hosted ports and the desktop |
@@ -487,7 +533,7 @@ whether an upgrading install has to set it.
 | `hardening_vm_forward_ports` | none (an nftables accept per entry) | `[]` | Only with `bbraft_node_aiproxy_forward` on a hardened host |
 | `swap_encrypt`, `swap_convert_with_running_vms`, `swap_reserve_mib` | none (the `swap` role) | `true`, `false`, `0` | No; applies only when you run the host baseline |
 
-The first row is the only one the upgrade cannot skip.
+The first row is the only one the upgrade cannot skip: run the `postgres` role also when you change nothing.
 
 ## Upgrading from the first release
 
@@ -507,17 +553,22 @@ server still deletes it, so do stop what you cannot lose.
 
 1. **Rehearse** the migrations on a copy of the database
    ([Upgrading the server](#upgrading-the-server)).
-2. **Build** the new binaries and the `ubuntu-24.04-v6` guest image
+2. **Build** the new binaries and the `ubuntu-24.04-v7` guest image
    ([Guest image](guest-image.md)). In the node's inventory add the new image,
    keep the old one, and name the default. Without a name the first id in
    alphabetical order is the default, which is still `v1`:
 
    ```yaml
    bbraft_node_images:
-     - "{{ playbook_dir }}/../../images/out/ubuntu-24.04-v1"
-     - "{{ playbook_dir }}/../../images/out/ubuntu-24.04-v6"
-   bbraft_node_default_image: ubuntu-24.04-v6
+     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v1') | realpath }}"
+     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v7') | realpath }}"
+   bbraft_node_default_image: ubuntu-24.04-v7
    ```
+
+   Install the node binary and the `v7` image together, from the same build. A node
+   from before `v7` skips that image, and a node of this version needs the agent in
+   it to read snapshots, remove SSH keys and wipe a creator's logins. Build the
+   image again if you have a `v7` from a development build.
 
 3. **Preview** both roles:
    `ansible-playbook site.yml --tags bbraft_server,bbraft_node --check --diff`.
@@ -686,15 +737,11 @@ formula, `bbraft_server_gomemlimit_mib` and `bbraft_server_memory_max_mib`.
 
 ### Connections to PostgreSQL
 
-Each role has a pool of the larger of 4 and the CPUs of the host, and some hold
-more connections outside it. `-roles all` on 8 CPUs may hold about 153 connections,
-far more than PostgreSQL's default `max_connections` of 100. In this release the
-[table](server.md#database-connections) says 133 (142 with the edge, 144 with ACME)
-and the role's install check counts 124: both leave out connections the code holds
-(the agent dispatcher's pool and its `LISTEN`, a fourth `logs` lock, and for the
-check also the event streams' pool and `LISTEN`), which the next release corrects.
-The `postgres` role's default of 200 is therefore not enough on large hosts that run
-every role: **set `postgres_max_connections` to 300 or more.** A split install adds the
+Each role has a pool of the larger of 4 and the CPUs of the host, some have a
+second pool of a fixed size, and some hold more connections outside them.
+`-roles all` on 8 CPUs may hold **153** connections (162 with the edge, 164 with
+ACME), more than PostgreSQL's default `max_connections` of 100. The `postgres`
+role sets 300; a split install adds the
 rows of [server.md](server.md#database-connections) for the roles of each
 process and, for several processes, adds the processes. Add 3 for PostgreSQL's
 own reserve and whatever else connects (backups, `psql`, other tools). The

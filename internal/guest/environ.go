@@ -51,8 +51,9 @@ const envFinishTimeout = 30 * time.Second
 // store to revision 0, which the same call repairs:
 //
 //	mark     "applying" appears
-//	scrub    (only with scrub) "current" is withdrawn, old revisions are
-//	         deleted, then the home directory is scrubbed
+//	scrub    (only with scrub or a wipe) "current" is withdrawn, old
+//	         revisions are deleted, then the home directory is scrubbed
+//	wipe     (only with wipe_creator_logins) the creator's logins go
 //	build    the revision directory is filled, without a manifest
 //	link     missing symlinks appear under the home directory; they dangle.
 //	         A path that can't have one is skipped
@@ -252,7 +253,7 @@ func (s *Service) ApplyEnvironment(ctx context.Context, req *guestv1.ApplyEnviro
 		}
 		return nil, applyError(err)
 	}
-	return &nodev1.ApplyEnvironmentResponse{Revision: req.GetRevision(), Skipped: skipped}, nil
+	return &nodev1.ApplyEnvironmentResponse{Revision: req.GetRevision(), Skipped: skipped, Wiped: req.GetWipeCreatorLogins()}, nil
 }
 
 // applyError keeps a status and makes any other error INTERNAL.
@@ -279,7 +280,7 @@ func (e *environStore) repeat(root *os.Root, req *guestv1.ApplyEnvironmentReques
 	if !matchesEnvDigest(digest, req) {
 		return nil, status.Errorf(codes.AlreadyExists, "environment revision %d has other content", req.GetRevision())
 	}
-	res := &nodev1.ApplyEnvironmentResponse{Revision: req.GetRevision()}
+	res := &nodev1.ApplyEnvironmentResponse{Revision: req.GetRevision(), Wiped: set.Manifest.Wiped}
 	for _, sk := range set.Manifest.Skipped {
 		res.Skipped = append(res.Skipped, &nodev1.SkippedFile{Path: sk.Path, Reason: nodev1.SkipReason(sk.Reason)})
 	}
@@ -301,7 +302,8 @@ func (s *Service) applyEnvironment(ctx context.Context, root *os.Root, req *gues
 	}
 
 	scrubbed := make([]nodev1.SkipReason, len(req.GetScrubPaths()))
-	if req.GetScrub() {
+	wipe := req.GetWipeCreatorLogins()
+	if req.GetScrub() || wipe {
 		if err := e.step(ctx, "withdraw"); err != nil {
 			return nil, err
 		}
@@ -314,7 +316,16 @@ func (s *Service) applyEnvironment(ctx context.Context, root *os.Root, req *gues
 		if err := e.step(ctx, "scrub"); err != nil {
 			return nil, err
 		}
-		if err := s.scrubHome(ctx, req.GetScrubPaths(), scrubbed); err != nil {
+		if err := s.scrubHome(ctx, req.GetScrubPaths(), scrubbed, wipe); err != nil {
+			return nil, err
+		}
+	}
+
+	if wipe {
+		if err := e.step(ctx, "wipe"); err != nil {
+			return nil, err
+		}
+		if err := s.wipeLogins(ctx); err != nil {
 			return nil, err
 		}
 	}
@@ -440,9 +451,9 @@ func (e *environStore) remember(links [][]byte) {
 }
 
 // scrubHome scrubs the home directory and sets the reason of every path that
-// was not scrubbed.
-func (s *Service) scrubHome(ctx context.Context, paths []string, reasons []nodev1.SkipReason) error {
-	req := envHomeRequest{Phase: envPhaseScrub, Known: s.environ.known}
+// was not scrubbed. wipe says that wipeLogins follows.
+func (s *Service) scrubHome(ctx context.Context, paths []string, reasons []nodev1.SkipReason, wipe bool) error {
+	req := envHomeRequest{Phase: envPhaseScrub, Known: s.environ.known, Wipe: wipe}
 	var asked []int
 	for i, p := range paths {
 		if reasons[i] = checkSecretPath(p); reasons[i] == nodev1.SkipReason_SKIP_REASON_UNSPECIFIED {
@@ -496,7 +507,8 @@ func (e *environStore) build(root *os.Root, name string, req *guestv1.ApplyEnvir
 	if err := root.Chmod(files, 0o755); err != nil {
 		return nil, err
 	}
-	m := &session.Manifest{Revision: req.GetRevision(), GitCredentials: req.GetGitCredentials()}
+	// Without the wipe done, an apply does not get here.
+	m := &session.Manifest{Revision: req.GetRevision(), GitCredentials: req.GetGitCredentials(), Wiped: req.GetWipeCreatorLogins()}
 	var env, shell bytes.Buffer
 	for _, k := range slices.Sorted(maps.Keys(req.GetEnv())) {
 		v := req.GetEnv()[k]

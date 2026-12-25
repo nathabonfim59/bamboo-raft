@@ -27,8 +27,9 @@ type StartRequest struct {
 
 // StartNeedsEnvironment reports whether only a node with the environment feature
 // can take the start: its environment passes something, or its disk must be
-// scrubbed. The copy named by the request may be another account's: the caller
-// has authorized it, and learns nothing of it but this answer.
+// scrubbed, or rid of its creator's logins or of an SSH key. The copy named by
+// the request may be another account's: the caller has authorized it, and learns
+// nothing of it but this answer.
 //
 // [ErrUnknownEnvironment] is an environment the account does not have,
 // [ErrNotFound] a sandbox, and [ErrSnapshotNotFound] a copy that is gone.
@@ -42,6 +43,9 @@ func (s *Store) StartNeedsEnvironment(ctx context.Context, r StartRequest) (bool
 		var err error
 		if current, err = s.Sandbox(ctx, r.Owner, r.SandboxID); err != nil {
 			return false, err
+		}
+		if held, err := s.needsHold(ctx, current, r.GenerationID != nil); err != nil || held {
+			return held, err
 		}
 		sbx.Disk = current.Disk
 	} else if err := s.ensurePinnable(ctx, r.Owner, r.Environment); err != nil {
@@ -64,13 +68,23 @@ func (s *Store) StartNeedsEnvironment(ctx context.Context, r StartRequest) (bool
 		sbx.Disk = copied.recordFor(r.Owner)
 	}
 	var (
+		who = pinFor{wallet: r.Owner, creator: current.CreatedBy}
 		pin environmentPin
 		err error
 	)
 	if r.SandboxID != "" {
-		pin, err = pinChangeTx(ctx, s.pool, r.Owner, r.Environment, current.EnvironmentVersionID, current.NoEnv)
+		pin, err = pinChangeTx(ctx, s.pool, who, r.Environment, current.EnvironmentVersionID, current.NoEnv)
 	} else {
-		pin, err = pinCreateTx(ctx, s.pool, r.Owner, r.Environment, copied.noEnv)
+		// A create's request does not say who makes it. An environment that was
+		// resolved is one the caller may use, as the copy above; the admission
+		// checks its owner against the creator.
+		who.creator = r.Owner
+		if r.Environment.ID != uuid.Nil() {
+			if who.creator, err = environmentOwner(ctx, s.pool, r.Environment.ID); err != nil {
+				return false, err
+			}
+		}
+		pin, err = pinCreateTx(ctx, s.pool, who, r.Environment, copied.noEnv)
 	}
 	if err != nil {
 		return false, err
@@ -82,5 +96,5 @@ func (s *Store) StartNeedsEnvironment(ctx context.Context, r StartRequest) (bool
 	if scrub, err := needsScrub(ctx, s.pool, sbx); err != nil || scrub {
 		return scrub, err
 	}
-	return versionNeedsNode(ctx, s.pool, r.Owner, sbx.EnvironmentVersionID)
+	return versionNeedsNode(ctx, s.pool, sbx.EnvironmentVersionID)
 }

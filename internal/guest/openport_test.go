@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 	"testing"
@@ -103,10 +104,102 @@ func portHelperContext(t *testing.T) context.Context {
 	return ctx
 }
 
+// portHelperHold binds ip:port with a socket that never listens, without
+// SO_REUSEADDR: a connect there is refused, and the kernel gives the port to
+// no other listener or outgoing connection until the socket is closed.
+func portHelperHold(ip net.IP, port int) (int, error) {
+	family, sa := syscall.AF_INET6, syscall.Sockaddr(&syscall.SockaddrInet6{Port: port, Addr: [16]byte(ip.To16())})
+	if v4 := ip.To4(); v4 != nil {
+		family, sa = syscall.AF_INET, &syscall.SockaddrInet4{Port: port, Addr: [4]byte(v4)}
+	}
+	fd, err := syscall.Socket(family, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return -1, err
+	}
+	if err := syscall.Bind(fd, sa); err != nil {
+		syscall.Close(fd)
+		return -1, err
+	}
+	return fd, nil
+}
+
+// portHelperListen is net.Listen("tcp", address) on a port where the relay
+// can reach no other server: each loopback address it dials that the listener
+// does not have is held until the test ends. A listener's port is free only on
+// its own address, so another test's server can have the same number on the
+// other one.
+func portHelperListen(t *testing.T, address string) (net.Listener, error) {
+	t.Helper()
+	loopbacks := []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
+	for range 20 {
+		ln, err := net.Listen("tcp", address)
+		if err != nil {
+			return nil, err
+		}
+		a := ln.Addr().(*net.TCPAddr)
+		var held []int
+		release := func() {
+			for _, fd := range held {
+				syscall.Close(fd)
+			}
+		}
+		taken := false
+		for _, ip := range loopbacks {
+			if ip.Equal(a.IP) {
+				continue
+			}
+			fd, err := portHelperHold(ip, a.Port)
+			switch {
+			case errors.Is(err, syscall.EADDRINUSE):
+				taken = true
+			case errors.Is(err, syscall.EADDRNOTAVAIL), errors.Is(err, syscall.EAFNOSUPPORT):
+				// No such loopback here: nothing listens on it.
+			case err != nil:
+				release()
+				ln.Close()
+				t.Fatalf("hold %s port %d: %v", ip, a.Port, err)
+			default:
+				held = append(held, fd)
+			}
+		}
+		if !taken {
+			t.Cleanup(release)
+			return ln, nil
+		}
+		release()
+		ln.Close()
+	}
+	t.Fatalf("no port of %s is free on the other loopback addresses", address)
+	return nil, nil
+}
+
+// The port of a portHelperListen listener is refused on the other loopback
+// address, and nobody else can serve it there.
+func TestOpenPortHelperHoldsOtherLoopback(t *testing.T) {
+	ln, err := portHelperListen(t, "[::1]:0")
+	if err != nil {
+		t.Skipf("no loopback listener on [::1]:0: %v", err)
+	}
+	defer ln.Close()
+	v4 := net.JoinHostPort("127.0.0.1", strconv.Itoa(ln.Addr().(*net.TCPAddr).Port))
+	if other, err := net.Listen("tcp4", v4); err == nil {
+		other.Close()
+		t.Errorf("another server could listen on %s", v4)
+	}
+	if conn, err := net.Dial("tcp4", v4); !errors.Is(err, syscall.ECONNREFUSED) {
+		if err == nil {
+			conn.Close()
+		}
+		t.Errorf("dial %s = %v, want connection refused", v4, err)
+	}
+}
+
+// The relay dials 127.0.0.1 first and ::1 only after a refusal, so the ::1
+// case needs 127.0.0.1 to refuse the port (portHelperListen).
 func TestOpenPortLoopback(t *testing.T) {
 	for _, address := range []string{"127.0.0.1:0", "[::1]:0"} {
 		t.Run(address, func(t *testing.T) {
-			ln, err := net.Listen("tcp", address)
+			ln, err := portHelperListen(t, address)
 			if err != nil {
 				t.Skipf("no loopback listener on %s: %v", address, err)
 			}
@@ -135,7 +228,8 @@ func TestOpenPortNotOtherAddresses(t *testing.T) {
 		if !ok || ipn.IP.To4() == nil || ipn.IP.IsLoopback() {
 			continue
 		}
-		if ln, err = net.Listen("tcp", net.JoinHostPort(ipn.IP.String(), "0")); err == nil {
+		// Both loopbacks must refuse the port, whoever else is on this host.
+		if ln, err = portHelperListen(t, net.JoinHostPort(ipn.IP.String(), "0")); err == nil {
 			break
 		}
 	}

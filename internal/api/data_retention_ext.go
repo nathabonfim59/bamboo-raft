@@ -108,7 +108,12 @@ func (h *DataRetentionHandlers) operations(w http.ResponseWriter, r *http.Reques
 		}
 		after = &c
 	}
-	ops, next, err := h.store.ZDROperations(r.Context(), owner, after, limit)
+	scope, apiErr := listScope(r, false)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	ops, next, err := h.store.ZDROperations(r.Context(), owner, scope, after, limit)
 	if err != nil {
 		h.fail(w, r, "list data retention operations", err)
 		return

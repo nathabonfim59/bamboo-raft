@@ -44,6 +44,8 @@ type ResumeRequest struct {
 	FailFast        bool
 	// Environment changes the pinned environment; its zero value keeps it.
 	Environment db.EnvironmentChoice
+	// Person is who resumes ([db.ResumeParams]).
+	Person uuid.UUID
 }
 
 // Resume admits one resume. It reads the sandbox for its pinned node, probes
@@ -158,6 +160,7 @@ func (s *Scheduler) resumeParams(req ResumeRequest) db.ResumeParams {
 		MaxAttempts:     req.MaxAttempts,
 		Environment:     req.Environment,
 		MemorySnapshots: s.memory,
+		Person:          req.Person,
 	}
 }
 

@@ -15,6 +15,7 @@ package node
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"encoding/json/v2"
@@ -30,6 +31,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -109,15 +111,30 @@ func outkChildMain(cfgPath string) int {
 	return 0
 }
 
+// outkLinkWait is how long a call of an outkFollow waits for a link.
+const outkLinkWait = 2 * time.Minute
+
 // outkFollow is a nodev1.NodeClient that calls the node over the hub's
 // current link, so one client survives restarts of the node. A call made
-// while the node is down waits for the next link.
+// while the node is down waits for the next link, at most linkWait: a call
+// without a deadline of its own would else wait until the test binary's limit,
+// which hides what the tests before it found. An Exec without a deadline gets
+// one (kvmBoundExec).
 type outkFollow struct {
 	hub    *nodelink.Hub
 	nodeID string
+
+	linkWait  time.Duration // 0: outkLinkWait
+	execGrace time.Duration // 0: kvmExecGrace
 }
 
+// current returns the client of the node's link. Only the wait for it is
+// bounded here: the call itself has the caller's ctx.
 func (f *outkFollow) current(ctx context.Context) (nodev1.NodeClient, error) {
+	bound := cmp.Or(f.linkWait, outkLinkWait)
+	ctx, cancel := context.WithTimeoutCause(ctx, bound,
+		fmt.Errorf("outk: %s: node %s had no link for %v", outkCallerOfCurrent(), f.nodeID, bound))
+	defer cancel()
 	for {
 		link, err := f.hub.Wait(ctx, f.nodeID)
 		if err != nil {
@@ -129,12 +146,23 @@ func (f *outkFollow) current(ctx context.Context) (nodev1.NodeClient, error) {
 			select {
 			case <-time.After(20 * time.Millisecond):
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, context.Cause(ctx)
 			}
 		default:
 			return link.Client, nil
 		}
 	}
+}
+
+// outkCallerOfCurrent names the NodeClient method that called current.
+func outkCallerOfCurrent() string {
+	pcs := make([]uintptr, 1)
+	if runtime.Callers(3, pcs) == 0 { // Callers, this function, current
+		return "unknown call"
+	}
+	frame, _ := runtime.CallersFrames(pcs).Next()
+	_, name, _ := strings.CutLast(frame.Function, ".")
+	return name
 }
 
 // outkNode is a node child process under test.
@@ -600,7 +628,9 @@ func (f *outkFollow) Exec(ctx context.Context, in *nodev1.ExecRequest, opts ...g
 	if err != nil {
 		return nil, err
 	}
-	return c.Exec(ctx, in, opts...)
+	return kvmBoundExec(ctx, in, cmp.Or(f.execGrace, kvmExecGrace), func(ctx context.Context) (grpc.ServerStreamingClient[nodev1.ExecEvent], error) {
+		return c.Exec(ctx, in, opts...)
+	})
 }
 
 func (f *outkFollow) PutFile(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[nodev1.PutFileRequest, nodev1.PutFileResponse], error) {
@@ -937,6 +967,14 @@ func (f *outkFollow) RemoveSSHKeys(ctx context.Context, in *nodev1.RemoveSSHKeys
 		return nil, err
 	}
 	return c.RemoveSSHKeys(ctx, in, opts...)
+}
+
+func (f *outkFollow) SetSSHIngress(ctx context.Context, in *nodev1.SetSSHIngressRequest, opts ...grpc.CallOption) (*nodev1.VM, error) {
+	c, err := f.current(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return c.SetSSHIngress(ctx, in, opts...)
 }
 
 // TestOutkCutJournals: the cut of a host crash never goes below what the

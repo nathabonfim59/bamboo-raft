@@ -74,6 +74,8 @@ type Manifest struct {
 	Vars           []Entry `json:"vars"`
 	Files          []Entry `json:"files"`
 	Skipped        []Skip  `json:"skipped"`
+	// Wiped says that applying the revision removed the creator's logins.
+	Wiped bool `json:"wiped,omitzero"`
 }
 
 // Entry is a variable (its name) or a secret file (its path under the home

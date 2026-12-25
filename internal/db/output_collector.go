@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -174,14 +175,18 @@ const (
 // it, so installs sharing a database do not block each other.
 const outputJobLockKey = `hashtextextended('bbraft-output:' || current_schema() || ':' || $1, 0)`
 
+// OutputLockJobs returns every OutputJob. One process can hold the locks of all
+// of them at once, each on a connection of its own.
+func OutputLockJobs() []OutputJob {
+	return []OutputJob{OutputMover, OutputSweep, OutputRetention, OutputAgentRetention}
+}
+
 // TryLockOutputJob makes the caller the only one doing job, without waiting:
 // locked is false when another process already is. The lock is a session
 // advisory lock on a dedicated connection, so it also ends if this process
 // dies. release must be called when locked is true.
 func (s *Store) TryLockOutputJob(ctx context.Context, job OutputJob) (release func(), locked bool, err error) {
-	switch job {
-	case OutputMover, OutputSweep, OutputRetention, OutputAgentRetention:
-	default:
+	if !slices.Contains(OutputLockJobs(), job) {
 		return nil, false, fmt.Errorf("db: unknown output job %q", job)
 	}
 	conn, err := pgx.ConnectConfig(ctx, s.pool.Config().ConnConfig)

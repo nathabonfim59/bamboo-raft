@@ -292,17 +292,20 @@ func (c *Collector) dropObject(key string) {
 	}
 }
 
+// removeObject deletes an object that no row will name, within PutTimeout. One
+// it can't delete is left to the sweep.
+func (c *Collector) removeObject(ctx context.Context, key string) {
+	ctx, cancel := context.WithTimeout(ctx, c.o.PutTimeout)
+	defer cancel()
+	if err := c.o.Objects.Delete(ctx, key); err != nil && c.notice("delete") {
+		c.log.Warn("output collector: an unused object was not deleted; the sweep will", "error", err)
+	}
+}
+
 // runJanitor deletes dropped objects until stop is closed, then what is queued,
 // for closeTimeout at most. It is apart from the sessions so that a slow
 // DELETE holds up no output.
 func (c *Collector) runJanitor(stop <-chan struct{}) {
-	remove := func(ctx context.Context, key string) {
-		ctx, cancel := context.WithTimeout(ctx, c.o.PutTimeout)
-		defer cancel()
-		if err := c.o.Objects.Delete(ctx, key); err != nil && c.notice("delete") {
-			c.log.Warn("output collector: an unused object was not deleted; the sweep will", "error", err)
-		}
-	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() {
@@ -316,13 +319,13 @@ func (c *Collector) runJanitor(stop <-chan struct{}) {
 	for {
 		select {
 		case key := <-c.garbage:
-			remove(ctx, key)
+			c.removeObject(ctx, key)
 			continue
 		default:
 		}
 		select {
 		case key := <-c.garbage:
-			remove(ctx, key)
+			c.removeObject(ctx, key)
 		case <-stop:
 			if len(c.garbage) == 0 || ctx.Err() != nil {
 				return

@@ -213,6 +213,76 @@ type fakeJail struct {
 	// settleTools, when set, answers SettleTools; settled counts calls.
 	settleTools func(ctx context.Context) (jailer.ToolReport, error)
 	settled     int
+	// inspectorSpecs records StartInspector calls; onStartInspector runs once
+	// the child exists. settleInspectors, when set, answers SettleInspectors.
+	inspectorSpecs   []jailer.InspectorSpec
+	onStartInspector func(spec jailer.InspectorSpec)
+	settleInspectors func(ctx context.Context) (jailer.ToolReport, error)
+}
+
+// SettleInspectors answers through the settleInspectors hook (nothing to
+// settle by default).
+func (f *fakeJail) SettleInspectors(ctx context.Context) (jailer.ToolReport, error) {
+	f.mu.Lock()
+	hook := f.settleInspectors
+	f.mu.Unlock()
+	if hook != nil {
+		return hook(ctx)
+	}
+	return jailer.ToolReport{}, nil
+}
+
+// StartInspector follows the jailer's inspector rules with a real sleep
+// child: the record id is the attempt's, and noRunErr, retainOnNoRun, postErr
+// and killNoop mean what they do for Start.
+func (f *fakeJail) StartInspector(_ context.Context, spec jailer.InspectorSpec) (jailRun, error) {
+	id := jailer.InspectorID(spec.Attempt)
+	f.mu.Lock()
+	f.inspectorSpecs = append(f.inspectorSpecs, spec)
+	control, err := identityFile(spec.ControlDir)
+	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	serial, err := identityFile(spec.SerialLog)
+	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	rec := jailer.Record{SchemaVersion: 2, SandboxID: id, Attempt: spec.Attempt, Kind: jailer.KindInspector, UID: uint32(os.Getuid()),
+		ControlDev: control.Dev, ControlIno: control.Ino, LogDev: serial.Dev, LogIno: serial.Ino}
+	if err := f.noRunErr; err != nil {
+		if f.retainOnNoRun {
+			f.records[id] = rec
+		}
+		f.mu.Unlock()
+		return nil, err
+	}
+	postErr, onStart, killNoop := f.postErr, f.onStartInspector, f.killNoop
+	f.mu.Unlock()
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	rec.PID = cmd.Process.Pid
+	run := &fakeJailRun{cmd: cmd, record: rec, jail: f, killNoop: killNoop, reaped: make(chan struct{})}
+	f.t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		select {
+		case <-run.reaped:
+		case <-time.After(10 * time.Second):
+			f.t.Errorf("inspector child %d was never reaped by its sole Wait owner", cmd.Process.Pid)
+		}
+	})
+	f.mu.Lock()
+	f.records[id] = rec
+	f.runOf[id] = run
+	f.runs = append(f.runs, run)
+	f.mu.Unlock()
+	if onStart != nil {
+		onStart(spec)
+	}
+	return run, postErr
 }
 
 // SettleTools answers through the settleTools hook (nothing to settle by

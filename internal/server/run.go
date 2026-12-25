@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
-	"net/http"
 	"sync"
 	"time"
 
@@ -86,11 +85,10 @@ type UploadDeps struct {
 
 // RegisterUploads optionally replaces the default upload routes. It receives
 // the root mux, whose routes must each have a rule in api.AuthzRoutes or the
-// role does not start, and the bearer middleware with the action check: the
-// signed-URL receiver must be registered without bearer, while the
-// signed-URL issuer uses it. Nil installs the real api.NewUploadsHandlers
-// routes.
-type RegisterUploads func(mux authz.Mux, bearer func(http.Handler) http.Handler, deps UploadDeps) error
+// role does not start. The mux itself puts the bearer stack around every route
+// whose rule is not public: the signed-URL issuer gets it, the receiver does
+// not. Nil installs the real api.NewUploadsHandlers routes.
+type RegisterUploads func(mux authz.Mux, deps UploadDeps) error
 
 // APIHooks are the route packages added to the api role outside this
 // package.

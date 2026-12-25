@@ -10,9 +10,9 @@ import (
 	"testing"
 )
 
-// TestRemoveStaleQMPSocket proves a crashed QEMU's leftover socket is
-// removed while anything else under qmp.sock is refused and kept.
-func TestRemoveStaleQMPSocket(t *testing.T) {
+// TestRemoveStaleSockets proves a crashed QEMU's leftover sockets are removed
+// while anything else under qmp.sock or tty.sock is refused and kept.
+func TestRemoveStaleSockets(t *testing.T) {
 	for _, tt := range []struct {
 		name   string
 		make   func(t *testing.T, p string)
@@ -40,31 +40,33 @@ func TestRemoveStaleQMPSocket(t *testing.T) {
 			}
 		}},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			s, id := phase2TestVM(t, nil)
-			p := filepath.Join(s.VMDir(id), QMPSocketName)
-			tt.make(t, p)
-			err := s.RemoveStaleQMPSocket(id)
-			_, lerr := os.Lstat(p)
-			if tt.reason == "" {
-				if err != nil {
-					t.Fatalf("RemoveStaleQMPSocket: %v", err)
+		for _, name := range []string{QMPSocketName, SerialSocketName} {
+			t.Run(tt.name+"/"+name, func(t *testing.T) {
+				s, id := phase2TestVM(t, nil)
+				p := filepath.Join(s.VMDir(id), name)
+				tt.make(t, p)
+				err := s.RemoveStaleSockets(id)
+				_, lerr := os.Lstat(p)
+				if tt.reason == "" {
+					if err != nil {
+						t.Fatalf("RemoveStaleSockets: %v", err)
+					}
+					if !errors.Is(lerr, fs.ErrNotExist) {
+						t.Fatalf("%s still present after removal: %v", p, lerr)
+					}
+					return
 				}
-				if !errors.Is(lerr, fs.ErrNotExist) {
-					t.Fatalf("%s still present after removal: %v", p, lerr)
+				if err == nil || !strings.Contains(err.Error(), tt.reason) {
+					t.Fatalf("RemoveStaleSockets = %v, want %q", err, tt.reason)
 				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tt.reason) {
-				t.Fatalf("RemoveStaleQMPSocket = %v, want %q", err, tt.reason)
-			}
-			if lerr != nil {
-				t.Fatalf("refused %s was not kept: %v", p, lerr)
-			}
-		})
+				if lerr != nil {
+					t.Fatalf("refused %s was not kept: %v", p, lerr)
+				}
+			})
+		}
 	}
 	s, _ := phase2TestVM(t, nil)
-	if err := s.RemoveStaleQMPSocket("../escape"); err == nil {
-		t.Fatal("RemoveStaleQMPSocket accepted an invalid id")
+	if err := s.RemoveStaleSockets("../escape"); err == nil {
+		t.Fatal("RemoveStaleSockets accepted an invalid id")
 	}
 }

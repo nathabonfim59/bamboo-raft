@@ -39,7 +39,9 @@ const commandNDJSONMediaType = "application/x-ndjson"
 // The request's API key is read again while the stream runs
 // ([auth.WatchKey]). Once it is revoked or expires the Exec RPC is
 // canceled, which ends the command as a caller that left would, and the
-// stream ends with an api_key_revoked or api_key_expired error frame.
+// stream ends with an api_key_revoked or api_key_expired error frame. A
+// teammate's stream, and the command with it, ends the same way with
+// sandbox_private within 15 seconds after they lose the use of the sandbox.
 func (h *commandsHandler) serveStream(w http.ResponseWriter, r *http.Request, client nodev1.NodeClient, execRequest *nodev1.ExecRequest, run *commandRun) {
 	ctx, cancel := h.executionContext(r, execRequest)
 	defer cancel()

@@ -364,9 +364,11 @@ type FilesHandlers struct {
 	FindInFiles http.HandlerFunc
 	// ReplaceInFiles serves POST FilesReplacePath.
 	ReplaceInFiles http.HandlerFunc
+	// Artifact serves GET ArtifactPath.
+	Artifact http.HandlerFunc
 }
 
-// filesService is the shared state behind the eight handlers. It holds no
+// filesService is the shared state behind the file handlers. It holds no
 // per-request or process-global state.
 type filesService struct {
 	lookup        CommandTargetLookup
@@ -376,7 +378,7 @@ type filesService struct {
 	readyPoll     time.Duration
 }
 
-// NewFilesHandlers validates opts and returns the eight file handlers. The
+// NewFilesHandlers validates opts and returns the file handlers. The
 // caller registers them with [RegisterFiles] or by pairing each handler with
 // its pinned method and path.
 func NewFilesHandlers(opts FilesOptions) (FilesHandlers, error) {
@@ -417,6 +419,7 @@ func NewFilesHandlers(opts FilesOptions) (FilesHandlers, error) {
 		SearchFiles:        service.searchFiles,
 		FindInFiles:        service.findInFiles,
 		ReplaceInFiles:     service.replaceInFiles,
+		Artifact:           service.artifact,
 	}, nil
 }
 
@@ -442,4 +445,5 @@ func RegisterFiles(mux authz.Mux, h FilesHandlers) {
 	handle("GET "+FilesSearchPath, h.SearchFiles)
 	handle("GET "+FilesFindPath, h.FindInFiles)
 	handle("POST "+FilesReplacePath, h.ReplaceInFiles)
+	handle("GET "+ArtifactPath, h.Artifact)
 }

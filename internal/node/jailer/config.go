@@ -26,14 +26,16 @@ const (
 	InitrdName     = "initrd"
 	VhostVsockName = "vhost-vsock"
 
-	// GuestQMPPath and GuestSerialPath are the only control paths QEMU needs
-	// inside the chroot. The host QMP socket is qmp.sock in the pinned control
-	// directory supplied in LaunchSpec.ControlDir. GuestLazyPath is the node's
-	// NBD export socket (lazy.sock in the same directory) that a
-	// LaunchSpec.Lazy launch's lazy block node connects to.
-	GuestQMPPath    = "/control/qmp.sock"
-	GuestSerialPath = "/serial.log"
-	GuestLazyPath   = "/control/lazy.sock"
+	// GuestQMPPath and GuestConsolePath are the sockets QEMU serves inside the
+	// chroot: qmp.sock and tty.sock in the pinned control directory supplied in
+	// LaunchSpec.ControlDir. GuestLazyPath is the node's NBD export socket
+	// (lazy.sock in the same directory) that a LaunchSpec.Lazy launch's lazy
+	// block node connects to. GuestSerialPath is where the node's console log
+	// is attached; only a QEMU launched by an older node opens it.
+	GuestQMPPath     = "/control/qmp.sock"
+	GuestConsolePath = "/control/tty.sock"
+	GuestSerialPath  = "/serial.log"
+	GuestLazyPath    = "/control/lazy.sock"
 
 	maxDescriptorName = 32
 	maxDescriptors    = 64
@@ -223,7 +225,7 @@ func (l Limits) Validate() error {
 
 // LaunchSpec describes a jailed QEMU exec. Args excludes argv0 and must use
 // only the supported option forms documented on validateArgs: chroot paths
-// GuestQMPPath and GuestSerialPath, and /proc/self/fd/N for inherited files.
+// GuestQMPPath and GuestConsolePath, and /proc/self/fd/N for inherited files.
 // The caller closes Files, ControlDir and SerialLog after Start returns; the
 // jailer never takes ownership of those descriptors.
 type LaunchSpec struct {
@@ -256,8 +258,9 @@ type LaunchSpec struct {
 	// Start clones its mount, non-recursively and nosuid/nodev/noexec, and
 	// the helper attaches that clone at /control.
 	ControlDir *os.File
-	// SerialLog is a pinned per-VM regular file, attached at /serial.log the
-	// same way as ControlDir.
+	// SerialLog is the node's pinned per-VM console log, a regular file
+	// attached at /serial.log the same way as ControlDir. It stays the node's:
+	// the VM's uid can't open it.
 	SerialLog *os.File
 	Limits    Limits
 	Stdout    io.Writer
@@ -294,6 +297,10 @@ type LaunchSpec struct {
 	// Manager.Start from SetMachine and never by a caller. Empty accepts the
 	// q35 alias. Maintenance launches always use the alias.
 	machine string
+	// recovered marks the argv of a QEMU that already runs, not one to launch.
+	// An older node may have launched it, so argOldChardev is accepted too. A
+	// launch never sets it.
+	recovered bool
 }
 
 // Validate checks the spec exactly as Start does before any reservation:

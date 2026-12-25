@@ -560,6 +560,16 @@ func TestCheckFiles(t *testing.T) {
 			},
 			want: "already exists",
 		},
+		{
+			name: "existing console socket",
+			mutate: func(t *testing.T, c *Config) {
+				t.Helper()
+				if err := os.WriteFile(c.SerialSocketPath(), []byte("stale"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "already exists",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -574,6 +584,45 @@ func TestCheckFiles(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("checkFiles = %v, want error containing %q", err, tt.want)
+			}
+		})
+	}
+}
+
+// TestCheckFilesSocketPathLimit: a unix socket path has at most 107 bytes
+// (sun_path is 108 with its NUL), and both of QEMU's sockets are held to it.
+func TestCheckFilesSocketPathLimit(t *testing.T) {
+	const limit = 107
+	for _, tt := range []struct {
+		name string
+		over int
+		want string
+	}{
+		{name: "at the limit", over: 0},
+		{name: "one over", over: 1, want: "too long"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := testConfig(t)
+			parent, err := os.MkdirTemp("/tmp", "bbraft-sun-")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { os.RemoveAll(parent) })
+			longest := max(len(QMPFilename), len(SerialSocketFilename))
+			cfg.WorkDir = filepath.Join(parent, strings.Repeat("x", limit+tt.over-len(parent)-2-longest))
+			if err := os.Mkdir(cfg.WorkDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfg.DiskPath = filepath.Join(cfg.WorkDir, "root.qcow2")
+			if err := os.WriteFile(cfg.DiskPath, []byte("test"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := max(len(cfg.QMPPath()), len(cfg.SerialSocketPath())); got != limit+tt.over {
+				t.Fatalf("the longest socket path has %d bytes, want %d", got, limit+tt.over)
+			}
+			err = cfg.checkFiles()
+			if tt.want == "" && err != nil || tt.want != "" && (err == nil || !strings.Contains(err.Error(), tt.want)) {
+				t.Fatalf("checkFiles = %v, want %q", err, tt.want)
 			}
 		})
 	}

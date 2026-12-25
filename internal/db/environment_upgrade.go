@@ -125,12 +125,15 @@ func upgradeAllowedTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, up UpgradeTar
 			return ErrUpgradeExpired
 		}
 	}
+	// Two versions of one environment have one owner. The creator of a sandbox may
+	// have left the organization since the job was queued: then nothing moves.
 	var newer bool
 	err := tx.QueryRow(ctx, `
-		SELECT t.number > p.number FROM environment_versions p, environment_versions t
-		WHERE p.id = $1 AND t.id = $2 AND p.owner_id = $3 AND t.owner_id = $3
-		  AND t.environment_id = p.environment_id`,
-		*sbx.EnvironmentVersionID, up.Version, sbx.OwnerID).Scan(&newer)
+		SELECT t.number > v.number FROM sandboxes s
+		JOIN environment_versions v ON v.id = s.environment_version_id
+		JOIN environment_versions t ON t.id = $2 AND t.environment_id = v.environment_id
+		WHERE s.id = $1 AND `+pinUpgradeSQL,
+		sbx.ID, up.Version).Scan(&newer)
 	if errors.Is(err, pgx.ErrNoRows) || err == nil && !newer {
 		return ErrUpgradeStale
 	}
@@ -156,7 +159,7 @@ func movePinTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, r EnvironmentRecord)
 		UPDATE sandboxes s SET environment_version_id = $2
 		WHERE s.id = $1 AND EXISTS (
 			SELECT 1 FROM environment_versions p, environment_versions t
-			WHERE p.id = s.environment_version_id AND t.id = $2 AND t.owner_id = s.owner_id
+			WHERE p.id = s.environment_version_id AND t.id = $2
 			  AND t.environment_id = p.environment_id AND t.number > p.number)`,
 		sbx.ID, *r.PinTo)
 	if err != nil {
@@ -170,10 +173,14 @@ func movePinTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, r EnvironmentRecord)
 
 // CheckUpgradeFits reports, as a *[environments.ValidationError], whether the
 // target version's variables and the sandbox's own env are over the limits of the
-// node contract together. It reads and decrypts, so call it outside a
-// transaction.
+// node contract together. owner is the sandbox's wallet; the version may be its
+// creator's. It reads and decrypts, so call it outside a transaction.
 func (s *Store) CheckUpgradeFits(ctx context.Context, owner uuid.UUID, sandboxID string, version uuid.UUID) error {
-	vars, err := s.versionVariables(ctx, owner, version)
+	target, err := sandboxVersion(ctx, s.pool, owner, sandboxID, version)
+	if err != nil {
+		return err
+	}
+	vars, err := s.versionVariables(ctx, target.OwnerID, version)
 	if err != nil || len(vars) == 0 {
 		return err
 	}
@@ -204,7 +211,9 @@ func (s *Store) versionVariables(ctx context.Context, owner, version uuid.UUID) 
 	return cfg.Variables()
 }
 
-// UpgradeRequest says which sandboxes of the account move to which version.
+// UpgradeRequest says which sandboxes move to which version. Owner is the
+// environment's: the request reaches the sandboxes in its wallet and, for a
+// person, those they made in an organization they are a member of.
 type UpgradeRequest struct {
 	Owner       uuid.UUID
 	Environment uuid.UUID
@@ -215,6 +224,10 @@ type UpgradeRequest struct {
 	// selects nothing.
 	AgentIDs      []string
 	AgentIDsGiven bool
+	// CreatedBy, when not zero, restricts the selection to the sandboxes that
+	// person made, and makes any other selected id [ErrUnknownAgent]: a member of
+	// an org upgrades their own sandboxes only.
+	CreatedBy uuid.UUID
 	// LiveOnly selects running sandboxes only: the push of a saved configuration
 	// leaves the stopped ones on their version.
 	LiveOnly bool
@@ -244,8 +257,35 @@ type UpgradeAccepted struct {
 // MaxLiveEnvironmentJobs is how many queued and running sandbox.environment jobs
 // one account may have. A request that would queue more leaves the sandboxes it
 // has no room for as failed with [UpgradeReasonUnavailable] (and their event):
-// the queue of an account never grows without bound, whatever its requests do.
+// the queue of an account never grows without bound, whatever its requests do. A
+// job counts for the wallet of its sandbox, so a member's change of their own
+// environment or keys uses the organization's room for the sandboxes they made
+// there.
 const MaxLiveEnvironmentJobs = 2000
+
+// environmentJobRoomTx returns how many more sandbox.environment jobs each of the
+// wallets may have, by wallet id as text. Whoever queues jobs for a wallet waits
+// here for the others until it commits, so the room is read and used without
+// another request spending it between. The locks are taken in the order of the
+// ids, after the sandbox rows, so that no two requests wait for each other.
+func environmentJobRoomTx(ctx context.Context, tx pgx.Tx, wallets []uuid.UUID) (map[string]int, error) {
+	ids := uuidTexts(wallets)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	room := make(map[string]int, len(ids))
+	for _, id := range ids {
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':environment-jobs:' || $1::text, 0))`, id); err != nil {
+			return nil, fmtError("lock environment jobs", err)
+		}
+		var live int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM jobs
+			WHERE owner_id = $1::text::uuid AND kind = $2 AND state IN ('queued', 'running')`, id, JobEnvironment).Scan(&live); err != nil {
+			return nil, fmtError("count live environment jobs", err)
+		}
+		room[id] = max(MaxLiveEnvironmentJobs-live, 0)
+	}
+	return room, nil
+}
 
 // stateLists for the selection.
 var (
@@ -253,25 +293,42 @@ var (
 	upgradeBusyStates = []SandboxState{StateInit, StateProvisioning, StateProvisioned, StateCloning, StateArchiving}
 )
 
-// upgradeScope is the account's own sandboxes of one environment that are not
-// noEnv, with the version each is pinned to (p). It takes $1 (owner) and $2
-// (environment). upgradeSelect narrows it to what a request moves, the count of a
-// push reads all of it: one text for "whose sandboxes".
+// upgradeScope is the sandboxes of one environment that are not noEnv, with the
+// version each is pinned to (v), and that may be given a newer one: those in the
+// wallet of the environment's owner and those its owner made in an organization
+// (pinUpgradeSQL). It takes $1 (the environment's owner) and $2 (environment).
+// upgradeSelect narrows it to what a request moves, the count of a push reads all
+// of it: one text for "whose sandboxes".
 const upgradeScope = `
 	FROM sandboxes s
-	JOIN environment_versions p ON p.id = s.environment_version_id AND p.owner_id = s.owner_id
-	WHERE s.owner_id = $1 AND s.deleted_at IS NULL AND NOT s.no_env
-	  AND p.environment_id = $2`
+	JOIN environment_versions v ON v.id = s.environment_version_id
+	WHERE v.owner_id = $1 AND s.deleted_at IS NULL AND NOT s.no_env
+	  AND v.environment_id = $2 AND ` + pinUpgradeSQL + upgradeCreatorMayUse
+
+// upgradeCreatorMayUse keeps every sandbox of a person's environment, and of an
+// organization's only those whose creator is a member who may use it now. A saved
+// change never reaches the sandbox of someone taken off the list or out of the
+// org: it keeps the values it has. It is part of the statement that picks the
+// sandboxes, so it is read in that transaction.
+const upgradeCreatorMayUse = `
+	  AND EXISTS (SELECT 1 FROM environments e JOIN accounts o ON o.id = e.owner_id
+		WHERE e.id = v.environment_id AND (o.kind <> 'org' OR EXISTS (
+			SELECT 1 FROM org_members m
+			WHERE m.org_id = s.owner_id AND m.account_id = s.created_by
+			  AND (NOT e.access_restricted OR m.role IN ('owner', 'admin') OR EXISTS (
+				SELECT 1 FROM environment_access_members a
+				WHERE a.environment_id = e.id AND a.account_id = s.created_by)))))`
 
 const upgradeSelect = upgradeScope + `
-	  AND p.number < $3
+	  AND v.number < $3
 	  AND ($4::text[] IS NULL OR s.id = ANY ($4::text[]))`
 
 // AcceptEnvironmentUpgrade moves the stopped sandboxes of the selection and
 // queues one sandbox.environment job for each running one, in one transaction.
-// The selection is the account's own sandboxes, not noEnv, pinned to an older
-// version of the environment; others are never touched. A selected id that is not
-// a live sandbox of the account is [ErrUnknownAgent] and nothing is written; an
+// The selection is the sandboxes the environment reaches (upgradeScope), not
+// noEnv, pinned to an older version of it (with [UpgradeRequest.CreatedBy], only
+// those that person made); others are never touched. A selected id that is not a live
+// sandbox the request may select is [ErrUnknownAgent] and nothing is written; an
 // environment that is not the account's, or is deleted, is [ErrNotFound]. A lock
 // wait that runs out is a [IsLockTimeout] error and nothing is written.
 func (s *Store) AcceptEnvironmentUpgrade(ctx context.Context, req UpgradeRequest) (UpgradeAccepted, error) {
@@ -289,7 +346,7 @@ func (s *Store) AcceptEnvironmentUpgrade(ctx context.Context, req UpgradeRequest
 	out := UpgradeAccepted{Target: target}
 	var ids []string
 	if req.AgentIDsGiven {
-		if ids, err = s.checkAgents(ctx, req.Owner, req.AgentIDs); err != nil {
+		if ids, err = s.checkAgents(ctx, req.Owner, req.CreatedBy, req.AgentIDs); err != nil {
 			return UpgradeAccepted{}, err
 		}
 		if len(ids) == 0 {
@@ -309,7 +366,7 @@ func (s *Store) AcceptEnvironmentUpgrade(ctx context.Context, req UpgradeRequest
 		}
 		// One read of the selection, so that no sandbox falls between two reads
 		// that see it in different states.
-		candidates, err := selectUpgradeTx(ctx, tx, req.Owner, env.ID, target, ids)
+		candidates, err := selectUpgradeTx(ctx, tx, req, env.ID, target, ids)
 		if err != nil {
 			return err
 		}
@@ -321,7 +378,7 @@ func (s *Store) AcceptEnvironmentUpgrade(ctx context.Context, req UpgradeRequest
 					archived = append(archived, c.id)
 				}
 			}
-			moved, over, gone, err := s.moveStoppedTx(ctx, tx, req.Owner, target, vars, archived)
+			moved, over, gone, err := s.moveStoppedTx(ctx, tx, target, vars, archived)
 			if err != nil {
 				return err
 			}
@@ -341,7 +398,7 @@ func (s *Store) AcceptEnvironmentUpgrade(ctx context.Context, req UpgradeRequest
 		for _, f := range failed {
 			out.Selected = append(out.Selected, f.id)
 		}
-		return insertUpgradeFailuresTx(ctx, tx, req.Owner, target.Number, failed)
+		return insertUpgradeFailuresTx(ctx, tx, target.Number, failed)
 	})
 	if err != nil {
 		return UpgradeAccepted{}, err
@@ -365,9 +422,10 @@ func (s *Store) targetVersion(ctx context.Context, req UpgradeRequest, env Envir
 }
 
 // checkAgents returns the distinct ids, or [ErrUnknownAgent] when one is not a
-// live sandbox of the account. One statement; a foreign id and an unknown one
-// are alike.
-func (s *Store) checkAgents(ctx context.Context, owner uuid.UUID, in []string) ([]string, error) {
+// live sandbox in the account's wallet or one the person made in an organization
+// they are a member of (and, with a creator, one they made). One statement; a
+// foreign id, a teammate's and an unknown one are alike.
+func (s *Store) checkAgents(ctx context.Context, owner, creator uuid.UUID, in []string) ([]string, error) {
 	ids := slices.Clone(in)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
@@ -376,8 +434,10 @@ func (s *Store) checkAgents(ctx context.Context, owner uuid.UUID, in []string) (
 	}
 	var n int
 	if err := s.pool.QueryRow(ctx, `
-		SELECT count(*) FROM sandboxes WHERE owner_id = $1 AND deleted_at IS NULL AND id = ANY ($2::text[])`,
-		owner, ids).Scan(&n); err != nil {
+		SELECT count(*) FROM sandboxes s WHERE s.deleted_at IS NULL AND s.id = ANY ($2::text[])
+			AND (s.owner_id = $1 OR s.created_by = $1 AND `+creatorMemberSQL+`)
+			AND ($3::uuid IS NULL OR s.created_by = $3)`,
+		owner, ids, creatorFilter(creator)).Scan(&n); err != nil {
 		return nil, fmtError("check selected sandboxes", err)
 	}
 	if n != len(ids) {
@@ -391,25 +451,35 @@ type upgradeFailure struct{ id, reason string }
 // upgradeCandidate is one sandbox of a selection as one read saw it.
 type upgradeCandidate struct {
 	id         string
+	wallet     uuid.UUID
 	state      SandboxState
 	node       *string
 	generation int64
 }
 
-// selectUpgradeTx reads the selection once: the account's sandboxes of the
-// environment that are older than the target and not noEnv, in a state a request
-// can do something about (stopped, running, or on its way).
-func selectUpgradeTx(ctx context.Context, tx pgx.Tx, owner, environment uuid.UUID, target EnvironmentVersion, ids []string) ([]upgradeCandidate, error) {
+// creatorFilter is a creator as a query argument: nil (any) for the zero id.
+func creatorFilter(creator uuid.UUID) any {
+	if creator == uuid.Nil() {
+		return nil
+	}
+	return creator
+}
+
+// selectUpgradeTx reads the selection once: the sandboxes the environment reaches
+// that are older than the target and not noEnv, in a state a request can do
+// something about (stopped, running, or on its way).
+func selectUpgradeTx(ctx context.Context, tx pgx.Tx, req UpgradeRequest, environment uuid.UUID, target EnvironmentVersion, ids []string) ([]upgradeCandidate, error) {
 	states := append(slices.Clone(upgradeLiveStates), upgradeBusyStates...)
 	states = append(states, StateArchived)
-	rows, err := tx.Query(ctx, `SELECT s.id, s.state, s.node_id, s.lifecycle_generation `+upgradeSelect+`
-		AND s.state = ANY ($5::text[]) ORDER BY s.id`, owner, environment, target.Number, ids, statesToStrings(states))
+	rows, err := tx.Query(ctx, `SELECT s.id, s.owner_id, s.state, s.node_id, s.lifecycle_generation `+upgradeSelect+`
+		AND s.state = ANY ($5::text[]) AND ($6::uuid IS NULL OR s.created_by = $6) ORDER BY s.id`,
+		req.Owner, environment, target.Number, ids, statesToStrings(states), creatorFilter(req.CreatedBy))
 	if err != nil {
 		return nil, fmtError("read selected sandboxes", err)
 	}
 	out, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (upgradeCandidate, error) {
 		var c upgradeCandidate
-		return c, row.Scan(&c.id, &c.state, &c.node, &c.generation)
+		return c, row.Scan(&c.id, &c.wallet, &c.state, &c.node, &c.generation)
 	})
 	if err != nil {
 		return nil, fmtError("read selected sandboxes", err)
@@ -424,39 +494,43 @@ func selectUpgradeTx(ctx context.Context, tx pgx.Tx, owner, environment uuid.UUI
 // the request counts them as failed (busy). A row that is deleted, noEnv or not
 // older than the target any more when the lock is had is in none of the three lists
 // and in no count either: it is not part of this request any more, which is right.
-func (s *Store) moveStoppedTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, target EnvironmentVersion, vars map[string]string, ids []string) (moved, over, gone []string, err error) {
+// Each sandbox's env and memory are its own wallet's, whoever owns the version.
+func (s *Store) moveStoppedTx(ctx context.Context, tx pgx.Tx, target EnvironmentVersion, vars map[string]string, ids []string) (moved, over, gone []string, err error) {
 	if len(ids) == 0 {
 		return nil, nil, nil, nil
 	}
 	rows, err := tx.Query(ctx, `
-		SELECT s.id, s.state, s.env_sealed
+		SELECT s.id, s.owner_id, s.state, s.env_sealed
 		FROM sandboxes s
-		JOIN environment_versions p ON p.id = s.environment_version_id AND p.owner_id = s.owner_id
-		WHERE s.id = ANY ($1::text[]) AND s.owner_id = $2 AND s.deleted_at IS NULL AND NOT s.no_env
-		  AND p.environment_id = $3 AND p.number < $4
-		ORDER BY s.id FOR UPDATE OF s`, ids, owner, target.EnvironmentID, target.Number)
+		JOIN environment_versions v ON v.id = s.environment_version_id
+		WHERE s.id = ANY ($1::text[]) AND s.deleted_at IS NULL AND NOT s.no_env
+		  AND v.environment_id = $2 AND v.number < $3 AND `+pinUpgradeSQL+`
+		ORDER BY s.id FOR UPDATE OF s`, ids, target.EnvironmentID, target.Number)
 	if err != nil {
 		return nil, nil, nil, fmtError("read stopped sandboxes", err)
 	}
 	type candidate struct {
 		id     string
+		wallet uuid.UUID
 		state  SandboxState
 		sealed []byte
 	}
 	candidates, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (candidate, error) {
 		var c candidate
-		return c, row.Scan(&c.id, &c.state, &c.sealed)
+		return c, row.Scan(&c.id, &c.wallet, &c.state, &c.sealed)
 	})
 	if err != nil {
 		return nil, nil, nil, fmtError("read stopped sandboxes", err)
 	}
+	wallets := map[string]uuid.UUID{}
 	for _, c := range candidates {
+		wallets[c.id] = c.wallet
 		if c.state != StateArchived {
 			gone = append(gone, c.id)
 			continue
 		}
 		if len(vars) > 0 && c.sealed != nil {
-			own, err := s.sealedSandboxEnv(c.sealed, owner, c.id)
+			own, err := s.sealedSandboxEnv(c.sealed, c.wallet, c.id)
 			if err != nil {
 				return nil, nil, nil, err
 			}
@@ -480,7 +554,7 @@ func (s *Store) moveStoppedTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, t
 	}
 	// Their RAM had the old version: an upgrade of a stopped sandbox erases it.
 	for _, id := range moved {
-		if _, err := s.eraseMemoryTx(ctx, tx, MemoryOfSandbox(owner, id), MemoryRefusedEnvironment); err != nil {
+		if _, err := s.eraseMemoryTx(ctx, tx, MemoryOfSandbox(wallets[id], id), MemoryRefusedEnvironment); err != nil {
 			return nil, nil, nil, err
 		}
 	}
@@ -489,13 +563,14 @@ func (s *Store) moveStoppedTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, t
 
 // MoveStoppedPin moves the pin of one sandbox that was running when its upgrade
 // was accepted and has stopped since. moved is false when it is no longer
-// archived, no longer older than the target, or over the limits (over).
+// archived, no longer older than the target, or over the limits (over). owner is
+// the sandbox's wallet; the version may be its creator's.
 func (s *Store) MoveStoppedPin(ctx context.Context, owner uuid.UUID, sandboxID string, version uuid.UUID) (moved, over bool, err error) {
-	target, err := s.EnvironmentVersion(ctx, owner, version)
+	target, err := sandboxVersion(ctx, s.pool, owner, sandboxID, version)
 	if err != nil {
 		return false, false, err
 	}
-	vars, err := s.versionVariables(ctx, owner, version)
+	vars, err := s.versionVariables(ctx, target.OwnerID, version)
 	if err != nil {
 		return false, false, err
 	}
@@ -503,7 +578,7 @@ func (s *Store) MoveStoppedPin(ctx context.Context, owner uuid.UUID, sandboxID s
 		if err := setLockTimeoutTx(ctx, tx); err != nil {
 			return err
 		}
-		done, tooBig, _, err := s.moveStoppedTx(ctx, tx, owner, target, vars, []string{sandboxID})
+		done, tooBig, _, err := s.moveStoppedTx(ctx, tx, target, vars, []string{sandboxID})
 		moved, over = len(done) == 1, len(tooBig) == 1
 		return err
 	})
@@ -527,9 +602,13 @@ func queueLiveTx(ctx context.Context, tx pgx.Tx, req UpgradeRequest, target Envi
 	out.NotAfter = notAfter
 	type liveJob struct {
 		sandbox, payload string
+		wallet           uuid.UUID
 		generation       int64
 	}
-	var jobs []liveJob
+	var (
+		jobs    []liveJob
+		wallets []uuid.UUID
+	)
 	for _, c := range candidates {
 		if !readyishState(c.state) || c.node == nil {
 			*failed = append(*failed, upgradeFailure{c.id, UpgradeReasonBusy})
@@ -541,16 +620,16 @@ func queueLiveTx(ctx context.Context, tx pgx.Tx, req UpgradeRequest, target Envi
 		if err != nil {
 			return fmtError("encode job payload", err)
 		}
-		jobs = append(jobs, liveJob{sandbox: c.id, payload: payload, generation: c.generation})
+		jobs = append(jobs, liveJob{sandbox: c.id, payload: payload, wallet: c.wallet, generation: c.generation})
+		wallets = append(wallets, c.wallet)
 	}
 	if len(jobs) == 0 {
 		return nil
 	}
-	// Requests of one account queue one after the other from here: the room that
-	// the cap leaves is read and used without another request spending it between.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended(current_schema() || ':environment-jobs:' || $1::text, 0))`,
-		req.Owner.String()); err != nil {
-		return fmtError("lock environment jobs", err)
+	// Requests for one wallet queue one after the other from here.
+	room, err := environmentJobRoomTx(ctx, tx, wallets)
+	if err != nil {
+		return err
 	}
 	// A sandbox that has a live job for this target and boot is joined, not
 	// queued again: it costs no room.
@@ -571,24 +650,20 @@ func queueLiveTx(ctx context.Context, tx pgx.Tx, req UpgradeRequest, target Envi
 	if err != nil {
 		return fmtError("read live environment jobs", err)
 	}
-	var live int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM jobs
-		WHERE owner_id = $1 AND kind = $2 AND state IN ('queued', 'running')`, req.Owner, JobEnvironment).Scan(&live); err != nil {
-		return fmtError("count live environment jobs", err)
-	}
-	room := max(MaxLiveEnvironmentJobs-live, 0)
-	var jobSandboxes, payloads, jobIDs []string
+	var jobSandboxes, jobOwners, payloads, jobIDs []string
 	for _, j := range jobs {
+		owner := j.wallet.String()
 		if !slices.Contains(joined, j.sandbox) {
-			if room == 0 {
-				// The queue of the account is full: this one is not queued, and says so.
+			if room[owner] == 0 {
+				// The queue of the wallet is full: this one is not queued, and says so.
 				*failed = append(*failed, upgradeFailure{j.sandbox, UpgradeReasonUnavailable})
 				continue
 			}
-			room--
+			room[owner]--
 		}
 		out.Selected = append(out.Selected, j.sandbox)
-		jobIDs, jobSandboxes, payloads = append(jobIDs, uuid.NewV7().String()), append(jobSandboxes, j.sandbox), append(payloads, j.payload)
+		jobIDs, jobSandboxes = append(jobIDs, uuid.NewV7().String()), append(jobSandboxes, j.sandbox)
+		jobOwners, payloads = append(jobOwners, owner), append(payloads, j.payload)
 	}
 	if len(jobIDs) == 0 {
 		return nil
@@ -599,11 +674,12 @@ func queueLiveTx(ctx context.Context, tx pgx.Tx, req UpgradeRequest, target Envi
 	}
 	// ON CONFLICT is the join: the row that is there gets one more waiter and the
 	// later of the two deadlines. In the order of the sandbox ids, so that two
-	// requests never wait for each other's rows in opposite orders.
+	// requests never wait for each other's rows in opposite orders. A job is the
+	// sandbox's wallet's: its worker's fence compares the two.
 	rows, err = tx.Query(ctx, `
 		INSERT INTO jobs (id, kind, owner_id, sandbox_id, payload, max_attempts)
-		SELECT u.job::uuid, $1, $2, u.sandbox, u.payload::jsonb, $3
-		FROM unnest($4::text[], $5::text[], $6::text[]) AS u(job, sandbox, payload)
+		SELECT u.job::uuid, $1, u.owner::uuid, u.sandbox, u.payload::jsonb, $3
+		FROM unnest($4::text[], $5::text[], $6::text[], $2::text[]) AS u(job, sandbox, payload, owner)
 		ORDER BY u.sandbox
 		ON CONFLICT (sandbox_id, (payload->>'Target'), (payload->>'Generation'))
 		WHERE kind = 'sandbox.environment' AND state IN ('queued', 'running') AND payload->>'Target' IS NOT NULL
@@ -611,7 +687,7 @@ func queueLiveTx(ctx context.Context, tx pgx.Tx, req UpgradeRequest, target Envi
 			payload = jobs.payload || jsonb_build_object('NotAfterMs', GREATEST(
 				COALESCE((jobs.payload->>'NotAfterMs')::bigint, 0), (EXCLUDED.payload->>'NotAfterMs')::bigint))
 		RETURNING id`,
-		JobEnvironment, req.Owner, attempts, jobIDs, jobSandboxes, payloads)
+		JobEnvironment, jobOwners, attempts, jobIDs, jobSandboxes, payloads)
 	if err != nil {
 		return fmtError("enqueue upgrade jobs", err)
 	}
@@ -626,8 +702,8 @@ func queueLiveTx(ctx context.Context, tx pgx.Tx, req UpgradeRequest, target Envi
 }
 
 // insertUpgradeFailuresTx writes the failure event of every sandbox the accept
-// left, in one statement.
-func insertUpgradeFailuresTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, version int, failed []upgradeFailure) error {
+// left, in one statement. An event is the sandbox's wallet's.
+func insertUpgradeFailuresTx(ctx context.Context, tx pgx.Tx, version int, failed []upgradeFailure) error {
 	if len(failed) == 0 {
 		return nil
 	}
@@ -637,10 +713,10 @@ func insertUpgradeFailuresTx(ctx context.Context, tx pgx.Tx, owner uuid.UUID, ve
 		ids[i], reasons[i] = f.id, f.reason
 	}
 	if _, err := tx.Exec(ctx, `
-		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data)
-		SELECT u.id, $1, $2, jsonb_build_object('reason', u.reason, 'version', $3::int)
-		FROM unnest($4::text[], $5::text[]) AS u(id, reason)`,
-		owner, EventEnvironmentUpgradeFailed, version, ids, reasons); err != nil {
+		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data, private)
+		SELECT s.id, s.owner_id, $1, jsonb_build_object('reason', u.reason, 'version', $2::int), `+recordsPrivateSQL+`
+		FROM unnest($3::text[], $4::text[]) AS u(id, reason) JOIN sandboxes s ON s.id = u.id`,
+		EventEnvironmentUpgradeFailed, version, ids, reasons); err != nil {
 		return fmtError("insert upgrade events", err)
 	}
 	return nil
@@ -683,10 +759,10 @@ func (s *Store) WithdrawUpgradeJobs(ctx context.Context, jobs []uuid.UUID) (int6
 			WHERE id = ANY ($1::text[]::uuid[]) AND state IN ('queued', 'running') AND waiters > 0
 			RETURNING sandbox_id, owner_id, payload, state
 		), e AS (
-			INSERT INTO sandbox_events (sandbox_id, owner_id, type, data)
-			SELECT c.sandbox_id, c.owner_id, $2, jsonb_build_object('reason', $3::text, 'version', v.number)
+			INSERT INTO sandbox_events (sandbox_id, owner_id, type, data, private)
+			SELECT c.sandbox_id, c.owner_id, $2, jsonb_build_object('reason', $3::text, 'version', v.number), `+recordsPrivateSQL+`
 			FROM c
-			JOIN environment_versions v ON v.id = (c.payload->>'Target')::uuid AND v.owner_id = c.owner_id
+			JOIN environment_versions v ON v.id = (c.payload->>'Target')::uuid
 			JOIN sandboxes s ON s.id = c.sandbox_id AND s.owner_id = c.owner_id AND s.deleted_at IS NULL
 			WHERE c.state = 'cancelled'
 			RETURNING 1
@@ -708,8 +784,8 @@ type PushCounts struct {
 	Failed int
 }
 
-// PushOutcome counts, with one plain read (no lock, no transaction), the account's
-// running and starting or stopping sandboxes of the environment: those on the
+// PushOutcome counts, with one plain read (no lock, no transaction), the running
+// and starting or stopping sandboxes the environment reaches: those on the
 // target's version or newer and running are Updated, every other one is Failed.
 // Stopped sandboxes are not counted (a push leaves them to the upgrade). It uses the
 // same sandboxes and states as [Store.AcceptEnvironmentUpgrade], so that a push whose
@@ -719,8 +795,8 @@ func (s *Store) PushOutcome(ctx context.Context, owner, environment uuid.UUID, t
 	states := append(slices.Clone(upgradeLiveStates), upgradeBusyStates...)
 	err := s.pool.QueryRow(ctx, `
 		SELECT
-			count(*) FILTER (WHERE p.number >= $4 AND s.state = ANY ($5::text[])),
-			count(*) FILTER (WHERE NOT (p.number >= $4 AND s.state = ANY ($5::text[])))`+upgradeScope+`
+			count(*) FILTER (WHERE v.number >= $4 AND s.state = ANY ($5::text[])),
+			count(*) FILTER (WHERE NOT (v.number >= $4 AND s.state = ANY ($5::text[])))`+upgradeScope+`
 		  AND s.state = ANY ($3::text[])`,
 		owner, environment, statesToStrings(states), target.Number, statesToStrings(upgradeLiveStates)).Scan(&c.Updated, &c.Failed)
 	if err != nil {
@@ -736,7 +812,8 @@ type UpgradeCounts struct {
 
 // UpgradeOutcome counts the selected sandboxes by what they are now: pinned to
 // the target or newer, running (Live) or stopped (Stopped); every other one is
-// Failed. A sandbox deleted since is not counted. One statement.
+// Failed. A sandbox deleted since is not counted. owner is the environment's; the
+// sandboxes are in its wallet or were made by it. One statement.
 func (s *Store) UpgradeOutcome(ctx context.Context, owner uuid.UUID, ids []string, target EnvironmentVersion) (UpgradeCounts, error) {
 	var c UpgradeCounts
 	if len(ids) == 0 {
@@ -748,8 +825,8 @@ func (s *Store) UpgradeOutcome(ctx context.Context, owner uuid.UUID, ids []strin
 			count(*) FILTER (WHERE p.number >= $3 AND s.state = 'archived'),
 			count(*) FILTER (WHERE NOT (p.number >= $3 AND (s.state = 'archived' OR s.state = ANY ($4::text[]))))
 		FROM sandboxes s
-		LEFT JOIN environment_versions p ON p.id = s.environment_version_id AND p.owner_id = s.owner_id
-		WHERE s.owner_id = $1 AND s.deleted_at IS NULL AND s.id = ANY ($2::text[])`,
+		LEFT JOIN environment_versions p ON p.id = s.environment_version_id AND p.owner_id = $1
+		WHERE (s.owner_id = $1 OR s.created_by = $1) AND s.deleted_at IS NULL AND s.id = ANY ($2::text[])`,
 		owner, ids, target.Number, statesToStrings(upgradeLiveStates)).Scan(&c.Live, &c.Stopped, &c.Failed)
 	if err != nil {
 		return UpgradeCounts{}, fmtError("count upgrade outcome", err)
@@ -758,13 +835,14 @@ func (s *Store) UpgradeOutcome(ctx context.Context, owner uuid.UUID, ids []strin
 }
 
 // AppendUpgradeFailure records [EventEnvironmentUpgradeFailed] for a live sandbox
-// of the account: the fixed reason and the number of the version it did not get.
+// of the account: the fixed reason and the number of the version it did not get,
+// which is the account's or the sandbox's creator's.
 func (s *Store) AppendUpgradeFailure(ctx context.Context, owner uuid.UUID, sandboxID string, version uuid.UUID, reason string) error {
 	tag, err := s.pool.Exec(ctx, `
-		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data)
-		SELECT s.id, s.owner_id, $3, jsonb_build_object('reason', $4::text, 'version', v.number)
+		INSERT INTO sandbox_events (sandbox_id, owner_id, type, data, private)
+		SELECT s.id, s.owner_id, $3, jsonb_build_object('reason', $4::text, 'version', v.number), `+recordsPrivateSQL+`
 		FROM sandboxes s, environment_versions v
-		WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL AND v.id = $5 AND v.owner_id = $2`,
+		WHERE s.id = $1 AND s.owner_id = $2 AND s.deleted_at IS NULL AND v.id = $5 AND `+pinOpenSQL,
 		sandboxID, owner, EventEnvironmentUpgradeFailed, reason, version)
 	if err != nil {
 		return fmtError("append upgrade failure", err)

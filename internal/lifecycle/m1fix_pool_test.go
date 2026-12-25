@@ -70,6 +70,11 @@ func (s *m1fixStore) KeptMemoryOnNode(context.Context, string) ([]db.MemorySnaps
 	return nil, nil
 }
 
+// AccessDue: nobody lost the use of a sandbox here.
+func (s *m1fixStore) AccessDue(context.Context, string, bool, bool, []string) ([]db.Sandbox, error) {
+	return nil, nil
+}
+
 func (s *m1fixStore) SandboxesOnNode(context.Context, string) ([]db.Sandbox, error) {
 	s.nodeRead()
 	s.mu.Lock()

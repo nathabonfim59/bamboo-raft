@@ -116,8 +116,9 @@ func (w *Worker) stopSandbox(ctx context.Context, job db.Job, lease *Lease) erro
 	// the same transaction, so nothing is saved first, whoever asked for the
 	// stop (a request, the TTL, the server's own stop of a failed VM). The
 	// finalization reads the setting again under a lock and answers
-	// ErrRetentionChanged when it was turned off meanwhile.
-	retention, err := w.store.AccountRetention(ctx, owner)
+	// ErrRetentionChanged when it does not apply any more. The setting is the
+	// creator's, also in the wallet of an org they are a member of.
+	retention, err := w.store.SandboxRetention(ctx, owner, sbx.ID)
 	if err != nil {
 		return retry("account retention read failed", w.backoff(job.Attempts))
 	}

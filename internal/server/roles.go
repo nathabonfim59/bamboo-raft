@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -69,6 +70,14 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	if err != nil {
 		return err
 	}
+	// After the bootstrap, so that the account of a configured key exists.
+	unknown, err := store.SyncInstallAdmins(ctx, cfg.Auth.AdminAccounts)
+	if err != nil {
+		return fmt.Errorf("api: set the install admins: %w", err)
+	}
+	for _, name := range unknown {
+		logger.WarnContext(ctx, "api: -auth.admin-accounts names no account; none is created", "account", name)
+	}
 	// Key use is counted per request and written every 10 s. The recorder
 	// stops only after the last request returned (this defer runs after
 	// serveHTTP joined every handler) and before the store closes, and its
@@ -123,6 +132,8 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		Batch:     apiAdmission{placer: placer, batches: placer},
 		Logger:    logger,
 		Clients:   gatewayAPICommands(factory),
+
+		SecondsPerDollar: int64(cfg.API.SecondsPerDollar),
 	})
 	if err != nil {
 		return err
@@ -198,6 +209,10 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	if err != nil {
 		return err
 	}
+	shareRoutes, err := api.NewShareHandlers(store, logger)
+	if err != nil {
+		return err
+	}
 	// A fork is admitted through placement and the store; without an object
 	// store the handler refuses it (409 snapshots_disabled).
 	forkSandbox, err := api.NewForkHandler(api.ForkOptions{
@@ -229,7 +244,26 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	// Account quotas: the store enforces the profiles, GET /limits reports
 	// them and the routes that start a sandbox carry the rate limit headers.
 	store.SetQuotas(cfg.Quota.Profiles)
-	limits, err := api.NewLimits(api.LimitsOptions{Store: store, Logger: logger})
+	// The wallet of a request is picked in one place; -api.org-header-aliases
+	// adds names of the org header to the built-in one.
+	wallets, err := api.NewWalletResolver(api.WalletOptions{
+		Store: store, HeaderAliases: cfg.API.OrgHeaderAliases, Logger: logger,
+	})
+	if err != nil {
+		return err
+	}
+	limits, err := api.NewLimits(api.LimitsOptions{Store: store, Wallets: wallets, Logger: logger})
+	if err != nil {
+		return err
+	}
+	orgs, err := api.NewOrgHandlers(api.OrgOptions{Store: store, Wallets: wallets, Logger: logger})
+	if err != nil {
+		return err
+	}
+	members, err := api.NewMemberHandlers(api.MemberOptions{
+		Store: store, Wallets: wallets, KeyPrefix: cfg.Auth.KeyPrefix, Logger: logger,
+		SecondsPerDollar: int64(cfg.API.SecondsPerDollar),
+	})
 	if err != nil {
 		return err
 	}
@@ -238,14 +272,27 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	forkSandbox = limits.StartLimitHeaders(api.Handlers{ForkSandbox: forkSandbox}).ForkSandbox
 
 	// Every route registers through a recorder: before the role serves,
-	// authz.Check proves the route table and the registered routes match.
+	// authz.Check proves the route table and the registered routes match. The
+	// access wrapper uses the same table and runs after ServeMux path matching.
+	routes := api.AuthzRoutes()
+	access, err := api.NewSandboxAccess(api.SandboxAccessOptions{Store: store, Wallets: wallets, Logger: logger})
+	if err != nil {
+		return err
+	}
+	if err := access.Check(routes); err != nil {
+		return err
+	}
 	protectedMux := http.NewServeMux()
 	protected := authz.NewRecorder(protectedMux)
+	protected.Wrap(routes, access.Wrap)
 	api.RegisterLimits(protected, limits)
+	api.RegisterOrgs(protected, orgs)
+	api.RegisterMembers(protected, members)
 	api.Register(protected, core)
 	api.Register(protected, lifecycleRoutes)
 	api.Register(protected, api.Handlers{RecoverSandbox: recoverSandbox})
 	api.Register(protected, api.Handlers{ForkSandbox: forkSandbox})
+	api.Register(protected, shareRoutes)
 	// Fork from a named snapshot: the v1 fork's handler, a second way to find
 	// its source. It shares the fork's limits and rate limit headers.
 	snapshotFork, err := api.NewSnapshotForkHandler(api.ForkOptions{
@@ -290,16 +337,25 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 
 	rootMux := http.NewServeMux()
 	root := authz.NewRecorder(rootMux)
-	routes := api.AuthzRoutes()
-	// protectedStack serves every root mount of the protected mux; guarded
-	// wraps each bearer route registered on root itself.
-	protectedStack, guarded := authzStacks(bearer, routes, protectedMux, rootMux)
+	// protectedStack serves every root mount of the protected mux; guardRoot
+	// puts the bearer stack and, inside it, the access step around each route
+	// registered on root itself, unless its rule is public.
+	protectedStack, guardRoot := authzStacks(bearer, routes, access.Wrap, protectedMux, rootMux)
+	root.Wrap(routes, guardRoot)
 	// The warning for nodes whose output nobody collects comes from a value
 	// the api role refreshes in the background; /healthz never queries.
 	collectorWarn := &collectorWarning{}
 	root.HandleFunc("GET "+HealthPath, healthWithWarning(collectorWarn))
 	root.Mount("/api/v1/", protectedStack)
-	root.Handle("GET "+api.PathInfo, guarded(info))
+	root.Handle("GET "+api.PathInfo, info)
+	// The members extension and the admin routes, extension paths under
+	// prefixes of their own, with the same bearer stack.
+	for _, path := range []string{
+		api.PathExtOrgs, api.PathExtOrgs + "/", api.PathExtInviteAccept,
+		api.PathAdminAccounts, api.PathAdminAccounts + "/",
+	} {
+		root.Mount(path, protectedStack)
+	}
 	// Hosted ports: the v1 host route and the list/hide extensions live on
 	// the protected mux; the extension paths need their own root entries to
 	// get the same bearer stack.
@@ -320,6 +376,8 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	// entry to get the same bearer stack.
 	api.RegisterBrowser(protected, api.NewBrowser(desktop))
 	root.Mount("POST "+api.PathSandboxBrowser, protectedStack)
+	api.RegisterDesktopStart(protected, api.NewDesktopStart(desktop))
+	root.Mount("POST "+api.PathSandboxDesktopStart, protectedStack)
 	// Raw ports, extension paths with the same bearer stack.
 	rawPorts, err := api.NewRawPortHandlers(api.RawPortOptions{Store: store, Clients: clients, Logger: logger})
 	if err != nil {
@@ -332,6 +390,8 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	// Memory snapshots: the suspend, and the read and erase of a sandbox's memory.
 	root.Mount(api.PathSandboxSuspend, protectedStack)
 	root.Mount(api.PathSandboxMemory, protectedStack)
+	// The share with its options.
+	root.Mount(api.PathSandboxShareOptions, protectedStack)
 	// Webhooks live under /api/v1, so the shared bearer mount covers them.
 	webhookRoutes, err := api.NewWebhookHandlers(api.WebhookOptions{
 		Store:               store,
@@ -347,6 +407,8 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		Store:  store,
 		Prefix: cfg.Auth.KeyPrefix,
 		Logger: logger,
+
+		SecondsPerDollar: int64(cfg.API.SecondsPerDollar),
 	})
 	if err != nil {
 		return err
@@ -475,6 +537,16 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		return err
 	}
 	api.RegisterSnapshotDeletions(protected, snapshotDeletions)
+	// Snapshot reads: the tree and the files through an inspector on a node, the
+	// download as signed URLs of the object store when the operator allows it.
+	snapshotReads, err := api.NewSnapshotReadHandlers(api.SnapshotReadOptions{
+		Store: store, Nodes: placer, Clients: clients, Objects: objects,
+		DownloadURLs: cfg.API.SnapshotDownload, Logger: logger,
+	})
+	if err != nil {
+		return err
+	}
+	api.RegisterSnapshotReads(protected, snapshotReads)
 	// The syncs run under a context of their own, cancelled before they are
 	// joined: when the role ends by an error ctx is still alive, and a running
 	// sync would hold the exit until its own timeout.
@@ -516,7 +588,7 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	}
 	api.RegisterAgentGuest(protected, agentGuest)
 	if options.APIHooks.RegisterUploads != nil {
-		if err := options.APIHooks.RegisterUploads(root, guarded, UploadDeps{
+		if err := options.APIHooks.RegisterUploads(root, UploadDeps{
 			Lookup:     lookup,
 			Clients:    clients,
 			SigningKey: uploadKey[:],
@@ -536,7 +608,7 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 		if err != nil {
 			return err
 		}
-		root.Handle("POST "+api.UploadsPath, guarded(uploads.Issue))
+		root.Handle("POST "+api.UploadsPath, http.HandlerFunc(uploads.Issue))
 		root.Handle("PUT "+api.UploadReceiverPath, uploads.Receive)
 	}
 	downloads, err := api.NewDownloadsHandlers(api.DownloadsOptions{
@@ -549,13 +621,16 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	if err != nil {
 		return err
 	}
-	root.Handle("POST "+api.DownloadsPath, guarded(downloads.Issue))
+	root.Handle("POST "+api.DownloadsPath, http.HandlerFunc(downloads.Issue))
 	root.Handle("GET "+api.DownloadReceiverPath, downloads.Receive)
 	// Every route is registered: a route without a rule, or a rule without
 	// a route, stops the role here. The error names only route patterns.
 	if err := authz.Check(routes, slices.Concat(protected.Patterns(), root.Patterns())); err != nil {
 		logger.ErrorContext(ctx, "api: route table does not match the registered routes", "error", err)
 		return err
+	}
+	if unwrapped := slices.Concat(protected.Unwrapped(), root.Unwrapped()); len(unwrapped) > 0 {
+		return fmt.Errorf("api: routes registered without the access step: %s", strings.Join(unwrapped, ", "))
 	}
 
 	// Guest calls (D3, D4): in-VM tools reach the allowlisted protected
@@ -846,7 +921,7 @@ func runNodeHub(ctx context.Context, cfg *config.Config, logger *slog.Logger, op
 		}
 		gatewayOptions = append(gatewayOptions, grpc.Creds(creds))
 	}
-	inventory, err := nodegateway.NewInventory(hub, inventoryWriter{store: store, now: time.Now}, logger)
+	inventory, err := nodegateway.NewInventory(hub, inventoryWriter{store: store, now: time.Now, kernel: newNodeKernelLog(logger)}, logger)
 	if err != nil {
 		return err
 	}
@@ -1036,14 +1111,21 @@ func seconds(n int) time.Duration { return time.Duration(n) * time.Second }
 // authzStacks builds the api role's bearer stacks with the route table's
 // action check inside them, after the key lookup bearer ends with.
 // protectedStack serves every root mount of the protected mux, checked
-// against the protected pattern a request matches; guarded wraps one bearer
-// route registered on root itself, checked against root's pattern.
-func authzStacks(bearer func(http.Handler) http.Handler, routes authz.Table, protected, root *http.ServeMux) (protectedStack http.Handler, guarded func(http.Handler) http.Handler) {
+// against the protected pattern a request matches; the protected mux's own
+// recorder puts access around its handlers. guardRoot is the wrapper of the
+// routes registered on root itself: the bearer stack checked against root's
+// pattern, with access inside it, because access needs the identity the bearer
+// stack sets. Only a route whose rule is public runs without a bearer: a route
+// without a rule is guarded too.
+func authzStacks(bearer func(http.Handler) http.Handler, routes authz.Table, access authz.Wrapper, protected, root *http.ServeMux) (protectedStack http.Handler, guardRoot authz.Wrapper) {
 	protectedStack = bearer(authz.Enforce(protected, routes, safeDefaults(protected)))
-	guarded = func(next http.Handler) http.Handler {
-		return bearer(authz.Enforce(root, routes, next))
+	guardRoot = func(pattern string, rule authz.Rule, next http.Handler) http.Handler {
+		if rule.Level == authz.Public {
+			return next
+		}
+		return bearer(authz.Enforce(root, routes, access(pattern, rule, next)))
 	}
-	return protectedStack, guarded
+	return protectedStack, guardRoot
 }
 
 // safeDefaults converts the ServeMux's unmatched-path and wrong-method

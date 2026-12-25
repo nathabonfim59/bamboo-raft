@@ -42,6 +42,11 @@ type snapshotRun struct {
 	pauseAttempted  bool
 	resumed         bool
 	thawed          bool
+	// refused: the guest answered a try to thaw it with an error (guestThaw).
+	refused bool
+	// cont watches the guest's answers after the resume; nil before it, and
+	// for a cut, which does not pause the VM.
+	cont *contWatch
 }
 
 // beginNodeOperation joins SaveSnapshot, DeleteSnapshot and DeleteVM to the
@@ -192,6 +197,10 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 		v.mu.Unlock()
 		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is not ready", sandboxID)
 	}
+	if v.unthawed != nil {
+		v.mu.Unlock()
+		return nil, errUnthawed(sandboxID)
+	}
 	proc, client, meta := v.process, v.client, v.meta
 	rescueClient := v.snapshotClient
 	v.mu.Unlock()
@@ -216,17 +225,11 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 	run := &snapshotRun{stage: stage, deadline: m.now().Add(m.cfg.SnapshotLease)}
 	fail := func(cause error) (*nodev1.Snapshot, error) {
 		cleanupErr := m.cleanupSnapshot(v, proc, controller, client, run)
-		joined := errors.Join(cause, cleanupErr)
-		if snapshotRuntimeUnsafe(run) {
-			if markErr := m.markSnapshotRuntimeFailed(v, joined); markErr != nil {
-				joined = errors.Join(joined, markErr)
-			}
-		}
-		return nil, snapshotRPCError("save snapshot", joined)
+		return nil, snapshotRPCError("save snapshot", m.snapshotFailed(v, client, run, errors.Join(cause, cleanupErr)))
 	}
 
 	trace.at(snapStepFreeze)
-	if err := m.freezeSnapshotAttempt(opCtx, client, run); err != nil {
+	if err := m.firstSnapshotFreeze(opCtx, client, run); err != nil {
 		return fail(err)
 	}
 	// Every request step after the first Freeze response is bounded by the
@@ -264,10 +267,10 @@ func (m *Manager) SaveSnapshot(ctx context.Context, req *nodev1.SaveSnapshotRequ
 	if err := m.resumeSnapshot(v, proc, controller); err != nil {
 		return fail(err)
 	}
-	run.resumed = true
+	run.resumed, run.cont = true, m.watchCont(v)
 	trace.at(snapStepVerifyLease)
 	verifyCtx, cancel := context.WithTimeout(context.Background(), m.cfg.SnapshotCleanupTimeout)
-	err = m.freezeSnapshotAttempt(verifyCtx, client, run)
+	err = run.cont.call("Freeze", func() error { return m.freezeSnapshotAttempt(verifyCtx, client, run) })
 	cancel()
 	if err != nil {
 		return fail(fmt.Errorf("verify freeze lease: %w", err))
@@ -358,6 +361,15 @@ func (m *Manager) saveStoppedSnapshot(ctx context.Context, sandboxID, snapshotID
 	return snapshotProto(snap), nil
 }
 
+// firstSnapshotFreeze is a snapshot's first Freeze. It ends at the run's
+// deadline: an answer after that would fail the snapshot anyway, and until then
+// the caller holds the VM's operation gate.
+func (m *Manager) firstSnapshotFreeze(ctx context.Context, client guestv1.GuestClient, run *snapshotRun) error {
+	ctx, cancel := context.WithTimeout(ctx, run.deadline.Sub(m.now()))
+	defer cancel()
+	return m.freezeSnapshotAttempt(ctx, client, run)
+}
+
 // freezeSnapshotAttempt captures the returned token before validating the
 // response. The original deadline can only shrink, never extend on retries.
 func (m *Manager) freezeSnapshotAttempt(ctx context.Context, client guestv1.GuestClient, run *snapshotRun) error {
@@ -413,6 +425,12 @@ func snapshotRuntimeUnsafe(run *snapshotRun) bool {
 // failures that fully recover never reach here.
 func (m *Manager) markSnapshotRuntimeFailed(v *vm, cause error) error {
 	v.mu.Lock()
+	defer v.mu.Unlock()
+	return m.failSnapshotRuntimeLocked(v, cause)
+}
+
+// failSnapshotRuntimeLocked is markSnapshotRuntimeFailed with v.mu held.
+func (m *Manager) failSnapshotRuntimeLocked(v *vm, cause error) error {
 	v.setStateLocked(nodev1.VMState_VM_STATE_FAILED, errSessionFailed)
 	v.errMsg = "snapshot recovery failed: " + errorText(cause)
 	// Persist while holding v.mu, exactly like the death watcher: the durable
@@ -421,44 +439,34 @@ func (m *Manager) markSnapshotRuntimeFailed(v *vm, cause error) error {
 	if m.beforePersist != nil {
 		m.beforePersist()
 	}
-	persistErr := m.store.SetVMError(v.id, v.errMsg)
-	v.mu.Unlock()
-	if persistErr != nil {
-		return fmt.Errorf("persist snapshot recovery failure: %w", persistErr)
+	if err := m.store.SetVMError(v.id, v.errMsg); err != nil {
+		return fmt.Errorf("persist snapshot recovery failure: %w", err)
 	}
 	return nil
 }
 
-// cleanupSnapshot independently resumes an ambiguous Pause, discovers a token
-// if the first Freeze reply was lost, thaws the current owned token, and removes
-// only unpublished staging. Every cleanup result is joined truthfully.
+// cleanupSnapshot independently resumes an ambiguous Pause, thaws the current
+// owned token, or, when no Freeze reply came, asks the guest whether it is
+// frozen and thaws what it finds, and removes only unpublished staging. Every
+// cleanup result is joined truthfully.
 func (m *Manager) cleanupSnapshot(v *vm, proc VMProcess, controller VMController, client guestv1.GuestClient, run *snapshotRun) error {
 	var errs []error
 	if run.pauseAttempted && !run.resumed {
 		if err := m.resumeSnapshot(v, proc, controller); err != nil {
 			errs = append(errs, fmt.Errorf("resume cleanup: %w", err))
 		} else {
-			run.resumed = true
+			run.resumed, run.cont = true, m.watchCont(v)
 		}
 	}
 	// Thaw RPCs cannot run while vCPUs remain paused. Startup recovery or the
 	// guest watchdog is the only safe rescue if every Resume attempt failed.
 	if run.resumed || !run.pauseAttempted {
-		if !run.thawed && run.token == "" {
-			ctx, cancel := context.WithTimeout(context.Background(), m.cfg.SnapshotCleanupTimeout)
-			resp, err := client.Freeze(ctx, &guestv1.FreezeRequest{LeaseMs: m.freezeLeaseMs(run)})
-			cancel()
-			if resp != nil {
-				run.token = resp.GetLeaseToken()
-			}
-			if err != nil {
-				errs = append(errs, fmt.Errorf("discover freeze lease for cleanup: %w", err))
-			} else if run.token == "" {
-				errs = append(errs, errors.New("cleanup Freeze returned no token"))
-			}
+		thaw := m.thawSnapshot
+		if run.token == "" {
+			thaw = m.thawUnknownFreeze
 		}
-		if !run.thawed && run.token != "" {
-			if err := m.thawSnapshot(client, run); err != nil {
+		if !run.thawed {
+			if err := thaw(client, run); err != nil {
 				errs = append(errs, err)
 			}
 		}
@@ -476,21 +484,32 @@ func (m *Manager) freezeLeaseMs(run *snapshotRun) uint32 {
 	return uint32(cmp.Or(run.lease, m.cfg.SnapshotLease) / time.Millisecond)
 }
 
+// thawSnapshot thaws the lease whose token run holds.
 func (m *Manager) thawSnapshot(client guestv1.GuestClient, run *snapshotRun) error {
 	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.SnapshotCleanupTimeout)
 	defer cancel()
-	for {
-		_, err := client.Thaw(ctx, &guestv1.ThawRequest{LeaseToken: run.token})
-		if err == nil {
-			run.thawed = true
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("thaw cleanup: %w", errors.Join(context.Cause(ctx), err))
-		case <-time.After(50 * time.Millisecond):
-		}
+	t := guestThaw{guest: client}
+	err := run.cont.call("Thaw", func() error { return t.thaw(ctx, run.token) })
+	run.refused = run.refused || t.refused
+	if err != nil {
+		return fmt.Errorf("thaw cleanup: %w", err)
 	}
+	run.thawed = true
+	return nil
+}
+
+// thawUnknownFreeze thaws the guest of a run that got no token: its Freeze may
+// have failed, taken effect without an answer, or still run.
+func (m *Manager) thawUnknownFreeze(client guestv1.GuestClient, run *snapshotRun) error {
+	ctx, cancel := context.WithTimeout(context.Background(), m.cfg.SnapshotCleanupTimeout)
+	defer cancel()
+	t := guestThaw{guest: client, lease: cutFreezeLease}
+	if err := run.cont.call("Thaw", func() error { return t.prove(ctx) }); err != nil {
+		run.refused = run.refused || t.refused
+		return fmt.Errorf("discover freeze lease for cleanup: %w", err)
+	}
+	run.thawed = true
+	return nil
 }
 
 // snapshotQMPController drives Pause/Resume through a rescue QMP connection

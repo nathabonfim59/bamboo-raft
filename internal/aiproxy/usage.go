@@ -14,10 +14,12 @@ import (
 type Usage struct {
 	// Time is when the request ended.
 	Time time.Time
-	// SandboxID, Owner (the wallet owner) and Profile are the placeholder's.
-	SandboxID string
-	Owner     uuid.UUID
-	Profile   uuid.UUID
+	// SandboxID, Owner (the sandbox's wallet), Profile and ProfileOwner (whose
+	// keys were used, who pays the provider) are the placeholder's.
+	SandboxID    string
+	Owner        uuid.UUID
+	Profile      uuid.UUID
+	ProfileOwner uuid.UUID
 	// Credential is the API key id, or custom:<NAME>.
 	Credential string
 	// Model is the request's top-level model, else the one the response

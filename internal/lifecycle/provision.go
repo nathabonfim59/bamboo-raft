@@ -199,7 +199,7 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 	if err != nil || !going {
 		return err
 	}
-	scrubbed, err := w.startEnvironment(ctx, opCtx, environmentBoot{
+	cleaned, err := w.startEnvironment(ctx, opCtx, environmentBoot{
 		job: job, lease: lease, guard: guard, client: client, sbx: sbx, vm: vm, feature: boot.feature,
 	})
 	if guard.Err() != nil {
@@ -237,7 +237,8 @@ func (w *Worker) provision(ctx context.Context, job db.Job, lease *Lease) error 
 		FromStates:      []db.SandboxState{sbx.State},
 		ExpectedVersion: sbx.Version,
 		To:              db.StateReady,
-		DiskScrubbed:    scrubbed,
+		DiskScrubbed:    cleaned.scrubbed,
+		LoginsWiped:     cleaned.wiped,
 		// A READY manifest restore is hydrated only when the VM says so
 		// (eager, or a node without lazy restore); a lazy one is finished
 		// by the hydration watcher.

@@ -42,10 +42,12 @@ func phase1Provider(t *testing.T, s *db.Store) *goose.Provider {
 func TestPhase1MigrationBackfill(t *testing.T) {
 	s := dbtestOpen(t)
 	provider := phase1Provider(t, s)
+	// The account comes first: the store's own SQL knows columns that later
+	// migrations add, so it cannot make one once the schema is rolled back.
+	own := owner(t, s)
 	if _, err := provider.DownTo(t.Context(), 3); err != nil {
 		t.Fatalf("down to 3: %v", err)
 	}
-	own := owner(t, s)
 	base := time.Now().UTC().Truncate(time.Microsecond)
 	fixtures := []struct {
 		id      string

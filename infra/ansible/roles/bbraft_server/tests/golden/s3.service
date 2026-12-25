@@ -54,6 +54,7 @@ ExecStart="@ROOT@/tree/bin/bbraft-server" \
     -logs.command-retention-days "90" \
     -logs.process-retention-hours "72" \
     -logs.agent-result-retention-days "7" \
+    -logs.usage-retention-days "365" \
     -lifecycle.disk-low-percent "10"
 
 Restart=on-failure

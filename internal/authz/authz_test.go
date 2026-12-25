@@ -70,11 +70,13 @@ func TestCheck(t *testing.T) {
 				"GET /unknown":       {Action: "sandbox.teleport", Level: authz.SandboxUse},
 				"GET /public-action": {Action: authz.AccountRead, Level: authz.Public},
 				"GET /no-level":      {Action: authz.AccountRead},
+				"GET /org-sandbox":   {Action: authz.SandboxRead, Level: authz.SandboxView, OrgKey: true},
 			},
-			patterns: []string{"GET /no-action", "GET /unknown", "GET /public-action", "GET /no-level"},
+			patterns: []string{"GET /no-action", "GET /unknown", "GET /public-action", "GET /no-level", "GET /org-sandbox"},
 			want: []string{
 				`rule for "GET /no-action": unknown action ""`,
 				`rule for "GET /no-level": unknown level ""`,
+				`rule for "GET /org-sandbox": only an account-level route opts in to org keys, not level "sandbox-view"`,
 				`rule for "GET /public-action": a public route needs no action`,
 				`rule for "GET /unknown": unknown action "sandbox.teleport"`,
 			},
@@ -190,16 +192,19 @@ func TestEnforce(t *testing.T) {
 	}
 }
 
-// TestEnforceOrgKey: an org key is refused, with api_key_org_forbidden, on the
-// routes that administer the account (account level, account.admin), and only
-// there; the action check still comes first.
+// TestEnforceOrgKey: an org key is refused, with api_key_org_forbidden, on every
+// account-level route whose rule does not opt in (OrgKey), whatever its action,
+// and only there; the action check still comes first.
 func TestEnforceOrgKey(t *testing.T) {
 	table := authz.Table{
-		"POST /hooks":   {Action: authz.AccountAdmin, Level: authz.Account},
-		"GET /me":       {Action: authz.AccountRead, Level: authz.Account},
-		"GET /files":    {Action: authz.FileRead, Level: authz.SandboxUse},
-		"POST /guest":   {Action: authz.AccountAdmin, Level: authz.GuestOnly},
-		"POST /newsbox": {Action: authz.SandboxCreate, Level: authz.Account},
+		"POST /hooks":      {Action: authz.AccountAdmin, Level: authz.Account},
+		"GET /me":          {Action: authz.AccountRead, Level: authz.Account, OrgKey: true},
+		"GET /profiles":    {Action: authz.AccountRead, Level: authz.Account},
+		"GET /files":       {Action: authz.FileRead, Level: authz.SandboxUse},
+		"POST /guest":      {Action: authz.AccountAdmin, Level: authz.GuestOnly},
+		"POST /newsbox":    {Action: authz.SandboxCreate, Level: authz.Account},
+		"POST /optinsbox":  {Action: authz.SandboxCreate, Level: authz.Account, OrgKey: true},
+		"POST /optinadmin": {Action: authz.AccountAdmin, Level: authz.Account, OrgKey: true},
 	}
 	mux := http.NewServeMux()
 	for pattern := range table {
@@ -222,9 +227,16 @@ func TestEnforceOrgKey(t *testing.T) {
 		{name: "org key on an account.admin account route", method: http.MethodPost, path: "/hooks", orgID: org, actions: []string{"*"}, want: http.StatusForbidden, wantCode: apierr.CodeAPIKeyOrgForbidden},
 		{name: "org key with the action only", method: http.MethodPost, path: "/hooks", orgID: org, actions: []string{"account.admin"}, want: http.StatusForbidden, wantCode: apierr.CodeAPIKeyOrgForbidden},
 		{name: "org key without the action is an action refusal", method: http.MethodPost, path: "/hooks", orgID: org, actions: []string{"file.read"}, want: http.StatusForbidden, wantCode: apierr.CodeAPIKeyActionForbidden},
-		{name: "org key on an account.read route", method: http.MethodGet, path: "/me", orgID: org, actions: []string{"account.read"}, want: http.StatusNoContent},
+		{name: "org key on an account.read route that opts in", method: http.MethodGet, path: "/me", orgID: org, actions: []string{"account.read"}, want: http.StatusNoContent},
+		// Before deny-by-default only account.admin routes were refused, so an
+		// org key read the person's own settings here.
+		{name: "org key on an account.read route that does not opt in", method: http.MethodGet, path: "/profiles", orgID: org, actions: []string{"account.read"}, want: http.StatusForbidden, wantCode: apierr.CodeAPIKeyOrgForbidden},
+		{name: "org key with every action on a route that does not opt in", method: http.MethodGet, path: "/profiles", orgID: org, actions: []string{"*"}, want: http.StatusForbidden, wantCode: apierr.CodeAPIKeyOrgForbidden},
+		{name: "personal key on an account.read route that does not opt in", method: http.MethodGet, path: "/profiles", actions: []string{"account.read"}, want: http.StatusNoContent},
 		{name: "org key on a sandbox route", method: http.MethodGet, path: "/files", orgID: org, actions: []string{"*"}, want: http.StatusNoContent},
-		{name: "org key creating a sandbox", method: http.MethodPost, path: "/newsbox", orgID: org, actions: []string{"sandbox.create"}, want: http.StatusNoContent},
+		{name: "org key creating a sandbox before the route opts in", method: http.MethodPost, path: "/newsbox", orgID: org, actions: []string{"sandbox.create"}, want: http.StatusForbidden, wantCode: apierr.CodeAPIKeyOrgForbidden},
+		{name: "org key creating a sandbox where the route opts in", method: http.MethodPost, path: "/optinsbox", orgID: org, actions: []string{"sandbox.create"}, want: http.StatusNoContent},
+		{name: "org key on an opted-in account.admin route", method: http.MethodPost, path: "/optinadmin", orgID: org, actions: []string{"account.admin"}, want: http.StatusNoContent},
 		{name: "org key on a guest-only route is not an account route", method: http.MethodPost, path: "/guest", orgID: org, actions: []string{"*"}, want: http.StatusNoContent},
 		{name: "personal key on the same account.admin route", method: http.MethodPost, path: "/hooks", actions: []string{"*"}, want: http.StatusNoContent},
 	}
@@ -277,6 +289,53 @@ func TestRecorder(t *testing.T) {
 		mux.ServeHTTP(response, request)
 		if response.Code != http.StatusNoContent {
 			t.Fatalf("%s %s = %d, want the registered handler", request.Method, request.URL.Path, response.Code)
+		}
+	}
+}
+
+// TestRecorderWraps: both ways to register a route put its handler behind the
+// wrapper, with the route's own rule, and Unwrapped names exactly the recorded
+// routes that are not. HandleFunc used to register past the wrapper.
+func TestRecorderWraps(t *testing.T) {
+	read := authz.Rule{Action: authz.SandboxRead, Level: authz.SandboxView}
+	write := authz.Rule{Action: authz.SandboxDelete, Level: authz.SandboxOwner}
+	table := authz.Table{"GET /func/{id}": read, "DELETE /handle/{id}": write}
+	mux := http.NewServeMux()
+	recorder := authz.NewRecorder(mux)
+	ok := func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }
+	recorder.HandleFunc("GET /early", ok)
+	seen := map[string]authz.Rule{}
+	recorder.Wrap(table, func(pattern string, rule authz.Rule, next http.Handler) http.Handler {
+		seen[pattern] = rule
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Wrapped-Id", r.PathValue("id"))
+			next.ServeHTTP(w, r)
+		})
+	})
+	recorder.HandleFunc("GET /func/{id}", ok)
+	recorder.Handle("DELETE /handle/{id}", http.HandlerFunc(ok))
+	recorder.Mount("/mounted/", http.HandlerFunc(ok))
+
+	if got, want := recorder.Unwrapped(), []string{"GET /early"}; !slices.Equal(got, want) {
+		t.Errorf("unwrapped = %q, want %q", got, want)
+	}
+	if len(seen) != len(table) {
+		t.Errorf("the wrapper saw %v, want the two routes registered after Wrap", seen)
+	}
+	for pattern, rule := range table {
+		if seen[pattern] != rule {
+			t.Errorf("the wrapper saw rule %+v for %q, want %+v", seen[pattern], pattern, rule)
+		}
+	}
+	for _, request := range []*http.Request{
+		httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/func/one", nil),
+		httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/handle/one", nil),
+	} {
+		response := httptest.NewRecorder()
+		mux.ServeHTTP(response, request)
+		if response.Code != http.StatusNoContent || response.Header().Get("Wrapped-Id") != "one" {
+			t.Errorf("%s %s = %d with wrapped id %q, want the handler behind the wrapper with its path value",
+				request.Method, request.URL.Path, response.Code, response.Header().Get("Wrapped-Id"))
 		}
 	}
 }

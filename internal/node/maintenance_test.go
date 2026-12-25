@@ -1013,6 +1013,18 @@ func TestReclaimVMMaintenanceSocket(t *testing.T) {
 			}
 		}
 	})
+	t.Run("removes the console socket", func(t *testing.T) {
+		f, rec := jailReclaimFixture(t)
+		for _, name := range []string{qemu.QMPFilename, qemu.SerialSocketFilename} {
+			mknod(t, filepath.Join(control(f), name))
+		}
+		if err := jailNodeReclaimer(t, f, nil).Reclaim(t.Context(), rec); err != nil {
+			t.Fatal(err)
+		}
+		if left, err := os.ReadDir(control(f)); err != nil || len(left) != 0 {
+			t.Fatalf("control entries after the reclaim: %v, %v", left, err)
+		}
+	})
 	t.Run("removes a lone nbd socket", func(t *testing.T) {
 		f, rec := jailReclaimFixture(t)
 		nbdSock := filepath.Join(control(f), storage.NBDSocketName)
@@ -1029,6 +1041,15 @@ func TestReclaimVMMaintenanceSocket(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(control(f), storage.NBDSocketName), []byte("x"), 0o600); err != nil {
 				t.Fatal(err)
 			}
+		},
+		"tty.sock regular file": func(t *testing.T, f *jailFixture, _ *jailer.Record) {
+			if err := os.WriteFile(filepath.Join(control(f), qemu.SerialSocketFilename), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+		"console socket of another uid": func(t *testing.T, f *jailFixture, rec *jailer.Record) {
+			rec.UID++
+			mknod(t, filepath.Join(control(f), qemu.SerialSocketFilename))
 		},
 		"nbd socket of another uid": func(t *testing.T, f *jailFixture, rec *jailer.Record) {
 			rec.UID++

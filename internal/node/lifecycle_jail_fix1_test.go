@@ -45,7 +45,7 @@ func jailStrictArgv() []string {
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path=/serial.log,append=on",
+		"-chardev", "socket,id=serial0,path=/control/tty.sock,server=on,wait=off",
 		"-serial", "chardev:serial0",
 		"-qmp", "unix:/control/qmp.sock,server=on,wait=off",
 		"-display", "none",
@@ -66,6 +66,11 @@ func TestJailedArgvIdentityIsTheCompleteGrammar(t *testing.T) {
 			}
 			return a
 		}
+	}
+	// A QEMU that an older node launched writes the log itself, and is adopted.
+	old := replace("socket,id=serial0,path=/control/tty.sock,server=on,wait=off", "file,id=serial0,path=/serial.log,append=on")(jailStrictArgv())
+	if err := jailedArgvIdentity(old, meta, binary, false); err != nil {
+		t.Fatalf("the jailed argv of an older node refused: %v", err)
 	}
 	appendArgs := func(extra ...string) func([]string) []string {
 		return func(a []string) []string { return append(a, extra...) }
@@ -88,6 +93,7 @@ func TestJailedArgvIdentityIsTheCompleteGrammar(t *testing.T) {
 		"relaxed seccomp":           replace("spawn=deny,", ""),
 		"other binary":              replace("/usr/bin/qemu-system-x86_64", "/tmp/qemu"),
 		"qmp on a host path":        replace("unix:/control/qmp.sock", "unix:/var/lib/bbraft/qmp.sock"),
+		"console on a host path":    replace("path=/control/tty.sock", "path=/var/lib/bbraft/tty.sock"),
 		"positional argument":       appendArgs("/etc/shadow"),
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -125,6 +125,10 @@ type phase7 struct {
 	// no Phase 7 capability, the RPCs are UNIMPLEMENTED and
 	// wipe_creator_logins is ignored. Set before use.
 	DisablePhase7 bool
+	// DisableSSHIngress makes the fake a Phase 7 node from before
+	// SetSSHIngress: Info reports no ssh_ingress and the RPC is
+	// UNIMPLEMENTED. Set before use.
+	DisableSSHIngress bool
 	// InspectorsMax is InfoResponse.inspectors_max. Set before use.
 	InspectorsMax uint32
 	// GuestIgnoresWipe makes the "guest" of every VM predate the wipe: it
@@ -138,10 +142,13 @@ type phase7 struct {
 	walkTime    time.Duration
 
 	inspectors map[string]*inspector
+	// sshClosed holds the VMs whose SSH ingress a SetSSHIngress closed.
+	// Guarded by Node.mu.
+	sshClosed map[string]bool
 }
 
 func newPhase7() phase7 {
-	return phase7{InspectorsMax: DefaultInspectorsMax, inspectors: map[string]*inspector{}}
+	return phase7{InspectorsMax: DefaultInspectorsMax, inspectors: map[string]*inspector{}, sshClosed: map[string]bool{}}
 }
 
 // phase7Enabled is the guard of every Phase 7 RPC.
@@ -1225,7 +1232,7 @@ func validFingerprint(fp string) bool {
 	if !ok || len(rest) != 43 {
 		return false
 	}
-	b, err := base64.RawStdEncoding.DecodeString(rest)
+	b, err := base64.RawStdEncoding.Strict().DecodeString(rest)
 	return err == nil && len(b) == sha256.Size
 }
 
@@ -1254,12 +1261,18 @@ func (n *Node) RemoveSSHKeys(_ context.Context, req *nodev1.RemoveSSHKeysRequest
 	const authPath = ".ssh/authorized_keys"
 	n.mu.Lock() // serialized with AddSSHKey
 	defer n.mu.Unlock()
-	_, err = home.Lstat(authPath)
-	if errors.Is(err, fs.ErrNotExist) || len(req.GetFingerprints()) == 0 {
+	fi, err := lstatNoFollow(home, authPath, 0)
+	if len(req.GetFingerprints()) == 0 || errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
 		return &nodev1.RemoveSSHKeysResponse{}, nil
+	}
+	if isLink(fi, err) {
+		return nil, status.Error(codes.InvalidArgument, "~/.ssh or its authorized_keys is a symlink")
 	}
 	if err != nil {
 		return nil, status.Errorf(codes.Internal, "authorized_keys: %v", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return &nodev1.RemoveSSHKeysResponse{}, nil
 	}
 	data, err := home.ReadFile(authPath)
 	if err != nil {
@@ -1284,10 +1297,46 @@ func (n *Node) RemoveSSHKeys(_ context.Context, req *nodev1.RemoveSSHKeysRequest
 	return &nodev1.RemoveSSHKeysResponse{RemovedLines: removed}, nil
 }
 
+// --- SSH ingress on request -------------------------------------------------------
+
+// SetSSHIngress implements nodev1.NodeServer. The fake has no network: it
+// records and reports the state, which StopVM, StartVM, ResetVM, SuspendVM,
+// RestartNode and CrashNode keep and DeleteVM ends (sshClosed).
+func (n *Node) SetSSHIngress(_ context.Context, req *nodev1.SetSSHIngressRequest) (*nodev1.VM, error) {
+	if n.DisablePhase7 || n.DisableSSHIngress {
+		return nil, status.Error(codes.Unimplemented, "SetSSHIngress: this node predates it")
+	}
+	id := req.GetSandboxId()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	vm, ok := n.vms[id]
+	if !ok || n.closing[id] > 0 {
+		return nil, status.Errorf(codes.NotFound, "sandbox %s not found", id)
+	}
+	n.refreshLocked(vm)
+	switch vm.State {
+	case nodev1.VMState_VM_STATE_BOOTING, nodev1.VMState_VM_STATE_STOPPING:
+		return nil, status.Errorf(codes.FailedPrecondition, "sandbox %s is %s", id, vm.State)
+	}
+	if req.GetOpen() {
+		delete(n.sshClosed, id)
+	} else {
+		n.sshClosed[id] = true
+	}
+	return n.viewLocked(vm), nil
+}
+
+// phase7ViewLocked adds the Phase 7 fields to a copy of a VM. Callers hold
+// n.mu.
+func (n *Node) phase7ViewLocked(out *nodev1.VM) {
+	out.SshIngressClosed = n.sshClosed[out.SandboxId]
+}
+
 // wipeRemoved are the files and directories a wipe removes whole, relative
 // to /home/user (node.proto: ApplyEnvironment).
 var wipeRemoved = []string{
 	".git-credentials",
+	".config/git/credentials",
 	".config/gh/hosts.yml",
 	".netrc",
 	".aws/credentials",
@@ -1295,18 +1344,105 @@ var wipeRemoved = []string{
 	".config/gcloud/access_tokens.db",
 	".config/gcloud/application_default_credentials.json",
 	".config/gcloud/legacy_credentials",
+	".codex/auth.json",
+	".codex/.credentials.json",
+	".codex/secrets",
+	".claude/.credentials.json",
+	".claude/backups",
+	".config/anthropic/credentials",
+	".gemini/oauth_creds.json",
+	".gemini/gemini-credentials.json",
+	".gemini/mcp-oauth-tokens.json",
+	".gemini/mcp-oauth-tokens-v2.json",
+	".gemini/a2a-oauth-tokens.json",
+	".gemini/google_accounts.json",
+	".local/share/opencode/auth.json",
+	".local/share/opencode/mcp-auth.json",
+	".local/share/opencode/opencode.db",
+	".local/share/opencode/opencode.db-wal",
+	".local/share/opencode/opencode.db-shm",
+	".local/share/opencode/opencode-next.db",
+	".local/share/opencode/opencode-next.db-wal",
+	".local/share/opencode/opencode-next.db-shm",
+	".azure/msal_token_cache.json",
+	".azure/msal_token_cache.bin",
+	".azure/service_principal_entries.json",
+	".azure/service_principal_entries.bin",
+	".azure/accessTokens.json",
+	".azure/azureProfile.json",
+	".pi/agent/auth.json",
+	".prime/agent/auth.json",
 }
 
-// wipeRewritten are the files a wipe rewrites, with the rewrite: it returns
-// the new contents, or ok false to remove the file whole.
-var wipeRewritten = []struct {
+// wipeRewrite is a file a wipe rewrites, relative to /home/user, with the
+// rewrite: it returns the new contents, or ok false to remove the file whole.
+type wipeRewrite struct {
 	path    string
 	rewrite func([]byte) (out []byte, ok bool)
-}{
+}
+
+// wipeRewritten are the files a wipe rewrites, besides wipeRepositories.
+var wipeRewritten = []wipeRewrite{
 	{".gitconfig", dropCredentialSections},
 	{".config/git/config", dropCredentialSections},
 	{".npmrc", dropNpmAuth},
 	{".docker/config.json", dropDockerAuths},
+	{".claude.json", dropClaudeLogin},
+}
+
+// wipeRepositories returns the git configuration files of the repositories
+// that are direct children of the home directory, bare ones included, and of
+// one made of the home directory itself, with their worktrees and submodules.
+// A symlinked child is not followed. The best-effort walk for deeper
+// repositories is not modelled: nothing may count on it.
+func wipeRepositories(home *os.Root) ([]wipeRewrite, error) {
+	children, err := fs.ReadDir(home.FS(), ".")
+	if err != nil {
+		return nil, err
+	}
+	names := []string{"config", "config.worktree"}
+	var out []wipeRewrite
+	for _, c := range children {
+		if !c.IsDir() {
+			continue
+		}
+		git := c.Name() // a bare repository, or the .git of the home directory
+		if !isGitDir(home, git) {
+			git += "/.git"
+		}
+		for _, name := range names {
+			out = append(out, wipeRewrite{git + "/" + name, dropCredentialSections})
+		}
+		for _, below := range []string{"worktrees", "modules"} {
+			if fi, err := lstatNoFollow(home, git+"/"+below, 0); err != nil || !fi.IsDir() {
+				continue // none, or a symlink on the way, which .git/config removes
+			}
+			err := fs.WalkDir(home.FS(), git+"/"+below, func(p string, d fs.DirEntry, err error) error {
+				if err == nil && slices.Contains(names, d.Name()) && !d.IsDir() {
+					out = append(out, wipeRewrite{p, dropCredentialSections})
+				}
+				return err
+			})
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+
+// isGitDir reports whether dir looks like a git directory, by what git itself
+// looks for: HEAD, objects and refs. The last two can be symlinks.
+func isGitDir(home *os.Root, dir string) bool {
+	if fi, err := home.Lstat(dir + "/HEAD"); err != nil || fi.IsDir() {
+		return false
+	}
+	for _, name := range []string{"objects", "refs"} {
+		if fi, err := home.Lstat(dir + "/" + name); err != nil || !fi.IsDir() && fi.Mode()&fs.ModeSymlink == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // wipeLoginsLocked removes the wipe list under a VM's home, without
@@ -1353,7 +1489,11 @@ func (n *Node) wipeLoginsLocked(id string, home *os.Root) error {
 			}
 		}
 	}
-	for _, w := range wipeRewritten {
+	repositories, err := wipeRepositories(home)
+	if err != nil {
+		return fmt.Errorf("wipe: %w", err)
+	}
+	for _, w := range slices.Concat(wipeRewritten, repositories) {
 		fi, err := reach(w.path)
 		if err != nil {
 			return err
@@ -1388,21 +1528,36 @@ func (n *Node) wipeLoginsLocked(id string, home *os.Root) error {
 	return nil
 }
 
-// dropCredentialSections removes every [credential] and
-// [credential "<url>"] section of a git config file, and every
-// [url "<url>"] section whose <url> carries a password (an insteadOf
-// rewrite with credentials).
+// dropCredentialSections takes the logins out of a git config file: every
+// [credential] and [credential "<url>"] section, every [url "<url>"] section
+// whose <url> has a login, every http.extraHeader that is an Authorization
+// header, and the login in the URLs of remotes and submodules. It works line
+// by line: the fake needs no continued lines or quoted URLs.
 func dropCredentialSections(data []byte) ([]byte, bool) {
 	var out []byte
-	skip := false
+	section, skip := "", false
 	for line := range bytes.Lines(data) {
 		if name, sub, ok := gitSection(line); ok {
-			isURL := strings.EqualFold(name, "url")
-			skip = strings.EqualFold(name, "credential") || (isURL && urlHasPassword(sub))
+			section = strings.ToLower(name)
+			from, to := urlLogin(sub)
+			skip = section == "credential" || section == "url" && from < to
 		}
-		if !skip {
-			out = append(out, line...)
+		if skip {
+			continue
 		}
+		key, value, _ := bytes.Cut(line, []byte("="))
+		switch section + "." + strings.ToLower(string(bytes.TrimSpace(key))) {
+		case "http.extraheader":
+			name, _, ok := strings.Cut(strings.Trim(string(value), " \t\r\n\""), ":")
+			if ok && strings.EqualFold(strings.TrimSpace(name), "authorization") {
+				continue
+			}
+		case "remote.url", "remote.pushurl", "submodule.url":
+			from, to := urlLogin(string(value))
+			at := len(line) - len(value)
+			line = slices.Concat(line[:at+from], line[at+to:])
+		}
+		out = append(out, line...)
 	}
 	return out, true
 }
@@ -1439,18 +1594,31 @@ func gitSection(line []byte) (name, sub string, ok bool) {
 	return name, b.String(), true
 }
 
-// urlHasPassword reports whether a URL carries a password in its userinfo:
-// scheme://user:password@host/...
-func urlHasPassword(u string) bool {
-	_, rest, ok := strings.Cut(u, "://")
+// urlLogin returns the part u[from:to] of a URL that is a login: for http and
+// https all user information with its "@", where a token looks like a user
+// name; for another scheme only a password with its ":". It is empty without
+// one.
+func urlLogin(u string) (from, to int) {
+	scheme, rest, ok := strings.Cut(u, "://")
 	if !ok {
-		return false
+		return 0, 0
 	}
+	start := len(scheme) + len("://")
 	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
 		rest = rest[:i]
 	}
 	at := strings.LastIndexByte(rest, '@')
-	return at >= 0 && strings.Contains(rest[:at], ":")
+	if at < 0 {
+		return 0, 0
+	}
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "http", "https":
+		return start, start + at + 1
+	}
+	if colon := strings.IndexByte(rest[:at], ':'); colon >= 0 {
+		return start + colon, start + at
+	}
+	return 0, 0
 }
 
 // dropNpmAuth removes the lines of an .npmrc whose key is _authToken, _auth
@@ -1486,6 +1654,26 @@ func dropDockerAuths(data []byte) ([]byte, bool) {
 		return data, true
 	}
 	m["auths"] = jsontext.Value("{}")
+	out, err := json.Marshal(m, json.Deterministic(true))
+	if err != nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// dropClaudeLogin removes the members primaryApiKey and oauthAccount of a
+// .claude.json; a file that is not one JSON object goes whole.
+func dropClaudeLogin(data []byte) ([]byte, bool) {
+	var m map[string]jsontext.Value
+	if err := json.Unmarshal(data, &m); err != nil || m == nil {
+		return nil, false
+	}
+	before := len(m)
+	delete(m, "primaryApiKey")
+	delete(m, "oauthAccount")
+	if len(m) == before {
+		return data, true
+	}
 	out, err := json.Marshal(m, json.Deterministic(true))
 	if err != nil {
 		return nil, false

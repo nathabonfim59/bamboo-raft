@@ -376,12 +376,12 @@ func (w *Worker) scriptGuard(ctx context.Context, sbx db.Sandbox) (context.Conte
 }
 
 // repositoryName is the full name the label shows, or the directory when the
-// repository is not in the account's list any more.
+// repository is not in its owner's list any more.
 func (w *Worker) repositoryName(ctx context.Context, sbx db.Sandbox, s db.SetupScript) string {
 	if s.Position == db.SetupScriptCreate {
 		return ""
 	}
-	known, err := w.store.RepositoriesPresent(ctx, sbx.OwnerID, []uuid.UUID{s.RepositoryID})
+	known, err := w.store.SandboxRepositories(ctx, sbx.OwnerID, sbx.ID, []uuid.UUID{s.RepositoryID})
 	if r, ok := known[s.RepositoryID]; err == nil && ok && r.FullName != "" {
 		return r.FullName
 	}

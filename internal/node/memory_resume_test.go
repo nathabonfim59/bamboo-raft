@@ -969,6 +969,115 @@ func TestResumeGuestSilentAfterCont(t *testing.T) {
 	r.wantGone(r.id, mk)
 }
 
+// TestResumeHoldsConsole: a guest whose processes flood the console once
+// Resumed thawed them can't answer while the node reads it, so the node reads
+// it only after the answer, and the guest's RAM is kept.
+func TestResumeHoldsConsole(t *testing.T) {
+	var reads consoleReads
+	r := resumeSetup(t, func(cfg *Config) {
+		cfg.consoleConnect = reads.connect
+		cfg.resumeGuestBound = 2 * time.Second
+	})
+	mk, _ := r.key(r.id)
+	r.suspend(r.id, mk)
+	r.guest.mu.Lock()
+	r.guest.onResumed = func(ctx context.Context) error {
+		select {
+		case <-reads.last():
+			t.Error("the node reads the console before Resumed answered")
+			<-ctx.Done() // the flood holds the agent
+			return ctx.Err()
+		case <-time.After(500 * time.Millisecond):
+			return nil
+		}
+	}
+	r.guest.mu.Unlock()
+	r.start(&nodev1.StartVMRequest{SandboxId: r.id, Memory: mk}, nodev1.RestoredFrom_RESTORED_FROM_MEMORY)
+	if !reads.soon() {
+		t.Fatal("the console is not read after the resume")
+	}
+}
+
+// consoleStopProcess is a QEMU that calls stopping before it stops.
+type consoleStopProcess struct {
+	*fakeProcess
+	stopping func()
+}
+
+func (p *consoleStopProcess) Stop(ctx context.Context) error {
+	p.stopping()
+	return p.fakeProcess.Stop(ctx)
+}
+
+// TestResumeReleasesConsole: the console's hold ends with Resumed's answer,
+// before the node commits the resume; with its error; and with the bound of
+// the resume's calls when the guest does not even answer Ping, both before the
+// node kills QEMU. The disk boot that follows reads its console, and a delete
+// goes through.
+func TestResumeReleasesConsole(t *testing.T) {
+	t.Run("answered", func(t *testing.T) {
+		var reads consoleReads
+		r := resumeSetup(t, func(cfg *Config) {
+			cfg.consoleConnect = reads.connect
+			cfg.memoryProbe = func(_ string, p memoryPoint) {
+				if p == pointResumeResumed && !reads.soon() {
+					t.Error("the console is still held after Resumed answered")
+				}
+			}
+		})
+		mk, _ := r.key(r.id)
+		r.suspend(r.id, mk)
+		r.start(&nodev1.StartVMRequest{SandboxId: r.id, Memory: mk}, nodev1.RestoredFrom_RESTORED_FROM_MEMORY)
+	})
+	for _, tt := range []struct {
+		name  string
+		bound time.Duration
+		fail  func(g *memGuestState, err error)
+	}{
+		{"Resumed fails", time.Minute, func(g *memGuestState, err error) { g.resumedErr = err }},
+		{"Ping fails", time.Second, func(g *memGuestState, err error) { g.pingErr = err }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var reads consoleReads
+			r := resumeSetup(t, func(cfg *Config) {
+				cfg.consoleConnect = reads.connect
+				cfg.resumeGuestBound = tt.bound
+			})
+			mk, _ := r.key(r.id)
+			r.suspend(r.id, mk)
+			script := func(err error) {
+				r.guest.mu.Lock()
+				defer r.guest.mu.Unlock()
+				tt.fail(r.guest, err)
+			}
+			script(status.Error(codes.Unavailable, "no answer"))
+			stopping := sync.OnceFunc(func() {
+				if !reads.soon() {
+					t.Error("the console is still held when the refused resume's QEMU is killed")
+				}
+				script(nil) // the disk boot's guest answers
+			})
+			r.h.launcher.mu.Lock()
+			r.h.launcher.wrapProcess = func(p VMProcess) VMProcess {
+				return &consoleStopProcess{fakeProcess: p.(*fakeProcess), stopping: stopping}
+			}
+			r.h.launcher.mu.Unlock()
+			vm := r.start(&nodev1.StartVMRequest{SandboxId: r.id, Memory: mk}, nodev1.RestoredFrom_RESTORED_FROM_DISK)
+			if vm.MemoryRefused != refusedGuest {
+				t.Fatalf("refused %q, want guest", vm.MemoryRefused)
+			}
+			if !reads.soon() {
+				t.Error("the console of the disk boot is not read")
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			if _, err := r.h.mg.DeleteVM(ctx, &nodev1.DeleteVMRequest{SandboxId: r.id}); err != nil {
+				t.Fatalf("DeleteVM after a refused resume: %v", err)
+			}
+		})
+	}
+}
+
 // TestResumeLaunchFailsLeavesNoFile: a resume whose launch fails before the
 // file is unlinked (the launch intent already dropped the record) removes the
 // snapshot's file: no encrypted RAM stays behind without a record.

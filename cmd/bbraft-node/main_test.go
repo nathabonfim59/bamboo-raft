@@ -342,6 +342,18 @@ func TestRunOutputJournalWiring(t *testing.T) {
 	}
 }
 
+// TestRunConsoleLogMaxWiring: the console log's bound reaches the manager.
+func TestRunConsoleLogMaxWiring(t *testing.T) {
+	d, s := devDeps(map[string]string{"BBRAFT_NODE_TOKEN": "tok"})
+	d.serve = func(context.Context, nodelink.DialConfig, *grpc.Server) error { return nil }
+	if err := runWithDeps(t.Context(), []string{"-node.console-log-max=131072"}, io.Discard, d); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.nodeCfg.ConsoleLogMax; got != 128<<10 {
+		t.Errorf("manager bound = %d, want %d", got, 128<<10)
+	}
+}
+
 // TestRunMemorySnapshotsMaxWiring: the budget reaches the manager, 0 by default.
 func TestRunMemorySnapshotsMaxWiring(t *testing.T) {
 	for _, tt := range []struct {

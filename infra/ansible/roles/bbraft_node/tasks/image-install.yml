@@ -52,7 +52,7 @@
         file_type: any
       register: bbraft_node_image_published_entries
 
-    - name: The published image has exactly the five fixed entries
+    - name: The published image has exactly the manifest's entries
       ansible.builtin.assert:
         that:
           - (bbraft_node_image_published_entries.files | map(attribute='path') | map('basename') | sort | list) == bbraft_node_image_entries

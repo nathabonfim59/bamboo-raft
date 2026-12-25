@@ -26,6 +26,7 @@ func TestMemoryUsable(t *testing.T) {
 		{"resuming", func(m *memoryResume) { m.State = MemoryResuming }, MemoryRefusedInterrupted},
 		{"setting off", func(m *memoryResume) { m.Enabled = false }, MemoryRefusedDisabled},
 		{"zdr or snapshots off", func(m *memoryResume) { m.NotAllowed = true }, MemoryRefusedNotAllowed},
+		{"another person", func(m *memoryResume) { m.OtherPerson = true }, MemoryRefusedOtherPerson},
 		{"expired", func(m *memoryResume) { m.Expired = true }, MemoryRefusedExpired},
 		{"other node", func(m *memoryResume) { m.ResumeNode = "node-b" }, MemoryRefusedElsewhere},
 		{"a restore", func(m *memoryResume) { m.ResumeNode = "" }, MemoryRefusedElsewhere},

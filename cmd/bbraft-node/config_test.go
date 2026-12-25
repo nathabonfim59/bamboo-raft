@@ -1712,6 +1712,44 @@ func TestParseFlagsOutputJournal(t *testing.T) {
 	}
 }
 
+// TestParseFlagsConsoleLogMax: the bound of a VM's console log, its
+// environment fallback and what is refused.
+func TestParseFlagsConsoleLogMax(t *testing.T) {
+	const env = "BBRAFT_NODE_CONSOLE_LOG_MAX"
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		want    uint64
+		wantErr string
+	}{
+		{name: "default", want: 2 << 20},
+		{name: "env", env: map[string]string{env: "1048576"}, want: 1 << 20},
+		{name: "flag wins over env", args: []string{"-node.console-log-max=65536"}, env: map[string]string{env: "1048576"}, want: 64 << 10},
+		{name: "largest", args: []string{"-node.console-log-max=1073741824"}, want: 1 << 30},
+		{name: "zero", args: []string{"-node.console-log-max=0"}, wantErr: "node.console-log-max"},
+		{name: "too small", args: []string{"-node.console-log-max=65535"}, wantErr: "is outside"},
+		{name: "too large", args: []string{"-node.console-log-max=1073741825"}, wantErr: "is outside"},
+		{name: "malformed env", env: map[string]string{env: "much"}, wantErr: env},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			o, err := parseFlags(tt.args, io.Discard, testEnv(tt.env), okHostname)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseFlags error = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFlags: %v", err)
+			}
+			if o.consoleLogMax != tt.want {
+				t.Errorf("consoleLogMax = %d, want %d", o.consoleLogMax, tt.want)
+			}
+		})
+	}
+}
+
 // TestParseFlagsMemorySnapshotsMax covers -node.memory-snapshots-max: off by
 // default, bytes, the environment fallback and what is refused.
 func TestParseFlagsMemorySnapshotsMax(t *testing.T) {
@@ -1746,6 +1784,44 @@ func TestParseFlagsMemorySnapshotsMax(t *testing.T) {
 			}
 			if o.memorySnapshotsMax != tt.want {
 				t.Errorf("memorySnapshotsMax = %d, want %d", o.memorySnapshotsMax, tt.want)
+			}
+		})
+	}
+}
+
+// TestParseFlagsInspectorsMax covers -node.inspectors-max: four by default,
+// the environment fallback, zero as off and what is refused.
+func TestParseFlagsInspectorsMax(t *testing.T) {
+	const env = "BBRAFT_NODE_INSPECTORS_MAX"
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		env     map[string]string
+		want    uint
+		wantErr string
+	}{
+		{name: "default", want: 4},
+		{name: "flag", args: []string{"-node.inspectors-max=64"}, want: 64},
+		{name: "env", env: map[string]string{env: "2"}, want: 2},
+		{name: "flag wins over env", args: []string{"-node.inspectors-max=1"}, env: map[string]string{env: "2"}, want: 1},
+		{name: "off", args: []string{"-node.inspectors-max=0"}},
+		{name: "too many", args: []string{"-node.inspectors-max=65"}, wantErr: "node.inspectors-max 65 is outside 0..64"},
+		{name: "malformed flag", args: []string{"-node.inspectors-max=few"}, wantErr: "node.inspectors-max"},
+		{name: "negative env", env: map[string]string{env: "-1"}, wantErr: env},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			o, err := parseFlags(tt.args, io.Discard, testEnv(tt.env), okHostname)
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("parseFlags error = %v, want one containing %q", err, tt.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseFlags: %v", err)
+			}
+			if o.inspectorsMax != tt.want {
+				t.Errorf("inspectorsMax = %d, want %d", o.inspectorsMax, tt.want)
 			}
 		})
 	}

@@ -119,7 +119,7 @@ func TestConfiguredNowCoversControlPlaneList(t *testing.T) {
 	}
 	defer r.close()
 	for _, p := range agentwire.Providers() {
-		if r.configuredNow(p, []string{"PATH=/usr/bin"}) {
+		if r.configuredNow(t.Context(), p, []string{"PATH=/usr/bin"}) {
 			t.Errorf("%s: configured with nothing set", p)
 		}
 		for _, name := range cfgCheckCandidates(p) {
@@ -127,7 +127,7 @@ func TestConfiguredNowCoversControlPlaneList(t *testing.T) {
 			if !credprofiles.Configured(p, nil, newCfgEnv(env).has) {
 				continue
 			}
-			if !r.configuredNow(p, env) {
+			if !r.configuredNow(t.Context(), p, env) {
 				t.Errorf("%s: %s counts for the control plane but not at the start of a run", p, name)
 			}
 		}

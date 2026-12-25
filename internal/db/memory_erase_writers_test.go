@@ -29,13 +29,13 @@ type memEraseHook struct {
 // memEraseHooks is every call of eraseMemoryTx, by design §2.5 row.
 var memEraseHooks = []memEraseHook{
 	// Environment deleted: any version of it.
-	{"DeleteEnvironment", "MemoryOfEnvironment", "MemoryRefusedEnvironmentDeleted"},
+	{"DeleteEnvironmentAs", "MemoryOfEnvironment", "MemoryRefusedEnvironmentDeleted"},
 	// Git credential deleted: the account's rows with git access.
 	{"DeleteGitCredential", "MemoryOfOwnerWithGitAccess", "MemoryRefusedGitCredentialDeleted"},
 	// upgrade of a stopped sandbox.
 	{"moveStoppedTx", "MemoryOfSandbox", "MemoryRefusedEnvironment"},
 	// Zero data retention turned on.
-	{"SetRetention", "MemoryOfOwner", "MemoryRefusedNotAllowed"},
+	{"SetRetention", "MemoryOfCreator", "MemoryRefusedNotAllowed"},
 	// Data expiry and stopped retention.
 	{"AcceptDataExpiry", "MemoryOfSandbox", "MemoryRefusedExpired"},
 	{"AcceptStoppedRetentionDeletion", "MemoryOfSandbox", "MemoryRefusedExpired"},
@@ -52,6 +52,9 @@ var memEraseHooks = []memEraseHook{
 	{"UpsertNodeInfo", "MemoryOfNode", "MemoryRefusedNodeDisabled"},
 	// The owner's erase through the API (B7).
 	{"EraseSandboxMemory", "MemoryOfSandbox", "MemoryRefusedErased"},
+	// Who may use the sandbox changed (Phase 7).
+	{"ShareSandbox", "MemoryOfSandbox", "MemoryRefusedSharing"},
+	{"UnshareSandbox", "MemoryOfSandbox", "MemoryRefusedSharing"},
 	// A refusal of a suspend or a resume (B6): its caller's reason.
 	{"refuseMemoryTx", "", "reason"},
 	// The lifecycle role's rules (72 h expiry, stale rows, reconcile against

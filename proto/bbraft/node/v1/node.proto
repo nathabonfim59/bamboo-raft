@@ -58,8 +58,8 @@
 // stopped or booted from its disk anyway, and VM.memory_refused says why.
 //
 // Phase 7 rows (the inspector, SearchFiles, FindInFiles, ReplaceInFiles,
-// RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins; each RPC
-// below says which apply):
+// RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins,
+// SetSSHIngress; each RPC below says which apply):
 //   INVALID_ARGUMENT     a bad inspector path, glob or regular expression,
 //                        a bad fingerprint, a limit broken
 //   NOT_FOUND            an unknown or expired inspector (InspectError
@@ -68,11 +68,12 @@
 //   FAILED_PRECONDITION  InspectRead of an unchanged base image file
 //                        (BASE_IMAGE_FILE → 409 base_image_file) or through
 //                        a symlink (IS_SYMLINK → 409 is_symlink); OpenInspector
-//                        of a manifest whose image is not on this node
+//                        of a manifest whose image is not on this node;
+//                        SetSSHIngress of a BOOTING or STOPPING VM
 //   RESOURCE_EXHAUSTED   OpenInspector at InfoResponse.inspectors_max, or no
 //                        room for one more inspector
 //   UNIMPLEMENTED        the node lacks the capability (InfoResponse
-//                        inspector, file_search, logins) or the VM's guest
+//                        inspector, file_search, logins, ssh_ingress) or the VM's guest
 //                        agent is too old
 //
 // FAILED_PRECONDITION always means "the VM is not in a state that allows
@@ -150,6 +151,10 @@ service Node {
   // running (file systems frozen for the copy). CreateVM with from_snapshot
   // then starts a new VM with that disk. A STOPPED VM's kept disk can be
   // saved too (Phase 1); any other state is FAILED_PRECONDITION.
+  //
+  // UNAVAILABLE for a READY VM while the node still waits for its guest to
+  // thaw after an earlier SaveSnapshot or SnapshotVM that failed: nothing was
+  // saved, the VM stays READY, and the caller retries later.
   rpc SaveSnapshot(SaveSnapshotRequest) returns (Snapshot);
 
   // DeleteSnapshot is idempotent: an unknown snapshot_id is OK. VMs created
@@ -316,6 +321,11 @@ service Node {
   // server picks a new generation); INVALID_ARGUMENT for an empty chain_id or
   // a bad key part. Idempotence is the server's: it never reuses a
   // (chain_id, generation).
+  //
+  // UNAVAILABLE for a READY VM while the node still waits for its guest to
+  // thaw after an earlier SaveSnapshot or SnapshotVM that failed: nothing was
+  // written, the VM stays READY, and the caller retries later. A call with
+  // freeze false is not refused for this.
   rpc SnapshotVM(SnapshotVMRequest) returns (Generation);
 
   // ResetVM power-cycles a READY or FAILED VM whose QEMU process is still
@@ -698,20 +708,61 @@ service Node {
   //   - the VM's env that the node keeps (CreateVMRequest.env,
   //     StartVMRequest.env), until a later StartVM sets one again;
   //   - under /home/user, each removed whole: .git-credentials,
-  //     .config/gh/hosts.yml, .netrc, .aws/credentials, the files
-  //     credentials.db, access_tokens.db and
+  //     .config/git/credentials, .config/gh/hosts.yml, .netrc,
+  //     .aws/credentials, the files credentials.db, access_tokens.db and
   //     application_default_credentials.json and the directory
   //     legacy_credentials of .config/gcloud;
-  //   - every [credential] and [credential "<url>"] section of .gitconfig
-  //     and .config/git/config, and every [url "<url>"] section there whose
-  //     <url> carries a password (scheme://user:password@host/..., an
-  //     insteadOf rewrite with credentials), the rest of each file kept;
+  //   - under /home/user, the logins of AI and dev tools in their default
+  //     places, each removed whole:
+  //       .codex: auth.json, .credentials.json and the directory secrets;
+  //       .claude: .credentials.json and the directory backups, which holds
+  //       copies of .claude.json;
+  //       .config/anthropic: the directory credentials;
+  //       .gemini: oauth_creds.json, gemini-credentials.json,
+  //       mcp-oauth-tokens.json, mcp-oauth-tokens-v2.json,
+  //       a2a-oauth-tokens.json and google_accounts.json;
+  //       .local/share/opencode: auth.json, mcp-auth.json, and opencode.db
+  //       and opencode-next.db, each with its -wal and -shm (the logins are
+  //       rows of these databases; the tool's sessions go with them);
+  //       .azure: msal_token_cache and service_principal_entries, each as
+  //       .json and .bin, accessTokens.json and azureProfile.json;
+  //       .pi/agent/auth.json and .prime/agent/auth.json;
+  //   - in .gitconfig, .config/git/config and the configuration of
+  //     repositories (below), the rest of each file kept byte for byte:
+  //     every [credential] and [credential "<url>"] section; every
+  //     [url "<url>"] section whose <url> carries a login (an insteadOf
+  //     rewrite with credentials); every http.extraHeader and
+  //     http.<url>.extraHeader that is an Authorization header; and, cut
+  //     out of the value, the login in remote.<name>.url,
+  //     remote.<name>.pushurl and submodule.<name>.url. The login of an
+  //     http or https URL is all its user information, because a token can
+  //     stand where the user name does; of another scheme it is only a
+  //     password (ssh://git@host/ stays);
   //   - every line of .npmrc whose key is _authToken, _auth or _password,
   //     alone or after a registry prefix (//registry.example/:_authToken=),
   //     the other lines kept;
   //   - every entry of the "auths" object of .docker/config.json, the rest
-  //     kept; a file that is not one JSON object is removed whole.
-  // A rewritten file keeps its mode and owner. Other files stay. If
+  //     kept; a file that is not one JSON object is removed whole;
+  //   - the members primaryApiKey and oauthAccount of the object in
+  //     .claude.json, the rest kept; a file that is not one JSON object is
+  //     removed whole.
+  // The configuration of a repository is its .git/config and
+  // .git/config.worktree, and those of its worktrees and submodules
+  // (.git/worktrees/<name>, .git/modules/<name>). It is always rewritten for
+  // every repository that is a direct child of /home/user, a bare one
+  // included, and for one made of /home/user itself. That covers every
+  // repository an environment declares: the server allows its directory one
+  // path element only (environments.ValidRepositoryDirectory). A child that
+  // is a symlink is not followed and stays. .gitmodules, a file of the work
+  // tree, is not rewritten. Repositories deeper than that are rewritten on a
+  // best-effort basis: a walk that follows no symlink, enters no other mount
+  // and is bounded looks for them, nearest first (so it can still reach what
+  // a symlinked child points to). A bound that ends it does not fail the call
+  // and is only in the guest's log; a configuration it finds and can't
+  // rewrite does fail it.
+  // A rewritten file keeps its mode and owner. Other files stay, so a login
+  // that a variable moved to another place (CODEX_HOME, CLAUDE_CONFIG_DIR,
+  // XDG_DATA_HOME, ...) and a key written into a tool's settings stay too. If
   // something on the list exists and can't be removed or rewritten, the
   // call fails, as for the scrub, and the ingress stays held. The server
   // sends it in the first ApplyEnvironment of a start with hold_ingress, so
@@ -1105,10 +1156,43 @@ service Node {
   // READY VM (FAILED_PRECONDITION); the server removes keys of a stopped VM
   // at its next start. INVALID_ARGUMENT: a fingerprint not in the form
   // "SHA256:" and 43 characters of unpadded standard base64 (as ssh-keygen
-  // -l prints it), more than 1024 of them. An empty list changes nothing.
+  // -l prints it), more than 1024 of them, or a ~/.ssh or authorized_keys
+  // that is a symlink: keys are not removed through one, and nothing
+  // changes. An empty list changes nothing.
   // NOT_FOUND unknown VM; UNIMPLEMENTED without InfoResponse.logins or a
   // guest agent that predates it.
   rpc RemoveSSHKeys(RemoveSSHKeysRequest) returns (RemoveSSHKeysResponse);
+
+  // --- SSH ingress on request (Phase 7) --------------------------------------
+
+  // SetSSHIngress closes (open false) or opens again (open true) the VM's SSH
+  // ingress, the forward of SSHAccess's host and port to the VM's port 22,
+  // and returns the VM. The setting belongs to the VM on this node and is
+  // kept across StopVM, StartVM, ResetVM, SuspendVM and node restarts until
+  // a SetSSHIngress opens it (VM.ssh_ingress_closed). It is apart from the
+  // hold of a start (hold_ingress, VM.ingress_held): ApplyEnvironment with
+  // open_ingress ends the hold and leaves a closed ingress closed, and an
+  // open here does not end a hold. SSH from outside reaches the VM only when
+  // its ingress is neither held nor closed.
+  //
+  // While closed, a new connection to the forwarded port is refused (a TCP
+  // reset), and so is every packet of a connection made through it before,
+  // from either side: an SSH session that was open ends at the next packet
+  // it sends or receives. A connection that sends nothing while closed is
+  // refused when it next sends, after an open too: it never reaches the VM
+  // again. Every other way in (OpenPort, PublishPort, Exec, AddSSHKey) is
+  // unchanged.
+  //
+  // READY, STOPPED and FAILED VMs take the call; BOOTING and STOPPING are
+  // FAILED_PRECONDITION (the caller repeats once the boot or stop ended).
+  // NOT_FOUND for an unknown VM and one being deleted. Repeating a call is
+  // harmless and redoes its part. When the call returns OK the state is in
+  // force; after any other result take it as unknown and repeat. DeleteVM
+  // ends the setting with the VM: a later CreateVM of the same sandbox_id,
+  // on this node or another, starts open. A node without a network (tests)
+  // records and reports the state and has nothing to close.
+  // UNIMPLEMENTED without InfoResponse.ssh_ingress.
+  rpc SetSSHIngress(SetSSHIngressRequest) returns (VM);
 }
 
 message InfoRequest {}
@@ -1176,6 +1260,36 @@ message InfoResponse {
   bool logins = 33;  // RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins
   // Phase 6 (30-33 are another change's).
   bool desktop_views = 34;  // EnsureDesktopRequest.view and chrome_profile_dir honoured
+  // Phase 7: SetSSHIngress and VM.ssh_ingress_closed. Without it a running
+  // VM's SSH ingress cannot be closed: the server leaves it open (see
+  // docs/node.md, "Closing the SSH ingress").
+  bool ssh_ingress = 35;
+  // Phase 7: the host kernel and whether its vhost_vsock has Linux commit
+  // bb52825eddec ("vhost/vsock: re-scan TX virtqueue on device start", first
+  // in Linux 7.4). Without it a guest can fall silent after a pause, and the
+  // node fills its vsock ring to wake it (docs/node.md, "A guest that falls
+  // silent after a pause"). Informational: no RPC depends on it.
+  string host_kernel = 36;  // uname -r, e.g. "7.0.0-1021-aws"
+  VsockKickFix vsock_kick_fix = 37;
+  // Phase 7: vsock ring fills since the node process started (all VMs), and
+  // the times a silent guest was not filled because its VM had had its
+  // fills for the hour. Both only grow while the process runs; a restart
+  // starts them at 0.
+  uint64 ring_fills = 38;
+  uint64 ring_fills_capped = 39;
+}
+
+// VsockKickFix is what the node knows of bb52825eddec in its host kernel.
+enum VsockKickFix {
+  // The node cannot tell: a distribution kernel older than 7.4, which may
+  // carry the commit as a backport, or a version it cannot read. The ring
+  // fill covers it either way.
+  VSOCK_KICK_FIX_UNSPECIFIED = 0;
+  // Linux 7.4 or newer, or the operator said so (-node.vsock-kick-fix=present).
+  VSOCK_KICK_FIX_PRESENT = 1;
+  // A mainline kernel older than 7.4 (no distribution suffix), or the
+  // operator said so (-node.vsock-kick-fix=absent).
+  VSOCK_KICK_FIX_ABSENT = 2;
 }
 
 message Image {
@@ -1311,6 +1425,10 @@ message VM {
   // Phase 5: created with CreateVMRequest.pool and not assigned yet
   // (AssignVM). Kept across StopVM, StartVM and node restarts.
   bool pool = 19;
+  // Phase 7: a SetSSHIngress closed the SSH ingress and none opened it since.
+  // Kept across StopVM, StartVM and node restarts; false on a node without
+  // InfoResponse.ssh_ingress.
+  bool ssh_ingress_closed = 20;
 }
 
 // Hydration is how much of a restored disk is local. Rules: hydrated never
@@ -2267,4 +2385,10 @@ message RemoveSSHKeysRequest {
 
 message RemoveSSHKeysResponse {
   uint32 removed_lines = 1;
+}
+
+message SetSSHIngressRequest {
+  string sandbox_id = 1;
+  // true opens the ingress again; false, the default, closes it.
+  bool open = 2;
 }

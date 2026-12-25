@@ -18,6 +18,7 @@ import (
 	"uuid"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/apierr"
+	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/environments"
 )
 
@@ -191,29 +192,35 @@ func parseRepositories(raw jsontext.Value) ([]environments.Repository, *apierr.E
 	return repos, nil
 }
 
-// parseEnvironmentCreate reads the name of POST /environments.
-func parseEnvironmentCreate(r *http.Request) (string, *apierr.Error) {
+// parseEnvironmentCreate reads the name of POST /environments, and the access
+// list of an org's environment when one is given.
+func parseEnvironmentCreate(r *http.Request) (string, *db.ResourceAccessUpdate, *apierr.Error) {
 	raw, apiErr := environmentReadObject(r, MaxJSONBodyBytes)
 	if apiErr != nil {
-		return "", apiErr
+		return "", nil, apiErr
 	}
 	var body struct {
-		Name jsontext.Value `json:"name,omitzero"`
+		Name   jsontext.Value `json:"name,omitzero"`
+		Access jsontext.Value `json:"access,omitzero"`
 	}
 	if apiErr := environmentDecode(raw, &body); apiErr != nil {
-		return "", apiErr
+		return "", nil, apiErr
 	}
 	if coreJSONAbsent(body.Name) {
-		return "", coreInvalidName("name is required")
+		return "", nil, coreInvalidName("name is required")
 	}
 	name, apiErr := jsonString(body.Name, "name")
 	if apiErr != nil {
-		return "", coreInvalidName("name must be a string")
+		return "", nil, coreInvalidName("name must be a string")
 	}
 	if apiErr := validateEnvironmentName(name); apiErr != nil {
-		return "", apiErr
+		return "", nil, apiErr
 	}
-	return name, nil
+	access, apiErr := parseAccess(body.Access)
+	if apiErr != nil {
+		return "", nil, apiErr
+	}
+	return name, access, nil
 }
 
 // validateEnvironmentName applies the name rules of an environment.
@@ -253,6 +260,9 @@ type environmentUpdate struct {
 	envContents  *string
 	secretFiles  *[]environments.SecretFile
 	repositories *[]environments.Repository
+
+	// access changes who in the org may use the environment; nil keeps it.
+	access *db.ResourceAccessUpdate
 }
 
 // hasConfig reports whether the update touches the configuration (a flag or a
@@ -297,8 +307,7 @@ func (u environmentUpdate) apply(c *environments.Config) {
 }
 
 // parseEnvironmentUpdate reads and checks one PUT body. Member types come
-// first, then the members this server refuses for now (a credential profile,
-// the AI proxy, access), then the name.
+// first, then access and the credential profile, then the name.
 func parseEnvironmentUpdate(r *http.Request) (environmentUpdate, *apierr.Error) {
 	var u environmentUpdate
 	raw, apiErr := environmentReadObject(r, MaxEnvironmentBodyBytes)
@@ -361,7 +370,7 @@ func parseEnvironmentUpdate(r *http.Request) (environmentUpdate, *apierr.Error) 
 		}
 		u.repositories = &repos
 	}
-	if apiErr := environmentRefusals(body.Access); apiErr != nil {
+	if u.access, apiErr = parseAccess(body.Access); apiErr != nil {
 		return u, apiErr
 	}
 	if !coreJSONAbsent(body.CredentialProfileID) {
@@ -388,20 +397,6 @@ func parseEnvironmentUpdate(r *http.Request) (environmentUpdate, *apierr.Error) 
 	}
 	u.answerSafety = u.safe != nil
 	return u, nil
-}
-
-// environmentRefusals answers the members of an update that name what this
-// server does not have yet: access (organizations). proxyAiCredentials is read
-// with the other flags; its true needs the server's proxy mode, which the
-// handler knows.
-func environmentRefusals(access jsontext.Value) *apierr.Error {
-	if !coreJSONAbsent(access) {
-		if !coreJSONObject(access) {
-			return coreInvalidJSON("access must be an object")
-		}
-		return apierr.New(http.StatusBadRequest, apierr.CodeInvalidAccess, "access is not supported yet")
-	}
-	return nil
 }
 
 // sameSecretPath reports whether two secret file paths name the same file.

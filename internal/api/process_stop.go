@@ -249,7 +249,8 @@ func commandRecordStatusWireable(status db.CommandStatus) bool {
 // joins the sandbox row, so an unknown, deleted or foreign sandbox is
 // indistinguishable from an unknown process. These routes serve detached
 // commands only: the record of a command of another mode (a setup script, an
-// exec command) answers the same 404 as an unknown id. A record that names
+// exec command) answers the same 404 as an unknown id, and so does a private one
+// to anyone but the sandbox's creator. A record that names
 // another owner, sandbox or process is a safe internal error and never reaches
 // the wire or a node call.
 func (h *commandsHandler) readCommandRecord(ctx context.Context, owner uuid.UUID, sandboxID string, processID uint32) (db.CommandRecord, *apierr.Error) {
@@ -267,7 +268,7 @@ func (h *commandsHandler) readCommandRecord(ctx context.Context, owner uuid.UUID
 			"sandbox_id", sandboxID, "process_id", processID, "error", commandErrorName(err))
 		return db.CommandRecord{}, commandInternal()
 	}
-	if record.Mode != db.CommandModeDetached {
+	if record.Mode != db.CommandModeDetached || record.Private && !readsPrivate(ctx) {
 		return db.CommandRecord{}, commandNotFound()
 	}
 	if err := validateStoredCommand(owner, sandboxID, processID, record); err != nil {

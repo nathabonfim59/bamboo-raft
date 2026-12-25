@@ -39,10 +39,10 @@ func MaintenanceName(sandboxID string) string {
 // MaintenanceArgs returns the jailed maintenance argv without argv0: the VM's
 // disk graph (verified base read-only, overlay naming it as backing) at the
 // fixed maintenance descriptors, QEMU paused from the start (-S, never
-// continued), and no device at all: no virtio-blk (a writable NBD export of
-// rootdisk conflicts with it), network, vsock, rng, balloon or vmgenid. The
-// caller sizes MemoryMiB with MaintenanceMemoryMiB. It is the form the
-// jailer accepts for LaunchSpec.Maintenance.
+// continued), its console discarded, and no device at all: no virtio-blk (a
+// writable NBD export of rootdisk conflicts with it), network, vsock, rng,
+// balloon or vmgenid. The caller sizes MemoryMiB with MaintenanceMemoryMiB. It
+// is the form the jailer accepts for LaunchSpec.Maintenance.
 func (c Config) MaintenanceArgs() ([]string, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
@@ -69,8 +69,8 @@ func (c Config) MaintenanceArgs() ([]string, error) {
 	}
 	argv = append(argv, blockdevArgs(c.jailedBlockdevs(MaintenanceBaseDiskFD, MaintenanceOverlayFD))...)
 	return append(argv,
-		"-chardev", "file,id=serial0,path="+JailSerialPath+",append=on",
-		"-serial", "chardev:serial0",
+		"-chardev", serialNullArg,
+		"-serial", "chardev:"+SerialID,
 		"-qmp", "unix:"+JailQMPPath+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,
@@ -108,8 +108,8 @@ func (c Config) PlainMaintenanceArgs() ([]string, error) {
 	}
 	argv = append(argv, blockdevArgs(c.plainBlockdevs())...)
 	return append(argv,
-		"-chardev", "file,id=serial0,path="+c.SerialPath()+",append=on",
-		"-serial", "chardev:serial0",
+		"-chardev", serialNullArg,
+		"-serial", "chardev:"+SerialID,
 		"-qmp", "unix:"+c.QMPPath()+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,

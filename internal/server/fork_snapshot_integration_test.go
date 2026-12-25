@@ -61,7 +61,7 @@ func TestRunForkFromSnapshotRoute(t *testing.T) {
 			}
 		})
 	})
-	env.startNode(0)
+	c9StartNode(env)
 	env.waitNodeFresh()
 	env.waitAPI()
 
@@ -153,6 +153,19 @@ func TestRunForkFromSnapshotRoute(t *testing.T) {
 		t.Fatalf("v1 fork: status = %d, body = %s", v1Fork.status, v1Fork.body)
 	}
 	runTestCheck(t, v1, "fork", v1Fork)
+	var v1Body struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(v1Fork.body, &v1Body); err != nil || v1Body.ID == "" {
+		t.Fatalf("v1 fork id = %q (%v)", v1Body.ID, err)
+	}
+
+	// The snapshot route's generation is test data with no manifest, so CreateVM
+	// answers NotFound. The v1 fork cuts the ready source afresh.
+	if got := c9Settled(env, env.key, body.ID); got != "error" {
+		t.Errorf("the fork of a generation with no manifest is %s, want error", got)
+	}
+	c9Ready(env, env.key, v1Body.ID)
 }
 
 // forkSnapCount runs one count query on the inspection store.

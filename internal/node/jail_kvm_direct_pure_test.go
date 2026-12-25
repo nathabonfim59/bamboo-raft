@@ -39,6 +39,10 @@ func jailKVMDirectRendered() map[string]string {
 		"-node.self-fence-seconds": "0", "-node.read-order-window": "45s", "-node.lazy-fetch-parallel": "3",
 		"-node.lazy-fetch-timeout": "90s", "-node.lazy-reconnect-seconds": "7",
 		"-node.output-journal-max": "2147483648", "-node.output-journal-max-per-sandbox": "0",
+		"-node.console-log-max": "65536",
+		"-node.inspectors-max":  "2",
+		// Not the default, so a plan that drops it shows.
+		"-node.vsock-kick-fix": "absent",
 	}
 }
 
@@ -121,6 +125,15 @@ func TestJailKVMDirectPlan(t *testing.T) {
 		"no lazy reconnect":       with("-node.lazy-reconnect-seconds", "\x00drop"),
 		"no journal max":          with("-node.output-journal-max", "\x00drop"),
 		"no journal share":        with("-node.output-journal-max-per-sandbox", "\x00drop"),
+		"no console bound":        with("-node.console-log-max", "\x00drop"),
+		"console bound too small": with("-node.console-log-max", "65535"),
+		"no inspector limit":      with("-node.inspectors-max", "\x00drop"),
+		"inspector limit too big": with("-node.inspectors-max", "65"),
+		"negative inspectors":     with("-node.inspectors-max", "-1"),
+		"no kick fix setting":     with("-node.vsock-kick-fix", "\x00drop"),
+		"empty kick fix setting":  with("-node.vsock-kick-fix", ""),
+		"bad kick fix setting":    with("-node.vsock-kick-fix", "maybe"),
+		"kick fix wrong case":     with("-node.vsock-kick-fix", "Present"),
 		"socket outside data dir": {Flags: cfg.Flags, Socket: "/tmp/direct.sock"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -137,6 +150,15 @@ func TestJailKVMDirectPlan(t *testing.T) {
 	}
 	if got.OutputJournalMax != 2<<30 || got.OutputJournalMaxPerSandbox != 0 {
 		t.Errorf("journal bounds %d and %d, want the rendered 2 GiB and 0", got.OutputJournalMax, got.OutputJournalMaxPerSandbox)
+	}
+	if got.ConsoleLogMax != 64<<10 {
+		t.Errorf("console log bound %d, want the rendered 64 KiB", got.ConsoleLogMax)
+	}
+	if got.InspectorsMax != 2 {
+		t.Errorf("inspector limit %d, want the rendered 2", got.InspectorsMax)
+	}
+	if got.VsockKickFix != "absent" {
+		t.Errorf("vsock kick fix %q, want the rendered absent", got.VsockKickFix)
 	}
 	noRaw := with("-node.raw-port-range", "\x00drop")
 	if s, err := jailKVMDirectPlan(noRaw, facts); err != nil || s.Network.RawPorts != (nodenet.PortRange{}) {

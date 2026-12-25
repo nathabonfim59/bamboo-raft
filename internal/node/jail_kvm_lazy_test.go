@@ -3,6 +3,7 @@ package node
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -29,7 +30,8 @@ func jailKVMLazySocket(t *testing.T, controlDir string) syscall.Stat_t {
 // unchanged, its export is served again on a fresh control/lazy.sock
 // (another inode, mode 0600) owned by the adopted attempt's uid (the
 // node's chown on the O_PATH descriptor, root-only), the guest still reads
-// its data and the hydration completes. Same requirements as
+// its data and the hydration completes. The new node still names the snapshot
+// in its recent manifests. Same requirements as
 // TestKVMJailAcceptance (root, KVM, the garage binary,
 // BBRAFT_TEST_S3_GARAGE=1).
 func TestKVMJailLazyRestart(t *testing.T) {
@@ -95,6 +97,11 @@ func TestKVMJailLazyRestart(t *testing.T) {
 	}
 	c2 := link2.Client
 	client = c2
+	// The new process read the list from its file: only a snapshot or a restore
+	// adds to it, and there was none since the start.
+	if info, err := c2.Info(t.Context(), &nodev1.InfoRequest{}); err != nil || !slices.Contains(info.GetRecentManifests(), g.GetManifestKey()) {
+		t.Errorf("recent_manifests after the restart = %q, %v; want %s in it", info.GetRecentManifests(), err, g.GetManifestKey())
+	}
 	after := a.qemu(t, id)
 	if err := jailKVMCheckAdopted(before, after); err != nil {
 		t.Fatal(err)

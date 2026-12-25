@@ -5,7 +5,7 @@ as a jailed QEMU/KVM virtual machine and gives agents an HTTP API and a CLI to
 create sandboxes, run commands, move files, SSH in, stop, resume and snapshot
 them.
 
-**Status: 0.5.0, several nodes.** One control plane, any number of KVM nodes,
+**Status: 0.6.0, several nodes.** One control plane, any number of KVM nodes,
 an S3-compatible object store for snapshots, HTTPS URLs for what runs inside a
 sandbox, and coding agents that run in it. See
 [What works](#what-works) and [Not yet](#not-yet).
@@ -42,7 +42,7 @@ the release's `checksums.txt` and put one file in place: `~/.local/bin/bbraft`
 (`/usr/local/bin` as root; `--dir` and `--version X.Y.Z` after `sh -s --`), or
 `%LOCALAPPDATA%\Programs\bbraft\bbraft.exe`, added to your PATH. Read them
 first if you prefer: they are short, in
-[scripts/install](scripts/install/install.sh). They need a release of 0.3.1 or later, which 0.5.0 is.
+[scripts/install](scripts/install/install.sh). They need a release of 0.3.1 or later, which 0.6.0 is.
 
 Or pick a file from a
 [release](https://github.com/nathabonfim59/bamboo-raft/releases) yourself:
@@ -58,8 +58,9 @@ Or pick a file from a
 
 `checksums.txt` holds the SHA-256 of every file. The macOS and Windows
 binaries are not signed: on macOS, clear the download quarantine with
-`xattr -d com.apple.quarantine bbraft`. The server, node and guest are
-installed with the [Ansible roles](infra/README.md).
+`xattr -d com.apple.quarantine bbraft`. The server and node are installed with the
+[Ansible roles](infra/README.md); releases from 0.6.0 on carry their programs too
+([Getting the programs](docs/deploy.md#getting-the-programs)).
 
 ## Build
 
@@ -82,7 +83,7 @@ built from the Markdown below, read in place:
 - [docs/node.md](docs/node.md): running `bbraft-node` on a KVM host
 - [docs/deploy.md](docs/deploy.md): several nodes, the node link (SSH
   tunnel, Tailscale or a private network), tokens, backups, upgrades
-- [docs/upgrade-checklist.md](docs/upgrade-checklist.md): from 0.3.1 to 0.5.0
+- [docs/upgrade-checklist.md](docs/upgrade-checklist.md): from 0.2.0, 0.3.x or 0.5.x to 0.6.0
   (0.1.0 too), with a rehearsal on a copy of the database
 - [docs/edge.md](docs/edge.md): hosted ports and desktops over HTTPS
 - [docs/webhooks.md](docs/webhooks.md): webhooks and how to verify them
@@ -146,7 +147,7 @@ built from the Markdown below, read in place:
 - **Commands**: synchronous, streamed and detached (status, attach with
   heartbeats and reconnect, kill).
 - **Files**: read/write (5 MiB inline), list, info, mkdir, move, chmod,
-  delete, signed upload and download URLs, `bbraft push`. Search by name,
+  delete, raw reads up to 50 MiB, signed upload and download URLs, `bbraft push`. Search by name,
   find text and replace text across files are in the API
   ([docs/api.md](docs/api.md)); the CLI has no command for them yet.
 - **SSH**: `bbraft ssh` and `bbraft scp`, with a managed key and a pinned host
@@ -162,7 +163,8 @@ built from the Markdown below, read in place:
   desktop in your browser as an H.264 video stream (WebCodecs), with noVNC at
   `?vnc=1` and as an automatic fallback ([docs/desktop-stream.md](docs/desktop-stream.md)).
   The desktop has a window manager, a terminal and Chromium; `bbraft browser ID`
-  shows Chromium alone.
+  shows Chromium alone. Hosting them needs the edge; with `--forward` they open
+  through SSH without a domain ([docs/edge.md](docs/edge.md#without-an-edge-domain)).
 - **Integrated agents**: `bbraft prompt` runs a coding agent (Claude Code,
   Codex, OpenCode, pi, Kimi Code, Mistral Vibe or Prime Agent) inside the
   sandbox. Conversations persist, can run in parallel, and can switch harness;
@@ -221,6 +223,9 @@ built from the Markdown below, read in place:
   share codes another account can deploy (`bbraft snapshot share`). With an
   object store they restore on any node. The API also answers under the
   older `named-snapshots` paths.
+- **Reading a snapshot**: list the files of a snapshot, read one or a folder as
+  a tar, or get signed URLs for all of its data, without starting its sandbox
+  ([docs/api.md](docs/api.md#reading-the-files-of-a-snapshot)).
 - **Scoped API keys**: besides the keys file, an account makes keys through the
   API and `bbraft api-key create|list|usage|rotate|revoke`. A key holds only
   some actions (or a preset: `read-only`, `full-sandbox`, `ci`, `evals`,
@@ -228,6 +233,14 @@ built from the Markdown below, read in place:
   rotated and revoked, and reports its usage. A leaked one does less harm
   ([docs/api-keys.md](docs/api-keys.md)). The keys file still defines the
   accounts.
+- **Organizations**: people make organizations, invite members with codes, give
+  them roles, share a sandbox after it was made and take it back; sandboxes,
+  snapshots and environments of an organization use its wallet
+  ([docs/orgs.md](docs/orgs.md)).
+- **Machine time**: the server records how long each sandbox is up, by size.
+  The API reports it per sandbox, per key and per organization member, and
+  `bbraft usage` shows it; nothing is charged
+  ([docs/api.md](docs/api.md#machine-time)).
 - **Caller address**: `GET /caller-address` tells a client which address the
   server sees ([docs/api.md](docs/api.md#caller-address)).
 - **`bbraft run --push . -- <cmd>`**: a fresh VM per run.
@@ -249,8 +262,7 @@ built from the Markdown below, read in place:
 - A web panel.
 - Mutual TLS on the node link.
 - Custom domains per hosted port, and more than one edge.
-- Teams, organizations and billing. Accounts still come from the keys file;
-  scoped keys act for one account.
+- Billing.
 - A command for file search and find/replace in the CLI (the API has them).
 
 ## Contributing

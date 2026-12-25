@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"time"
 
 	"google.golang.org/grpc"
 
@@ -214,6 +213,7 @@ func (m *Manager) recoverVM(ctx context.Context, meta storage.VMMeta, bootID str
 // accounted, the compute is free, and StartVM may boot it again.
 func (m *Manager) recoverStopped(meta storage.VMMeta) {
 	meta = m.settleStoppedMemory(meta)
+	m.trimConsole(meta.SandboxID)
 	v := &vm{
 		id:       meta.SandboxID,
 		meta:     meta,
@@ -368,6 +368,7 @@ func (m *Manager) adoptRef(ctx context.Context, meta storage.VMMeta, pinned *pin
 		m.settleAdoptedMemory(v, meta, proc, errors.New("a node restart cut a memory step"), refused)
 		return
 	}
+	m.adoptConsole(v, proc, pinned.info.argv)
 
 	probeCtx, cancel := context.WithTimeout(m.ctx, m.cfg.BootTimeout)
 	defer cancel()
@@ -388,12 +389,21 @@ func (m *Manager) adoptRef(ctx context.Context, meta storage.VMMeta, pinned *pin
 		v.mu.Lock()
 		v.conn, v.client = conn, guest
 		v.mu.Unlock()
-		envRevision, err = m.pingGuest(probeCtx, guest)
+		// A guest that ran before may have been paused by the last node, and
+		// continued by it or just now. One that still boots is only slow.
+		var w *contWatch
+		if meta.StartedAtUnixMs != 0 && meta.StoppedAtUnixMs == 0 {
+			w = m.watchCont(v)
+		}
+		err = w.call("Ping", func() (err error) {
+			envRevision, err = m.pingGuest(probeCtx, guest)
+			return err
+		})
 		if err == nil {
 			// A node crash mid-save can leave the guest filesystem frozen
 			// with a lease token this new process never saw. Ping still
 			// succeeds while frozen, so READY requires proving a thaw first.
-			err = m.recoverGuestFreeze(probeCtx, guest)
+			err = m.recoverGuestFreeze(probeCtx, meta.SandboxID, guest)
 		}
 	}
 	if err != nil {
@@ -564,44 +574,36 @@ func (m *Manager) settleAdopted(v *vm, meta storage.VMMeta, proc VMProcess, conn
 }
 
 // recoverGuestFreeze discovers any freeze lease a surviving guest agent still
-// holds and thaws it before the recovered VM becomes READY. Freeze is
-// idempotent: an unfrozen agent gets a fresh lease that Thaw then clears, and a
-// frozen one returns the surviving token. Bounded independent retries make a
-// lost or ambiguous reply safe because readiness requires a proven Thaw.
-func (m *Manager) recoverGuestFreeze(ctx context.Context, guest guestv1.GuestClient) error {
+// holds and thaws it before the recovered VM becomes READY. A Thaw without a
+// token asks first: the agent answers OK only when it holds no lease, and it
+// answers after a Freeze that still runs, also one whose node is gone. A guest
+// that isn't frozen is then left alone: freezing a busy one can take minutes.
+// Otherwise Freeze is idempotent: a frozen agent returns the surviving token,
+// and an unfrozen one gets a fresh lease that Thaw then clears. Bounded
+// independent retries make a lost or ambiguous reply safe because readiness
+// requires a proven Thaw.
+func (m *Manager) recoverGuestFreeze(ctx context.Context, id string, guest guestv1.GuestClient) error {
 	cleanupCtx, cancel := context.WithTimeout(ctx, m.cfg.SnapshotCleanupTimeout)
 	defer cancel()
-	leaseMs := uint32(m.cfg.SnapshotLease / time.Millisecond)
-	var token string
-	var lastErr error
-	for token == "" {
-		resp, err := guest.Freeze(cleanupCtx, &guestv1.FreezeRequest{LeaseMs: leaseMs})
-		if err == nil && resp.GetLeaseToken() != "" {
-			token = resp.GetLeaseToken()
-			break
-		}
-		if err == nil {
-			err = errors.New("guest Freeze returned an empty lease token")
-		}
-		lastErr = err
-		select {
-		case <-cleanupCtx.Done():
-			return fmt.Errorf("discover surviving freeze: %w", errors.Join(cleanupCtx.Err(), lastErr))
-		case <-time.After(50 * time.Millisecond):
-		}
+	t := guestThaw{guest: guest, lease: m.cfg.SnapshotLease}
+	frozen, err := t.ask(cleanupCtx)
+	switch {
+	case err != nil:
+		m.log.Warn("node: could not ask a recovered guest whether it is frozen; freezing and thawing it", "sandbox", id, "error", err)
+	case !frozen:
+		m.log.Debug("node: recovered guest is not frozen", "sandbox", id)
+		return nil
+	default:
+		m.log.Info("node: recovered guest is frozen; thawing it", "sandbox", id)
 	}
-	for {
-		_, err := guest.Thaw(cleanupCtx, &guestv1.ThawRequest{LeaseToken: token})
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		select {
-		case <-cleanupCtx.Done():
-			return fmt.Errorf("thaw recovered guest: %w", errors.Join(cleanupCtx.Err(), lastErr))
-		case <-time.After(50 * time.Millisecond):
-		}
+	token, err := t.token(cleanupCtx)
+	if err != nil {
+		return fmt.Errorf("discover surviving freeze: %w", err)
 	}
+	if err := t.thaw(cleanupCtx, token); err != nil {
+		return fmt.Errorf("thaw recovered guest: %w", err)
+	}
+	return nil
 }
 
 // resolveUnresolved proves that no live owned process remains for a record
@@ -653,6 +655,7 @@ func (m *Manager) resolveUnresolved(v *vm) error {
 // recoverFailed records a FAILED VM without touching any process or removing
 // its disk. GetVM and ListVMs report it until DeleteVM.
 func (m *Manager) recoverFailed(meta storage.VMMeta, msg string) {
+	m.trimConsole(meta.SandboxID)
 	m.addRecovered(meta, msg, nil, false)
 }
 

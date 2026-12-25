@@ -85,13 +85,15 @@ func TestAPIKeyPublicIDShape(t *testing.T) {
 // Go code computes for its id; a revoked key stays revoked.
 func TestAPIKeysMigrationBackfill(t *testing.T) {
 	s := dbtestOpen(t)
+	// The account comes first: the store's own SQL knows columns that later
+	// migrations add, so it cannot make one once the schema is rolled back.
+	own := owner(t, s)
 	if _, err := phase1Provider(t, s).DownTo(t.Context(), apiKeysMigration-1); err != nil {
 		t.Fatalf("down: %v", err)
 	}
 	if version := phase1SchemaVersion(t, s); version >= apiKeysMigration {
 		t.Fatalf("schema version after down: %d", version)
 	}
-	own := owner(t, s)
 	ids := []uuid.UUID{uuid.NewV7(), uuid.NewV7(), uuid.NewV7()}
 	for i, id := range ids {
 		digest := sha256.Sum256(fmt.Appendf(nil, "bmb_backfill_%d", i))
@@ -175,7 +177,7 @@ func TestAPIKeysSchemaConstraints(t *testing.T) {
 func TestCreateAPIKey(t *testing.T) {
 	s := dbtestOpen(t)
 	own := owner(t, s)
-	org := owner(t, s)
+	org := orgsDBOrg(t, s, own, "key-org").ID
 	parent, _ := apiKeysCreate(t, s, own, db.NewAPIKey{Name: "parent", Actions: []string{"*"}})
 	expires := time.Now().Add(time.Hour).UTC().Truncate(time.Microsecond)
 	env := uuid.NewV7()

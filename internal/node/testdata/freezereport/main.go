@@ -18,14 +18,17 @@
 //	provoke     test only: SIGSTOP the agent and block one writer on the
 //	            frozen root, so a real Freeze can no longer be answered
 //	release     test only: SIGCONT the agent and FITHAW the root
+//	send        test only: "send <port> <conns> <bytes> <delay ms>" connects to
+//	            the host's port, answers, and sends once the delay is over, so
+//	            the guest's traffic begins without a word from the host
 //
 // Every answer is also written to /dev/console, which the host keeps as
 // serial.log, so one of the two copies survives a dead vsock. Each part is
 // framed by "FR-BEGIN <part>" and "FR-END <part>" lines.
 //
 // Nothing here prints an environment or reads the agent's memory: only
-// /proc/<pid>/{comm,stat,stack} of its threads and the goroutine dump the
-// agent writes about itself.
+// /proc/<pid>/{stat,stack} of its threads, its cgroup and the goroutine dump
+// the agent writes about itself.
 package main
 
 import (
@@ -51,6 +54,7 @@ const fithawReq = 0xc0045878
 
 const (
 	agentComm   = "bbraft-guest"
+	agentUnit   = "bbraft-guest.service"
 	journalComm = "systemd-journal"
 
 	// maxDump bounds the goroutine dump read from the socket.
@@ -161,11 +165,19 @@ func (s *server) serve(c net.Conn) {
 	buf := make([]byte, 64)
 	n, _ := c.Read(buf)
 	cmd := strings.TrimSpace(string(buf[:n]))
+	if cmd == "ping" {
+		// Not behind the lock: a report being written takes many seconds, and a
+		// ping without an answer means a silent guest.
+		fmt.Fprintf(c, "ok %d\n", os.Getpid())
+		return
+	}
+	if strings.HasPrefix(cmd, "send ") {
+		fmt.Fprintln(c, send(cmd))
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	switch cmd {
-	case "ping":
-		fmt.Fprintf(c, "ok %d\n", os.Getpid())
 	case "kernel":
 		s.emit(c, "kernel", s.kernelPart())
 	case "goroutines":
@@ -398,7 +410,42 @@ func (s *server) release() string {
 	return "ok released"
 }
 
-// listProcs reads pid, parent and comm of every process from /proc.
+// send opens the connections cmd asks for and returns; the data follows after
+// the delay. Each connection stays open until the host closes it, at most two
+// minutes, because closing it would be traffic too.
+func send(cmd string) string {
+	a, err := parseSend(cmd)
+	if err != nil {
+		return "error: " + err.Error()
+	}
+	conns := make([]net.Conn, 0, a.conns)
+	for range a.conns {
+		c, err := vsock.Dial(vsock.Host, a.port, nil)
+		if err != nil {
+			for _, c := range conns {
+				_ = c.Close()
+			}
+			return fmt.Sprintf("error: connection %d: %v", len(conns)+1, err)
+		}
+		conns = append(conns, c)
+	}
+	data := make([]byte, a.bytes)
+	start := time.Now().Add(a.delay)
+	for _, c := range conns {
+		go func() {
+			defer c.Close()
+			_ = c.SetDeadline(start.Add(2 * time.Minute))
+			time.Sleep(time.Until(start))
+			if _, err := c.Write(data); err == nil {
+				_, _ = io.Copy(io.Discard, c)
+			}
+		}()
+	}
+	return fmt.Sprintf("ok %d", len(conns))
+}
+
+// listProcs reads pid, parent and comm of every process from /proc, and the
+// cgroup of those named like the agent.
 func listProcs() []procInfo {
 	ents, err := os.ReadDir("/proc")
 	if err != nil {
@@ -415,13 +462,17 @@ func listProcs() []procInfo {
 		if !ok {
 			continue
 		}
-		procs = append(procs, procInfo{pid: pid, ppid: ppid, comm: comm})
+		p := procInfo{pid: pid, ppid: ppid, comm: comm}
+		if comm == agentComm {
+			p.cgroup = readProc(fmt.Sprintf("/proc/%d/cgroup", pid))
+		}
+		procs = append(procs, p)
 	}
 	return procs
 }
 
 // findAgent returns the pid of the guest agent, or why it is not one process.
-func findAgent() (int, error) { return pickAgent(listProcs(), agentComm) }
+func findAgent() (int, error) { return pickAgent(listProcs(), agentComm, agentUnit) }
 
 // findComm returns the pid of the one process named name, journald here.
 func findComm(name string) (int, bool) {

@@ -22,10 +22,11 @@ postgres_listen_addresses: "127.0.0.1"
 postgres_port: 5432
 
 # Drop-in max_connections. bbraft-server with every role on one host can hold
-# up to 133 connections at once (docs/server.md, "Database connections"), and
-# the server role refuses to run when the database allows fewer: PostgreSQL's
-# own default of 100 is not enough. 10 to 262143; a change restarts the cluster.
-postgres_max_connections: 200
+# up to 153 connections at once on 8 CPUs and 204 on 16 with the edge
+# (docs/server.md, "Database connections"), and the server role refuses to run
+# when the database allows fewer: PostgreSQL's own default of 100 is not
+# enough. 10 to 262143; a change restarts the cluster.
+postgres_max_connections: 300
 
 # Required, caller-supplied. There is no default password and no generated
 # one: an install without a secret stops before creating anything.

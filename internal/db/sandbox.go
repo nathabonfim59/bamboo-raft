@@ -52,9 +52,24 @@ func StartingState(state SandboxState) bool {
 	}
 }
 
+// SandboxVisibility is who in an org wallet can use a sandbox. The empty value
+// is a personal sandbox, which has no visibility setting.
+type SandboxVisibility string
+
+// The sandbox visibility values stored in sandboxes.visibility.
+const (
+	// VisibilityPrivate lets the creator use the sandbox and other members view it.
+	VisibilityPrivate SandboxVisibility = "private"
+	// VisibilityShared lets every org member use the sandbox unless it still
+	// holds creator logins.
+	VisibilityShared SandboxVisibility = "shared"
+)
+
 // Sandbox is one sandbox row. Plaintext env is not part of the row: it is
-// sealed at rest (env_sealed) and only [Store.DecryptSandboxEnvForNode]
-// opens it, so no ordinary read, log line or error can leak it.
+// sealed at rest (env_sealed) and leaves the package only for a node
+// ([Store.DecryptSandboxEnvForNode]) or as names without values
+// ([Store.SandboxVariableNames]), so no ordinary read, log line or error can
+// leak it.
 type Sandbox struct {
 	ID          string
 	OwnerID     uuid.UUID
@@ -153,9 +168,21 @@ type Sandbox struct {
 	// is made and never changed; empty for a sandbox from before Phase 5
 	// (migration 00036), which keeps the machine id and hostname of its disk.
 	MachineID string
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	DeletedAt *time.Time
+	// CreatedBy is the person who made the sandbox; OwnerID remains the wallet.
+	CreatedBy      uuid.UUID
+	CreatedByKeyID *uuid.UUID
+	// Visibility is empty for a personal sandbox. MadePrivate records an
+	// unshare, HoldsCreatorLogins restricts teammates to view, and WipePending
+	// says a later start must erase those logins ([Sandbox.WipesLogins]).
+	// ForeignLogins says that they may be somebody else's than the creator's.
+	Visibility         SandboxVisibility
+	MadePrivate        bool
+	HoldsCreatorLogins bool
+	WipePending        bool
+	ForeignLogins      bool
+	CreatedAt          time.Time
+	UpdatedAt          time.Time
+	DeletedAt          *time.Time
 }
 
 // String renders the row without payload contents.
@@ -184,7 +211,9 @@ const sandboxCols = `id, owner_id, state, machine_type, name, labels, node_id,
 	hydrated_at, data_expired_at, last_recover_at, from_manifest_key, hydration_pending,
 	health, health_reason, degraded_since, kept_disk_unsaved,
 	environment_version_id, no_env, environment_revision, env_delivery,
-	disk_env_versions::text[], disk_foreign, monitoring, env_applying_version_id, machine_id`
+	disk_env_versions::text[], disk_foreign, monitoring, env_applying_version_id, machine_id,
+	created_by, created_by_key_id, visibility, made_private, holds_creator_logins, wipe_pending,
+	foreign_logins`
 
 func scanSandbox(row scanner) (Sandbox, error) {
 	var (
@@ -203,6 +232,7 @@ func scanSandbox(row scanner) (Sandbox, error) {
 		degradedAt   *time.Time
 		diskVersions []string
 		machineID    *string
+		visibility   *string
 	)
 	err := row.Scan(&s.ID, &s.OwnerID, &s.State, &s.MachineType, &s.Name,
 		&labels, &s.NodeID,
@@ -218,12 +248,17 @@ func scanSandbox(row scanner) (Sandbox, error) {
 		&s.HydratedAt, &s.DataExpiredAt, &s.LastRecoverAt, &s.FromManifestKey, &s.HydrationPending,
 		&health, &healthReason, &degradedAt, &s.KeptDiskUnsaved,
 		&s.EnvironmentVersionID, &s.NoEnv, &s.EnvironmentRevision, &s.EnvDelivery,
-		&diskVersions, &s.Disk.Foreign, &s.Monitoring, &s.EnvApplyingVersionID, &machineID)
+		&diskVersions, &s.Disk.Foreign, &s.Monitoring, &s.EnvApplyingVersionID, &machineID,
+		&s.CreatedBy, &s.CreatedByKeyID, &visibility, &s.MadePrivate, &s.HoldsCreatorLogins, &s.WipePending,
+		&s.ForeignLogins)
 	if err != nil {
 		return Sandbox{}, err
 	}
 	if machineID != nil {
 		s.MachineID = *machineID
+	}
+	if visibility != nil {
+		s.Visibility = SandboxVisibility(*visibility)
 	}
 	if s.Disk.Versions, err = parseUUIDs(diskVersions); err != nil {
 		return Sandbox{}, err
@@ -310,6 +345,12 @@ type CreateSandboxParams struct {
 	// account, it means on.
 	Monitoring *bool
 
+	// CreatedBy is the person making the sandbox. Its zero value means Owner,
+	// which keeps internal personal-wallet callers compatible.
+	CreatedBy uuid.UUID
+	// Visibility is empty for a personal sandbox and private or shared for an
+	// org sandbox.
+	Visibility SandboxVisibility
 	// CreatedByKeyID is the api_keys row of the key that made the request; nil
 	// for no key.
 	CreatedByKeyID *uuid.UUID
@@ -459,11 +500,21 @@ func (s *Store) CreateSandbox(ctx context.Context, p CreateSandboxParams) (Creat
 		if err != nil {
 			return err
 		}
+		member, err := lockMemberCapTx(ctx, tx, prep.p.Owner, prep.p.CreatedBy)
+		if err != nil {
+			return err
+		}
+		if err := member.requireMember(); err != nil {
+			return err
+		}
 		res, err := s.createSandboxTx(ctx, tx, prep)
 		if err != nil {
 			return err
 		}
 		if err := admitStartsTx(ctx, tx, account, startCreate, res.Sandbox); err != nil {
+			return err
+		}
+		if err := member.admitTx(ctx, tx, res.Sandbox); err != nil {
 			return err
 		}
 		out = res
@@ -493,6 +544,12 @@ type preparedCreate struct {
 // prepareCreate validates and encodes one create outside any transaction and
 // fills its defaults.
 func (s *Store) prepareCreate(p CreateSandboxParams) (preparedCreate, error) {
+	if p.CreatedBy == uuid.Nil() {
+		p.CreatedBy = p.Owner
+	}
+	if p.Visibility != "" && p.Visibility != VisibilityPrivate && p.Visibility != VisibilityShared {
+		return preparedCreate{}, errors.New("db: invalid sandbox visibility")
+	}
 	if err := validateTTL(p.ExpiresAt, p.TTLSeconds); err != nil {
 		return preparedCreate{}, err
 	}
@@ -555,7 +612,7 @@ func (s *Store) createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCre
 	// The account's snapshots and monitoring defaults, read under the lock a
 	// change of them waits for (accountDefaultsTx).
 	var err error
-	if p.SnapshotsEnabled, p.Monitoring, err = accountDefaultsTx(ctx, tx, p.Owner, p.SnapshotsEnabled, p.Monitoring); err != nil {
+	if p.SnapshotsEnabled, p.Monitoring, err = accountDefaultsTx(ctx, tx, p.CreatedBy, p.SnapshotsEnabled, p.Monitoring); err != nil {
 		return CreateSandboxResult{}, err
 	}
 
@@ -621,13 +678,26 @@ func (s *Store) createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCre
 		disk, inheritedNoEnv = copied.recordFor(p.Owner), copied.noEnv
 		monitoring = copied.monitoringFor(p.Owner)
 	}
-	pin, err := pinCreateTx(ctx, tx, p.Owner, p.Environment, inheritedNoEnv)
+	pin, err := pinCreateTx(ctx, tx, pinFor{wallet: p.Owner, creator: p.CreatedBy}, p.Environment, inheritedNoEnv)
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
 	if err := s.checkMergedEnvTx(ctx, tx, pin, func() (map[string]string, error) { return p.Env, nil }); err != nil {
 		return CreateSandboxResult{}, err
 	}
+	pinLogins, err := pin.holdsLoginsTx(ctx, tx, p.CreatedBy)
+	if err != nil {
+		return CreateSandboxResult{}, err
+	}
+	savedCopy := snapshotRowID
+	if savedCopy == nil {
+		savedCopy = p.SavedSnapshotID
+	}
+	copyLogins, err := copiedLoginsTx(ctx, tx, p.Owner, p.CreatedBy, p.SourceGenerationID, snapshotRowID)
+	if err != nil {
+		return CreateSandboxResult{}, err
+	}
+	holdsLogins := len(p.Env) > 0 || pinLogins || copyLogins.holds
 
 	// Capacity next: the node row lock serializes concurrent reservations
 	// for the same node. A pool take already holds its VM's reservation.
@@ -670,6 +740,10 @@ func (s *Store) createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCre
 	if snapshotRowID != nil {
 		snapshotArg = *snapshotRowID
 	}
+	var visibility any
+	if p.Visibility != "" {
+		visibility = p.Visibility
+	}
 	out.Sandbox, err = s.insertSandboxSlugTx(ctx, tx, "create sandbox", p.Subdomain, func(subdomain string) (Sandbox, error) {
 		row := tx.QueryRow(ctx, `
 			INSERT INTO sandboxes (id, owner_id, state, machine_type, name, labels, env_sealed,
@@ -680,7 +754,8 @@ func (s *Store) createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCre
 				chain_id, snapshots_enabled, disk_node_id, from_manifest_key,
 				hydration_pending, restore_source_generation_id,
 				from_saved_snapshot_id, from_share_id, subdomain, created_at,
-				environment_version_id, no_env, disk_env_versions, disk_foreign, monitoring, machine_id, created_by_key_id)
+				environment_version_id, no_env, disk_env_versions, disk_foreign, monitoring, machine_id,
+				created_by, visibility, holds_creator_logins, created_by_key_id, wipe_pending, foreign_logins)
 			VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11,
 				$9, $10, $11,
 				CASE WHEN $12::integer IS NULL THEN $13 ELSE now() + make_interval(secs => $12::integer) END,
@@ -694,19 +769,24 @@ func (s *Store) createSandboxTx(ctx context.Context, tx pgx.Tx, prep preparedCre
 				(SELECT sv.id FROM saved_snapshots sv
 				 WHERE sv.id = $21::uuid AND sv.generation_id = $20 AND sv.owner_id = $22::uuid),
 				NULLIF($23::text, ''), $24, now(),
-				$25::uuid, $26, $27::text[]::uuid[], $28, COALESCE($29::boolean, $30::boolean), $31, $32)
+				$25::uuid, $26, $27::text[]::uuid[], $28, COALESCE($29::boolean, $30::boolean), $31,
+				$32, $33, $34, $35, $36, $36)
 			RETURNING `+sandboxCols,
 			p.ID, p.Owner, StateProvisioning, p.MachineType, p.Name, prep.labels, prep.envSealed,
 			p.NodeID, p.Reserve.VCPUs, p.Reserve.MemoryMiB, p.Reserve.DiskGiB, ttl, expires,
 			snapshotArg, p.Restore != nil, fromSnapshotID, uuid.NewV7(), p.SnapshotsEnabled, p.FromManifest,
 			p.SourceGenerationID, p.SavedSnapshotID, sourceOwner, p.ShareID, subdomain,
-			pin.versionID(), pin.noEnv, uuidTexts(disk.Versions), disk.Foreign, p.Monitoring, monitoring, machineID, p.CreatedByKeyID)
+			pin.versionID(), pin.noEnv, uuidTexts(disk.Versions), disk.Foreign, p.Monitoring, monitoring, machineID,
+			p.CreatedBy, visibility, holdsLogins, p.CreatedByKeyID, copyLogins.wipe)
 		return scanSandbox(row)
 	})
 	if err != nil {
 		return CreateSandboxResult{}, err
 	}
 	if err := s.insertSetupTx(ctx, tx, p.Owner, p.ID, p.Setup); err != nil {
+		return CreateSandboxResult{}, err
+	}
+	if err := copySSHKeysTx(ctx, tx, p.Owner, p.ID, p.SourceGenerationID, savedCopy); err != nil {
 		return CreateSandboxResult{}, err
 	}
 	if err := insertCreateHostedPortsTx(ctx, tx, p.Owner, p.ID, p.HostedPorts); err != nil {
@@ -917,6 +997,10 @@ type TransitionParams struct {
 	// another environment left (see [DiskRecord]). Only
 	// [Store.TransitionSandboxJob] uses it, on the move to ready.
 	DiskScrubbed bool
+	// LoginsWiped records, with DiskScrubbed, that this start's own
+	// ApplyEnvironment answered that it wiped the creator's logins. Nothing else
+	// ends a pending wipe.
+	LoginsWiped bool
 }
 
 // hydratedAtArg is the hydrated_at argument of a Hydrated move: nil makes
@@ -949,7 +1033,7 @@ func (s *Store) TransitionSandbox(ctx context.Context, p TransitionParams) (Sand
 	err := s.runTx(ctx, "transition sandbox", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
 		if p.To == StateArchived {
-			if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+			if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 				return err
 			}
 		}
@@ -1076,7 +1160,9 @@ func (c PageCursor) truncate() PageCursor {
 // pointer so filtering for the empty name stays distinct from no name
 // filter.
 type SandboxListQuery struct {
-	Owner      uuid.UUID
+	Owner uuid.UUID
+	// Scope limits the page to what the caller's key reaches.
+	Scope      SandboxScope
 	States     []SandboxState
 	Name       *string
 	NamePrefix string
@@ -1096,6 +1182,10 @@ func (s *Store) ListSandboxes(ctx context.Context, q SandboxListQuery) ([]Sandbo
 		args = append(args, arg)
 		where = append(where, strings.Replace(fragment, "$n", "$"+strconv.Itoa(len(args)), 1))
 	}
+	where = append(where, q.Scope.conditions("", func(arg any) string {
+		args = append(args, arg)
+		return "$" + strconv.Itoa(len(args))
+	})...)
 	if len(q.States) > 0 {
 		add(`state = ANY($n)`, statesToStrings(q.States))
 	}

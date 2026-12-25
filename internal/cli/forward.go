@@ -122,6 +122,14 @@ type forwardTiming struct {
 	// probe checks that a local listen address can be bound. Tests replace it so
 	// they do not depend on the ports of the machine they run on.
 	probe func(address string) error
+	// waitListen returns once the listen address accepts connections. Only a
+	// forwarded view with --open uses it.
+	waitListen func(ctx context.Context, address string) error
+}
+
+// realForwardTiming is the clock and the network of the real commands.
+func realForwardTiming() forwardTiming {
+	return forwardTiming{sleep: sleepCtx, now: time.Now, probe: forwardProbeListen, waitListen: forwardWaitListen}
 }
 
 // forwardTimesFlag is a boolean flag that remembers how often it was given, so
@@ -145,7 +153,7 @@ func (f *forwardTimesFlag) Set(value string) error {
 
 // newForwardCommand builds `bbraft forward ID --remote PORT`.
 func newForwardCommand(a *App) *cobra.Command {
-	return forwardCommand(a, forwardTiming{sleep: sleepCtx, now: time.Now, probe: forwardProbeListen})
+	return forwardCommand(a, realForwardTiming())
 }
 
 // forwardProbeListen reports whether address can be bound on this machine, by

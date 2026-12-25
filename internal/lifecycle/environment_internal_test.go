@@ -46,6 +46,13 @@ type envStore struct {
 	aiBoots  []int64  // the generations BeginAIBoot was called with
 	withheld []string // the reasons RecordAICredentialsWithheld was called with
 
+	// due are the SSH keys that must go, until a removal is recorded; keysGone
+	// is what each record said of all keys (access_internal_test.go).
+	due      []string
+	keysGone []bool
+	// suspended is the wallet's suspension (sshingress_internal_test.go).
+	suspended bool
+
 	// setup and what follows serve setup_internal_test.go.
 	setup   memSetup
 	onStep  func(name string)
@@ -110,6 +117,19 @@ func (s *envStore) CheckOpenIngress(_ context.Context, _ db.JobClaim, _ uuid.UUI
 	return s.fence(generation, revision)
 }
 
+func (s *envStore) DueSSHKeys(context.Context, uuid.UUID, string) (db.SSHKeyRemoval, error) {
+	return db.SSHKeyRemoval{Fingerprints: s.due}, nil
+}
+
+func (s *envStore) AccountSuspended(context.Context, uuid.UUID) (bool, error) {
+	return s.suspended, nil
+}
+
+func (s *envStore) SSHKeysRemoved(_ context.Context, _ uuid.UUID, _ string, _ db.SSHKeyRemoval, all bool) error {
+	s.due, s.keysGone = nil, append(s.keysGone, all)
+	return nil
+}
+
 func cmpErr(errs ...error) error {
 	for _, err := range errs {
 		if err != nil {
@@ -132,11 +152,40 @@ type envClient struct {
 	// hang keeps a command's stream open after its events until the call ends.
 	hang   bool
 	starts int
+	// onRemoveKeys is the answer to RemoveSSHKeys; nil is success.
+	onRemoveKeys func(req *nodev1.RemoveSSHKeysRequest) error
+	// noLogins makes the node one that cannot wipe logins.
+	noLogins bool
+	// onSetSSHIngress answers SetSSHIngress in place of the fake when it returns
+	// an error; ingressCalls logs each SetSSHIngress ("set open=<bool>") and each
+	// open of the hold ("open"), in order (sshingress_internal_test.go).
+	onSetSSHIngress func(req *nodev1.SetSSHIngressRequest) error
+	ingressCalls    []string
+}
+
+func (c *envClient) SetSSHIngress(ctx context.Context, req *nodev1.SetSSHIngressRequest, _ ...grpc.CallOption) (*nodev1.VM, error) {
+	c.ingressCalls = append(c.ingressCalls, fmt.Sprintf("set open=%t", req.GetOpen()))
+	if c.onSetSSHIngress != nil {
+		if err := c.onSetSSHIngress(req); err != nil {
+			return nil, err
+		}
+	}
+	return c.n.SetSSHIngress(ctx, req)
+}
+
+func (c *envClient) RemoveSSHKeys(_ context.Context, req *nodev1.RemoveSSHKeysRequest, _ ...grpc.CallOption) (*nodev1.RemoveSSHKeysResponse, error) {
+	if c.onRemoveKeys != nil {
+		if err := c.onRemoveKeys(req); err != nil {
+			return nil, err
+		}
+	}
+	return &nodev1.RemoveSSHKeysResponse{}, nil
 }
 
 func (c *envClient) ApplyEnvironment(ctx context.Context, req *nodev1.ApplyEnvironmentRequest, _ ...grpc.CallOption) (*nodev1.ApplyEnvironmentResponse, error) {
 	if req.GetRevision() == 0 {
 		c.opens = append(c.opens, req)
+		c.ingressCalls = append(c.ingressCalls, "open")
 	} else {
 		c.applies = append(c.applies, req)
 	}
@@ -148,7 +197,11 @@ func (c *envClient) ApplyEnvironment(ctx context.Context, req *nodev1.ApplyEnvir
 }
 
 func (c *envClient) Info(ctx context.Context, req *nodev1.InfoRequest, _ ...grpc.CallOption) (*nodev1.InfoResponse, error) {
-	return c.n.Info(ctx, req)
+	info, err := c.n.Info(ctx, req)
+	if err == nil && c.noLogins {
+		info.Logins = false
+	}
+	return info, err
 }
 
 func (c *envClient) GetVM(ctx context.Context, req *nodev1.GetVMRequest, _ ...grpc.CallOption) (*nodev1.VM, error) {
@@ -261,7 +314,8 @@ func newEnvRig(t *testing.T, hold bool) *envRig {
 
 func (r *envRig) start(t *testing.T) (bool, error) {
 	t.Helper()
-	return r.w.startEnvironment(t.Context(), r.boot.lease.Context(), r.boot)
+	cleaned, err := r.w.startEnvironment(t.Context(), r.boot.lease.Context(), r.boot)
+	return cleaned.scrubbed, err
 }
 
 func (r *envRig) env(t *testing.T) nodefake.Environment {

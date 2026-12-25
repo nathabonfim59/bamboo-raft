@@ -32,7 +32,7 @@ mise exec -- ansible-galaxy collection install -r requirements.yml
 | `postgres_database` | `bbraft` | database owned by the role, created when absent |
 | `postgres_listen_addresses` | `127.0.0.1` | drop-in `listen_addresses`; loopback by default |
 | `postgres_port` | `5432` | drop-in `port`; positive decimal integer 1-65535 (floats and non-decimal strings are rejected, never truncated) |
-| `postgres_max_connections` | `200` | drop-in `max_connections`, 10 to 262143. `bbraft-server` with every role on one host can hold about 153 connections at 8 CPUs (more with more CPUs), and its role refuses to run when PostgreSQL allows fewer; PostgreSQL's own default of 100 is not enough, and 200 is not enough on large hosts that run every role: set 300 or more ([Database connections](../../../../docs/server.md#database-connections)) |
+| `postgres_max_connections` | `300` | drop-in `max_connections`, 10 to 262143. `bbraft-server` with every role on one host can hold 153 connections at 8 CPUs (more with more CPUs), and its role refuses to run when PostgreSQL allows fewer; PostgreSQL's own default of 100 is not enough ([Database connections](../../../../docs/server.md#database-connections)) |
 | `postgres_unix_socket` | `/var/run/postgresql` | socket directory used by the version probe and the user/database modules |
 | `postgres_service` | `postgresql` | systemd unit started and enabled |
 | `postgres_group` | `postgres` | group that reads the drop-in |

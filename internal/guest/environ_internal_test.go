@@ -470,7 +470,7 @@ func TestEnvironScrubOutside(t *testing.T) {
 	}
 }
 
-var environSteps = []string{"mark", "withdraw", "scrub", "build", "link", "seal", "switch", "unlink", "prune", "finish"}
+var environSteps = []string{"mark", "withdraw", "scrub", "wipe", "build", "link", "seal", "switch", "unlink", "prune", "finish"}
 
 // TestEnvironInterrupted breaks an apply before every step: with an error,
 // with a cancelled caller, and with an agent that dies there.
@@ -482,13 +482,13 @@ func TestEnvironInterrupted(t *testing.T) {
 				if how == "crash" && at == "mark" {
 					continue // nothing has changed yet: the old revision stays
 				}
-				if !scrub && (at == "withdraw" || at == "scrub") {
+				if !scrub && (at == "withdraw" || at == "scrub" || at == "wipe") {
 					continue
 				}
 				t.Run(fmt.Sprintf("%s/%s/scrub=%v", how, at, scrub), func(t *testing.T) {
 					vm := newEnvironVM(t)
 					vm.apply(old)
-					req := &guestv1.ApplyEnvironmentRequest{Revision: 2, Scrub: scrub, Env: map[string]string{"NEW": "2"}, Files: []*nodev1.SecretFile{environFile("new", "2"), environFile("both", "2")}}
+					req := &guestv1.ApplyEnvironmentRequest{Revision: 2, Scrub: scrub, WipeCreatorLogins: scrub, Env: map[string]string{"NEW": "2"}, Files: []*nodev1.SecretFile{environFile("new", "2"), environFile("both", "2")}}
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					type crash struct{}
@@ -934,7 +934,7 @@ func TestEnvironPlanted(t *testing.T) {
 			}
 			return nil
 		}
-		req.Revision, req.Scrub = req.Revision+1, true
+		req.Revision, req.Scrub, req.WipeCreatorLogins = req.Revision+1, true, true
 		_, err := vm.svc.ApplyEnvironment(t.Context(), req)
 		errs = append(errs, err)
 	}

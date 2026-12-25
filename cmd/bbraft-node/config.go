@@ -123,9 +123,20 @@ type options struct {
 	outputJournalMax           uint64
 	outputJournalMaxPerSandbox uint64
 
+	// consoleLogMax is the disk space of one VM's serial console log.
+	consoleLogMax uint64
+
 	// Phase 5 memory snapshots: the bytes the snapshot files may hold in all;
 	// 0 keeps the feature off.
 	memorySnapshotsMax uint64
+
+	// inspectorsMax is -node.inspectors-max (Phase 7): the snapshot
+	// inspectors the node holds at once; 0 turns them off.
+	inspectorsMax uint
+
+	// vsockKickFix is -node.vsock-kick-fix (Phase 7): auto, present or absent,
+	// what the node says of its host kernel's vhost_vsock fix.
+	vsockKickFix string
 
 	// Phase 2b lazy restore: background fetch parallelism, the bound on a
 	// chunk the guest waits for, the read-order window and QEMU's NBD
@@ -319,8 +330,14 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 		"disk space in bytes under node.data-dir for command output the server has not collected yet (env BBRAFT_NODE_OUTPUT_JOURNAL_MAX)")
 	fs.Uint64Var(&o.outputJournalMaxPerSandbox, "node.output-journal-max-per-sandbox", 0,
 		"one sandbox's share of node.output-journal-max in bytes; 0 means a quarter (env BBRAFT_NODE_OUTPUT_JOURNAL_MAX_PER_SANDBOX)")
+	fs.Uint64Var(&o.consoleLogMax, "node.console-log-max", node.DefaultConsoleLogMax,
+		"disk space in bytes of each VM's serial console log; the oldest output goes first (env BBRAFT_NODE_CONSOLE_LOG_MAX)")
 	fs.Uint64Var(&o.memorySnapshotsMax, "node.memory-snapshots-max", 0,
 		"disk space in bytes under node.data-dir the memory snapshots of suspended sandboxes may hold in all; 0 turns memory snapshots off (env BBRAFT_NODE_MEMORY_SNAPSHOTS_MAX)")
+	fs.UintVar(&o.inspectorsMax, "node.inspectors-max", node.DefaultInspectorsMax,
+		fmt.Sprintf("snapshot inspectors (one CPU and 512 MiB each) the node holds at once, 0..%d; 0 turns them off (env BBRAFT_NODE_INSPECTORS_MAX)", node.MaxInspectors))
+	fs.StringVar(&o.vsockKickFix, "node.vsock-kick-fix", node.VsockKickFixAuto,
+		"whether the host kernel has Linux commit bb52825eddec (vhost_vsock, first in Linux 7.4): auto reads it from the kernel release, present or absent says so; only reported, the ring fill covers a host without it (env BBRAFT_NODE_VSOCK_KICK_FIX)")
 	fs.IntVar(&o.lazyFetchParallel, "node.lazy-fetch-parallel", node.DefaultLazyFetchParallel,
 		"background chunk fetches one lazy restore runs at once, 1..64 (env BBRAFT_NODE_LAZY_FETCH_PARALLEL)")
 	fs.DurationVar(&o.lazyFetchTimeout, "node.lazy-fetch-timeout", node.DefaultLazyFetchTimeout,
@@ -417,11 +434,23 @@ func parseFlags(args []string, out io.Writer, lookupEnv func(string) (string, bo
 	if o.memorySnapshotsMax > math.MaxInt64 {
 		return nil, fmt.Errorf("node.memory-snapshots-max %d exceeds %d", o.memorySnapshotsMax, uint64(math.MaxInt64))
 	}
+	if o.inspectorsMax > node.MaxInspectors {
+		return nil, fmt.Errorf("node.inspectors-max %d is outside 0..%d", o.inspectorsMax, node.MaxInspectors)
+	}
+	if o.vsockKickFix == "" {
+		return nil, errors.New("node.vsock-kick-fix is empty: want auto, present or absent")
+	}
+	if err := node.ValidateVsockKickFix(o.vsockKickFix); err != nil {
+		return nil, fmt.Errorf("node.vsock-kick-fix: %w", err)
+	}
 	if o.outputJournalMax == 0 {
 		return nil, errors.New("node.output-journal-max must be positive")
 	}
 	if err := node.ValidateOutputJournal(o.outputJournalMax, o.outputJournalMaxPerSandbox); err != nil {
 		return nil, fmt.Errorf("node.output-journal-max, node.output-journal-max-per-sandbox: %w", err)
+	}
+	if err := node.ValidateConsoleLogMax(o.consoleLogMax); err != nil {
+		return nil, fmt.Errorf("node.console-log-max: %w", err)
 	}
 	if err := checkLazyFlags(&o); err != nil {
 		return nil, err

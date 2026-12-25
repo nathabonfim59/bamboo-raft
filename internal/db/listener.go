@@ -47,6 +47,9 @@ func closeConn(conn *pgx.Conn) {
 // releases its connection. The listener owns the connection so no pool slot
 // is blocked. pollEvery bounds how long a lost wake-up can delay a worker
 // (it is not the claim interval: workers claim whenever they are free).
+//
+// A connection that cannot be opened is a [StartError], so a role that cannot
+// start says why without naming the database or its address.
 func (s *Store) ListenJobs(ctx context.Context, pollEvery time.Duration) (*JobListener, error) {
 	if pollEvery <= 0 {
 		pollEvery = 10 * time.Second
@@ -61,7 +64,7 @@ func (s *Store) ListenJobs(ctx context.Context, pollEvery time.Duration) (*JobLi
 	conn, err := pgx.ConnectConfig(l.ctx, &l.cfg)
 	if err != nil {
 		l.cancel()
-		return nil, fmtError("listen jobs connect", err)
+		return nil, connectError(err)
 	}
 	if _, err := conn.Exec(l.ctx, "LISTEN "+JobsChannel); err != nil {
 		closeConn(conn)

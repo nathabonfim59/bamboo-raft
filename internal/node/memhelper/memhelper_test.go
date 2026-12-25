@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	mrand "math/rand/v2"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -64,15 +66,35 @@ func TestRunIfSelectedNotSelected(t *testing.T) {
 func TestSpecRedacts(t *testing.T) {
 	sealed := bytes.Repeat([]byte{0xAB}, memkey.SealedSize)
 	spec := Spec{Mode: ModeSave, SandboxID: "bx_1", MemoryID: "m1", KeyID: "k", SealedKey: sealed, Workers: 2}
+	// No time in the records: its digits can look like a part of the key.
+	opts := &slog.HandlerOptions{ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+		if len(groups) == 0 && a.Key == slog.TimeKey {
+			return slog.Attr{}
+		}
+		return a
+	}}
 	var logBuf bytes.Buffer
-	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("x", "spec", spec)
-	slog.New(slog.NewTextHandler(&logBuf, nil)).Info("x", "spec", spec)
+	slog.New(slog.NewJSONHandler(&logBuf, opts)).Info("x", "spec", spec)
+	slog.New(slog.NewTextHandler(&logBuf, opts)).Info("x", "spec", spec)
 	outs := []string{
 		fmt.Sprint(spec), fmt.Sprintf("%v", spec), fmt.Sprintf("%+v", spec), fmt.Sprintf("%#v", spec),
 		fmt.Sprintf("%v", &spec), fmt.Sprintf("%+v", []Spec{spec}), logBuf.String(),
 	}
+	// The start of the key in every form a []byte is likely to be printed in,
+	// each long enough not to occur by chance.
+	head := sealed[:4]
+	leaks := []string{
+		strings.Trim(fmt.Sprint(head), "[]"),
+		hex.EncodeToString(head), strings.ToUpper(hex.EncodeToString(head)),
+		fmt.Sprintf("% x", head), fmt.Sprintf("% X", head),
+		strings.TrimSuffix(strings.TrimPrefix(fmt.Sprintf("%#v", head), "[]byte{"), "}"),
+		string(head), strings.Trim(strconv.Quote(string(head)), `"`), // the text handler quotes a []byte
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.RawURLEncoding} {
+		leaks = append(leaks, enc.EncodeToString(sealed), enc.EncodeToString(sealed[:6]))
+	}
 	for _, s := range outs {
-		for _, leak := range []string{"ab ab", "abab", "AB AB", "ABAB", "171", "q6ur"} {
+		for _, leak := range leaks {
 			if strings.Contains(s, leak) {
 				t.Errorf("formatted Spec leaks the sealed key (%q): %s", leak, s)
 			}

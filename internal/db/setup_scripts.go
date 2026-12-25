@@ -374,7 +374,11 @@ func (s *Store) SetupScriptText(ctx context.Context, owner uuid.UUID, sandboxID 
 		}
 		return string(plain), nil
 	}
-	_, cfg, err := s.EnvironmentVersionConfig(ctx, owner, script.VersionID)
+	version, err := sandboxVersion(ctx, s.pool, owner, sandboxID, script.VersionID)
+	if err != nil {
+		return "", err
+	}
+	_, cfg, err := s.EnvironmentVersionConfig(ctx, version.OwnerID, version.ID)
 	if err != nil {
 		return "", err
 	}
@@ -507,23 +511,16 @@ func loseScriptRecordsTx(ctx context.Context, tx pgx.Tx, sandboxID string, comma
 // call with them. perCall says that they go with every call (a guest agent too
 // old for ApplyEnvironment). They never leave the caller.
 func (s *Store) SetupScriptEnv(ctx context.Context, owner uuid.UUID, sandboxID string) (env map[string]string, perCall bool, _ error) {
-	var (
-		delivery EnvDelivery
-		version  *uuid.UUID
-		sealed   []byte
-	)
-	err := s.pool.QueryRow(ctx, `
-		SELECT env_delivery, environment_version_id, env_sealed FROM sandboxes
-		WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL`, sandboxID, owner).Scan(&delivery, &version, &sealed)
+	sbx, delivery, sealed, err := envSandbox(ctx, s.pool, owner, sandboxID)
 	if err != nil {
-		return nil, false, errNoRows("read setup env", err)
+		return nil, false, err
 	}
 	if delivery == EnvDeliveryVM {
 		env, err := s.DecryptSandboxEnvForNode(ctx, owner, sandboxID)
 		return env, false, err
 	}
 	var plan EnvironmentPlan
-	if err := s.fillPlan(ctx, &plan, Sandbox{ID: sandboxID, OwnerID: owner, EnvironmentVersionID: version}, sealed); err != nil {
+	if err := s.fillPlan(ctx, &plan, sbx, sealed); err != nil {
 		return nil, false, err
 	}
 	return plan.Env, delivery == EnvDeliveryCall, nil

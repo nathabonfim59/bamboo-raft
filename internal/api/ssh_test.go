@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -125,6 +126,10 @@ func (s *sshTestStore) Sandbox(_ context.Context, owner uuid.UUID, id string) (d
 		return db.Sandbox{}, db.ErrNotFound
 	}
 	return s.row, nil
+}
+
+func (s *sshTestStore) BeginSSHKey(_ context.Context, add db.SSHKeyAdd) (db.SSHKeyClaim, error) {
+	return db.SSHKeyClaim{SSHKeyAdd: add}, nil
 }
 
 func (s *sshTestStore) SetSandboxSSHAccess(_ context.Context, p db.SetSSHAccessParams) (db.Sandbox, error) {
@@ -438,6 +443,18 @@ func TestSSHKeyHandlerSuccess(t *testing.T) {
 	if len(params) != 1 {
 		t.Fatalf("set params = %d, want 1", len(params))
 	}
+	public, _, _, _, err := ssh.ParseAuthorizedKey([]byte(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKey := db.SSHKeyAdd{
+		Owner: uuid.MustParse(sshTestOwnerID), SandboxID: sshTestSandboxID,
+		Person: uuid.MustParse(sshTestOwnerID), Fingerprint: ssh.FingerprintSHA256(public),
+	}
+	if claim := params[0].Key; claim == nil || claim.SSHKeyAdd != wantKey {
+		t.Errorf("claim of the key = %+v, want %+v", claim, wantKey)
+	}
+	params[0].Key = nil
 	wantParams := db.SetSSHAccessParams{
 		Owner:      uuid.MustParse(sshTestOwnerID),
 		SandboxID:  sshTestSandboxID,

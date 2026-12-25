@@ -144,6 +144,10 @@ func (n *Node) Info(context.Context, *nodev1.InfoRequest) (*nodev1.InfoResponse,
 	if !n.DisablePhase7 {
 		out.Inspector, out.FileSearch, out.Logins = true, true, true
 		out.InspectorsMax = n.InspectorsMax
+		out.SshIngress = !n.DisableSSHIngress
+		// The fake has no host: a fixed kernel name, the fix present, no fills.
+		out.HostKernel = "nodefake"
+		out.VsockKickFix = nodev1.VsockKickFix_VSOCK_KICK_FIX_PRESENT
 	}
 	if !n.DisablePhase5 {
 		out.MemoryKeyPublic, out.MemoryKeyId = slices.Clone(n.keyPublic), n.keyID
@@ -252,8 +256,8 @@ func (n *Node) CreateVM(ctx context.Context, req *nodev1.CreateVMRequest) (*node
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		delete(n.boots, req.SandboxId)
-		if n.vms[req.SandboxId] != vm {
-			return // deleted meanwhile; DeleteVM removes the files
+		if bt.deleted || n.vms[req.SandboxId] != vm {
+			return // DeleteVM removes the VM and its files; a waiter gets ABORTED
 		}
 		if err != nil {
 			vm.State = nodev1.VMState_VM_STATE_FAILED
@@ -323,6 +327,9 @@ func (n *Node) roomLocked(except string, res *nodev1.Resources) bool {
 type booting struct {
 	cancel context.CancelFunc
 	done   chan struct{}
+	// deleted says that DeleteVM cancelled the boot, which then never marks
+	// the VM READY or FAILED. Guarded by Node.mu.
+	deleted bool
 }
 
 func (n *Node) boot(ctx context.Context, req *nodev1.CreateVMRequest, manifest *snapformat.Manifest) error {
@@ -410,6 +417,9 @@ func (n *Node) DeleteVM(_ context.Context, req *nodev1.DeleteVMRequest) (*nodev1
 		}
 	}()
 	bt := n.boots[req.GetSandboxId()]
+	if bt != nil {
+		bt.deleted = true
+	}
 	n.eraseMemoryLocked(req.GetSandboxId()) // suspended commands end LOST first
 	n.endCommandsLocked(req.GetSandboxId(), nodev1.CommandStatus_COMMAND_STATUS_STOPPED, false)
 	n.mu.Unlock()
@@ -426,6 +436,7 @@ func (n *Node) DeleteVM(_ context.Context, req *nodev1.DeleteVMRequest) (*nodev1
 	delete(n.vmCalls, req.GetSandboxId())
 	delete(n.environs, req.GetSandboxId())
 	delete(n.held, req.GetSandboxId())
+	delete(n.sshClosed, req.GetSandboxId())
 	delete(n.readOnly, req.GetSandboxId())
 	n.forgetPhase5Locked(req.GetSandboxId())
 	n.mu.Unlock()

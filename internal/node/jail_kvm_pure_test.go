@@ -1088,7 +1088,7 @@ func TestJailKVMRenderedUnits(t *testing.T) {
 	if err := json.Unmarshal(raw, &m, json.RejectUnknownMembers(true)); err != nil {
 		t.Fatal(err)
 	}
-	if got := slices.Sorted(maps.Keys(m.Attempts)); !slices.Equal(got, []string{"direct", "lazy", "link", "restart", "snapshot", "startup"}) {
+	if got := slices.Sorted(maps.Keys(m.Attempts)); !slices.Equal(got, []string{"direct", "inspector", "lazy", "link", "restart", "snapshot", "startup"}) {
 		t.Fatalf("attempts %q", got)
 	}
 	seen := map[string]bool{}

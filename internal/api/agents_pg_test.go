@@ -282,6 +282,34 @@ func TestAgentAPIPromptAndReads(t *testing.T) {
 
 // TestAgentAPICopiedSandboxConversation: a sandbox made from another one's
 // disk accepts a conversation id it has no row for until its first hello.
+// TestAgentAPIPromptUsesThePersonsDefaults: in a sandbox of an org a prompt
+// without a provider takes the defaults of the person who sends it, not those of
+// the wallet the access step makes the request's owner.
+func TestAgentAPIPromptUsesThePersonsDefaults(t *testing.T) {
+	h := agentAPISetup(t, AgentOptions{})
+	person := corePGAccount(t, h.store)
+	for _, s := range []db.AgentSettings{
+		{Owner: person, DefaultProvider: agentwire.ProviderCodex, DefaultModel: "person-model"},
+		{Owner: h.owner, DefaultProvider: agentwire.ProviderClaude, DefaultModel: "wallet-model"},
+	} {
+		if err := h.store.PutAgentSettings(t.Context(), s); err != nil {
+			t.Fatalf("put agent settings: %v", err)
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, h.path(PathSandboxPrompt), strings.NewReader(`{"prompt":"work"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req = req.WithContext(auth.WithIdentity(req.Context(), auth.Identity{Owner: person.String(), KeyID: "key-1"}))
+	rec := httptest.NewRecorder()
+	h.mux.ServeHTTP(rec, withEffectiveOwner(req, person, h.owner, nil))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("prompt = %d %s", rec.Code, rec.Body.String())
+	}
+	got := corePGReadResponse[PromptResponse](t, rec.Body.Bytes())
+	if got.Provider != string(agentwire.ProviderCodex) || got.Model == nil || *got.Model != "person-model" {
+		t.Fatalf("prompt runs %s with model %v, want the person's codex and person-model", got.Provider, got.Model)
+	}
+}
+
 func TestAgentAPICopiedSandboxConversation(t *testing.T) {
 	h := agentAPISetup(t, AgentOptions{})
 	if _, err := h.store.Pool().Exec(t.Context(), `UPDATE sandboxes SET from_manifest_key = 'manifests/copy-fixture' WHERE id = $1`, h.sandbox); err != nil {

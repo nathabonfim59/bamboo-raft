@@ -145,7 +145,7 @@ type savedSnapshotHandlers struct {
 // save serves POST /api/v1/saved-snapshots. The body is strict
 // {sandboxId,name}; the name and source checks produce the finite matrix:
 // invalid_json, invalid_name, unauthorized, not_found, sandbox_not_ready,
-// snapshot_data_expired, save_in_progress and http_500.
+// snapshot_data_expired, name_taken, save_in_progress and http_500.
 func (h *savedSnapshotHandlers) save(w http.ResponseWriter, r *http.Request) {
 	owner, apiErr := coreOwner(r)
 	if apiErr != nil {
@@ -169,8 +169,14 @@ func (h *savedSnapshotHandlers) save(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
+	createdBy, apiErr := corePerson(r)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
 	row, err := h.store.AcceptSnapshotSave(r.Context(), db.AcceptSnapshotSaveParams{
 		Owner:            owner,
+		CreatedBy:        createdBy,
 		SandboxID:        request.SandboxID,
 		Name:             request.Name,
 		GenerationBacked: h.generationBacked,
@@ -230,7 +236,7 @@ func (h *savedSnapshotHandlers) list(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	values, apiErr := coreParseQuery(r)
+	values, apiErr := listQuery(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
@@ -246,7 +252,12 @@ func (h *savedSnapshotHandlers) list(w http.ResponseWriter, r *http.Request) {
 		h.writeList(w, nil)
 		return
 	}
-	dbQuery := db.SnapshotListQuery{Owner: owner}
+	scope, apiErr := listScope(r, true)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	dbQuery := db.SnapshotListQuery{Owner: owner, Scope: scope}
 	if query.Name != nil {
 		dbQuery.Name = *query.Name
 	}
@@ -292,8 +303,13 @@ func (h *savedSnapshotHandlers) delete(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, coreNotFound())
 		return
 	}
+	createdBy, apiErr := corePerson(r)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
 	if _, err := h.store.AcceptSnapshotDelete(r.Context(), db.AcceptSnapshotDeleteParams{
-		Owner: owner, Name: name,
+		Owner: owner, Name: name, CreatedBy: createdBy,
 	}); err != nil {
 		if apiErr := h.deleteFailure(r.Context(), err); apiErr != nil {
 			apierr.WriteError(w, r, apiErr)
@@ -321,6 +337,9 @@ func (h *savedSnapshotHandlers) saveFailure(ctx context.Context, err error) *api
 		return coreInvalidName("name must be 1-63 lowercase letters, digits or dashes and start with a letter or digit")
 	case errors.Is(err, db.ErrNotFound):
 		return coreNotFound()
+	case errors.Is(err, db.ErrNameTaken):
+		return apierr.New(http.StatusConflict, apierr.CodeNameTaken,
+			"another member of the organization has a saved snapshot with this name")
 	case errors.Is(err, db.ErrSnapshotSaveInProgress):
 		return apierr.New(http.StatusConflict, apierr.CodeSaveInProgress,
 			"a save under this name is already running")

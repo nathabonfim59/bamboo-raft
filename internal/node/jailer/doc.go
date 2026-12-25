@@ -6,10 +6,16 @@
 // TAP and vhost-net are always fds 3 and 4; kernel, initrd, vhost-vsock and
 // the disks follow in the caller's order, and every descriptor must be one
 // of those. The argv must match the supported forms on validateArgs: fixed
-// control paths (GuestQMPPath, GuestSerialPath), /proc/self/fd/N for every
+// control paths (GuestQMPPath, GuestConsolePath), /proc/self/fd/N for every
 // host resource, and one explicit -blockdev per disk from the oldest backing
 // layer to the writable overlay, each overlay naming its predecessor as
 // backing. QEMU therefore never resolves a stored backing name.
+//
+// Two launches have an argv this package fixes itself, because their caller
+// chooses almost nothing: the CPU admission probe (StartProbe) and a snapshot
+// inspector (StartInspector), a small VM with two read-only disks, no network
+// and a limit on the size of any file it writes. Neither has an overlay, so
+// their records name no target.
 //
 // The runtime is staged, never mounted: the QEMU binary at its declared host
 // path, its PT_INTERP and DT_NEEDED closure (found by parsing ELF, never by

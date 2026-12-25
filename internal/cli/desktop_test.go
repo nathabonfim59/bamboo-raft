@@ -209,6 +209,11 @@ func TestDesktopAPIErrors(t *testing.T) {
 			if strings.Contains(stderr, "\n") || !strings.Contains(stderr, code) {
 				t.Fatalf("stderr = %q", stderr)
 			}
+			// Only a server without an edge domain is helped by the SSH way.
+			hint := "bbraft desktop " + cliTestSandboxID + " --forward"
+			if got, want := strings.Contains(stderr, hint), code == "hosting_disabled"; got != want {
+				t.Errorf("stderr names --forward = %v, want %v: %q", got, want, stderr)
+			}
 		})
 	}
 }
@@ -219,6 +224,13 @@ func TestDesktopUsageErrorsMakeNoRequest(t *testing.T) {
 		{"desktop", cliTestSandboxID, "extra"},
 		{"desktop", cliTestSandboxID, "--wait", "0"},
 		{"desktop", cliTestSandboxID, "--wait", "-5s"},
+		{"desktop", cliTestSandboxID, "--local", "7000"},
+		{"desktop", cliTestSandboxID, "--forward", "--public"},
+		{"desktop", cliTestSandboxID, "--forward", "--local", "0"},
+		{"desktop", cliTestSandboxID, "--forward", "--local", "65536"},
+		{"desktop", "not-an-id", "--forward"},
+		{"browser", cliTestSandboxID, "--local", "7000"},
+		{"browser", cliTestSandboxID, "--forward", "--public"},
 	} {
 		var hits atomic.Int64
 		env := cliTestNew(t, func(http.ResponseWriter, *http.Request) { hits.Add(1) }, nil)

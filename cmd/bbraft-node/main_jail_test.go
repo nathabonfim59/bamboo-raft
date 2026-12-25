@@ -198,6 +198,33 @@ func TestRunJailedStartupOrderAndWiring(t *testing.T) {
 	}
 }
 
+// TestRunInspectorWiring: a tap-mode node passes -node.inspectors-max and the
+// jailer's own reclaimer to the manager.
+func TestRunInspectorWiring(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		args []string
+		want uint32
+	}{{"default", nil, node.DefaultInspectorsMax}, {"set", []string{"-node.inspectors-max=7"}, 7}, {"off", []string{"-node.inspectors-max=0"}, 0}} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newJailFixture(t)
+			f.args = append(f.args, tt.args...)
+			reclaimer := &node.JailReclaimer{}
+			f.d.newReclaimer = func(context.Context, string, string) (*node.JailReclaimer, error) { return reclaimer, nil }
+			if err := f.run(t); err != nil {
+				t.Fatal(err)
+			}
+			nc := f.s.nodeCfg
+			if nc.InspectorsMax != tt.want {
+				t.Errorf("InspectorsMax = %d, want %d", nc.InspectorsMax, tt.want)
+			}
+			if nc.JailScratch != reclaimer {
+				t.Error("JailScratch is not the jailer's reclaimer")
+			}
+		})
+	}
+}
+
 func validAttemptText(s string) bool { return len(s) == 36 && strings.Count(s, "-") == 4 }
 
 func TestRunJailedFailuresStopBeforeLaterSteps(t *testing.T) {

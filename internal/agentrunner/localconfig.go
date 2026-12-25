@@ -96,6 +96,8 @@ func localSpecOf(p agentwire.Provider) localSpec {
 			keyVars:    providerKeyVars(),
 		}
 	case agentwire.ProviderOpenCode:
+		// auth.json is the file of OpenCode 1.x. OpenCode 2.x keeps its logins
+		// in a database that only [OpenCode.SignedIn] can look into.
 		return localSpec{
 			loginFiles: []string{".local/share/opencode/auth.json"},
 			configs:    []localConfigFile{{".config/opencode/opencode.json", openCodeFacts}},
@@ -384,9 +386,28 @@ func (d *localDetector) facts(root *os.Root, c localConfigFile) cfgFacts {
 	return f
 }
 
+// loginProber is implemented by a harness whose sign-in is not a file the
+// detector can see: it keeps its logins in a database, and only the harness's
+// own program can tell whether one is stored (OpenCode 2.x: see
+// [OpenCode.SignedIn]). The hello, the recheck and the start-of-run look all
+// ask it through [Runner.probedLogin], so they agree.
+type loginProber interface {
+	// SignedIn reports whether the harness holds a stored login for the
+	// environment env. It reads no value, and an answer it cannot get is false.
+	SignedIn(ctx context.Context, env []string) bool
+}
+
+// probedLogin is the answer of harness p's [loginProber]; a harness with none
+// has no login the detector cannot see, so false.
+func (r *Runner) probedLogin(ctx context.Context, p agentwire.Provider, env []string) bool {
+	pr, ok := r.harnesses[p].(loginProber)
+	return ok && pr.SignedIn(ctx, env)
+}
+
 // localLogins is, for each harness the agent server has an adapter for, the
-// detector's answer for env; a harness the sandbox disables is false.
-func (r *Runner) localLogins(env []string) map[agentwire.Provider]bool {
+// detector's answer for env, and the harness's own when the detector says no
+// ([loginProber]); a harness the sandbox disables is false.
+func (r *Runner) localLogins(ctx context.Context, env []string) map[agentwire.Provider]bool {
 	e := newCfgEnv(env)
 	deny := r.denied(env)
 	out := make(map[agentwire.Provider]bool, len(r.harnesses))
@@ -394,7 +415,7 @@ func (r *Runner) localLogins(env []string) map[agentwire.Provider]bool {
 		if r.harnesses[p] == nil {
 			continue
 		}
-		out[p] = !deny[p] && r.local.configured(p, e)
+		out[p] = !deny[p] && (r.local.configured(p, e) || r.probedLogin(ctx, p, env))
 	}
 	return out
 }
@@ -403,13 +424,14 @@ func (r *Runner) localLogins(env []string) map[agentwire.Provider]bool {
 // env, looked at now: a sign-in or a config the detector finds, or a key
 // variable of env (delivered from the profile or the sandbox's own) that the
 // control plane counts too ([credprofiles.Configured] with no profile key: the
-// delivered ones are in env under the same names). It reads no value.
-func (r *Runner) configuredNow(p agentwire.Provider, env []string) bool {
+// delivered ones are in env under the same names), or a login only the
+// harness's own program can see ([loginProber]). It reads no value.
+func (r *Runner) configuredNow(ctx context.Context, p agentwire.Provider, env []string) bool {
 	if r.skipConfigCheck {
 		return true
 	}
 	e := newCfgEnv(env)
-	return r.local.configured(p, e) || credprofiles.Configured(p, nil, e.has)
+	return r.local.configured(p, e) || credprofiles.Configured(p, nil, e.has) || r.probedLogin(ctx, p, env)
 }
 
 // setLocalSeen records the answer the last hello was built with.
@@ -423,8 +445,8 @@ func (r *Runner) setLocalSeen(m map[agentwire.Provider]bool) {
 // answer for any harness is not the one the last hello was built with, it
 // asks for a new hello. It reads no value and logs only the harness and its
 // answer.
-func (r *Runner) recheckLocal(env []string) {
-	now := r.localLogins(env)
+func (r *Runner) recheckLocal(ctx context.Context, env []string) {
+	now := r.localLogins(ctx, env)
 	r.localMu.Lock()
 	prev := r.localSeen
 	changed := prev != nil && !maps.Equal(prev, now)
@@ -469,6 +491,6 @@ func (r *Runner) watchLocal(ctx context.Context) {
 		if err != nil {
 			continue // the hello says nothing is detected then; keep the last answer
 		}
-		r.recheckLocal(env)
+		r.recheckLocal(ctx, env)
 	}
 }

@@ -1,6 +1,6 @@
 // Package authz is the authorization route registry of the api role: one
 // table says, for every route the server registers, which API-key action a
-// request needs and which sandbox access level it will need.
+// request needs and which sandbox access level it needs.
 //
 // The table is keyed by the exact [http.ServeMux] pattern as registered (for
 // example "GET /api/v1/sandboxes/{sandboxId}"). Routes are registered through
@@ -11,7 +11,10 @@
 // refused the same way (deny by default), except for a principal holding
 // [All].
 //
-// Levels are recorded but not enforced yet: today only actions are.
+// [Enforce] checks actions. [Recorder.Wrap] lets the api role put its wallet
+// and sandbox access step around the handlers selected by those levels, without
+// copying a route list into the handlers; [Recorder.Unwrapped] names the routes
+// that escaped it, so the server can refuse to start.
 package authz
 
 import (
@@ -69,9 +72,8 @@ func Actions() []Action {
 	}
 }
 
-// Level is the access a route will need: to the account, or to the one
-// sandbox it names (view, use or owner). It is recorded now and enforced
-// once sandboxes can be shared.
+// Level is the access a route needs: to the account, or to the one sandbox it
+// names (view, use or owner). The wrapper of [Recorder.Wrap] enforces it.
 type Level string
 
 // The levels.
@@ -95,18 +97,52 @@ const (
 	// GuestOnly routes are reached only through guest calls, which keep
 	// their own allowlist; no bearer mount reaches them.
 	GuestOnly Level = "guest-only"
+	// InstallAdmin routes administer the install itself. Only a key of an
+	// install admin that is not limited to sandboxes or environments reaches
+	// them; an org key never does.
+	InstallAdmin Level = "install-admin"
 )
 
 // Levels returns every level.
 func Levels() []Level {
-	return []Level{Public, Account, SandboxView, SandboxUse, SandboxOwner, GuestOnly}
+	return []Level{Public, Account, SandboxView, SandboxUse, SandboxOwner, GuestOnly, InstallAdmin}
 }
+
+// SandboxIDSource says where a sandbox-level route names its sandbox. The zero
+// value is the ordinary {sandboxId} path member.
+type SandboxIDSource string
+
+// The sandbox id sources the api access step resolves.
+const (
+	// SandboxIDPath is the {sandboxId} path member.
+	SandboxIDPath SandboxIDSource = ""
+	// SandboxIDBody is the sandboxId member of a JSON request body.
+	SandboxIDBody SandboxIDSource = "body"
+	// SandboxIDSnapshot is a {snapshotId} path member whose generation belongs
+	// to the sandbox.
+	SandboxIDSnapshot SandboxIDSource = "snapshot"
+)
 
 // Rule is what one route needs. A [Public] rule has no action; every other
 // rule has exactly one action of the catalog.
 type Rule struct {
 	Action Action
 	Level  Level
+	// SandboxID locates the sandbox for a sandbox-level rule. It must be
+	// [SandboxIDPath] on every other level.
+	SandboxID SandboxIDSource
+	// OrgKey opens an [Account] route to an org key (a key bound to one org).
+	// It is off by default: an org key is refused on every Account route
+	// (403 api_key_org_forbidden) unless the rule opts in, so no route can act
+	// on the person's own wallet or settings with a key meant for an org.
+	//
+	// A route opts in only in the change that makes it use the org's wallet
+	// (the wallet resolution of internal/api) or that only reads what an org
+	// key may know (the person's identity, the limits of its wallet, the
+	// address it calls from, its own org). [Check] refuses the field on any
+	// other level: a sandbox route is reached by its sandbox's tenant, not by
+	// the account.
+	OrgKey bool
 }
 
 // Table maps an exact ServeMux pattern, as registered, to its rule.
@@ -119,28 +155,47 @@ type Mux interface {
 	HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request))
 }
 
+// Wrapper wraps the handler of one registered route. Pattern and rule are the
+// route table entry, so a wrapper can apply a level without another route list.
+type Wrapper func(pattern string, rule Rule, next http.Handler) http.Handler
+
 // Recorder registers routes on a ServeMux and keeps their patterns for
 // [Check]. It is used only while the server is built, from one goroutine.
 type Recorder struct {
 	mux      *http.ServeMux
 	patterns []string
+	table    Table
+	wrapper  Wrapper
+	// wrapped are the patterns whose handler went through wrapper.
+	wrapped map[string]bool
 }
 
 // NewRecorder returns a Recorder that registers on mux.
 func NewRecorder(mux *http.ServeMux) *Recorder {
-	return &Recorder{mux: mux}
+	return &Recorder{mux: mux, wrapped: map[string]bool{}}
+}
+
+// Wrap makes subsequently registered handlers pass through wrapper with their
+// route rule. Call it before registering routes; Mount stays unwrapped, as the
+// routes behind it are wrapped where they are registered. Path matching still
+// belongs to the ServeMux, so the wrapper sees the request's PathValue members.
+func (r *Recorder) Wrap(table Table, wrapper Wrapper) {
+	r.table, r.wrapper = table, wrapper
 }
 
 // Handle registers handler for pattern and records the pattern.
 func (r *Recorder) Handle(pattern string, handler http.Handler) {
+	if r.wrapper != nil {
+		handler = r.wrapper(pattern, r.table[pattern], handler)
+		r.wrapped[pattern] = true
+	}
 	r.mux.Handle(pattern, handler)
 	r.patterns = append(r.patterns, pattern)
 }
 
 // HandleFunc registers handler for pattern and records the pattern.
 func (r *Recorder) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
-	r.mux.HandleFunc(pattern, handler)
-	r.patterns = append(r.patterns, pattern)
+	r.Handle(pattern, http.HandlerFunc(handler))
 }
 
 // Mount registers handler for pattern without recording it. It is only for
@@ -154,6 +209,13 @@ func (r *Recorder) Mount(pattern string, handler http.Handler) {
 // Patterns returns the recorded patterns, in registration order.
 func (r *Recorder) Patterns() []string {
 	return slices.Clone(r.patterns)
+}
+
+// Unwrapped returns the recorded patterns whose handler never went through the
+// wrapper of [Recorder.Wrap], in registration order. It compares the two
+// records, so a way to register that skips the wrapper shows up here.
+func (r *Recorder) Unwrapped() []string {
+	return slices.DeleteFunc(r.Patterns(), func(pattern string) bool { return r.wrapped[pattern] })
 }
 
 // MismatchError is the error of [Check]. It holds only route patterns and
@@ -199,10 +261,21 @@ func Check(table Table, patterns []string) error {
 }
 
 // validate reports a rule whose level or action is outside the catalog, a
-// public rule with an action, or a non-public rule without one.
+// public rule with an action, a non-public rule without one, or an org-key
+// opt-in on a level other than [Account].
 func (r Rule) validate() error {
 	if !slices.Contains(Levels(), r.Level) {
 		return fmt.Errorf("unknown level %q", r.Level)
+	}
+	sandboxLevel := r.Level == SandboxView || r.Level == SandboxUse || r.Level == SandboxOwner
+	if sandboxLevel && r.SandboxID != SandboxIDPath && r.SandboxID != SandboxIDBody && r.SandboxID != SandboxIDSnapshot {
+		return fmt.Errorf("unknown sandbox id source %q", r.SandboxID)
+	}
+	if !sandboxLevel && r.SandboxID != SandboxIDPath {
+		return errors.New("only a sandbox-level route has a sandbox id source")
+	}
+	if r.OrgKey && r.Level != Account {
+		return fmt.Errorf("only an account-level route opts in to org keys, not level %q", r.Level)
 	}
 	if r.Level == Public {
 		if r.Action != "" {
@@ -224,8 +297,9 @@ func (r Rule) validate() error {
 // route passes, so that mux answers its 404 or 405.
 //
 // A principal bound to an org (a non-empty OrgID) that holds the action is
-// still refused, with 403 api_key_org_forbidden, on a route that administers
-// the account itself (see orgKeyRefused).
+// still refused, with 403 api_key_org_forbidden, on an account-level route
+// whose rule does not opt in to org keys, and on every [InstallAdmin] route (see
+// orgKeyRefused).
 //
 // The refusal is 403 api_key_action_forbidden in the v1 error envelope. A
 // request without an identity is 401: Enforce belongs inside the bearer
@@ -255,20 +329,20 @@ func Enforce(mux *http.ServeMux, table Table, next http.Handler) http.Handler {
 	})
 }
 
-// orgKeyRefused reports whether an org key may not use a route with rule: the
-// routes that administer the account itself (an account-level rule whose
-// action is account.admin: webhooks, telemetry, data retention, git
-// credentials, repositories and the keys). The routes that only read the
-// account (account.read) stay open, as org discovery needs them. The set is
-// derived from the table, so a new account.admin route is covered without a
-// second list.
+// orgKeyRefused reports whether an org key may not use a route with rule: every
+// account-level route that does not opt in with [Rule.OrgKey]. Deny by
+// default, so a new account route (webhooks, keys, AI credentials, settings
+// and the rest of the account's own) is closed to org keys until its package
+// makes it act for the org's wallet, and the set is derived from the table
+// without a second list. An [InstallAdmin] route is always refused: an org key
+// acts for an org, and administering the install is a person's.
 func orgKeyRefused(rule Rule) bool {
-	return rule.Level == Account && rule.Action == AccountAdmin
+	return rule.Level == Account && !rule.OrgKey || rule.Level == InstallAdmin
 }
 
-// OrgForbiddenError is the 403 api_key_org_forbidden of an org key on a route
-// of the account itself. Handlers that the table cannot classify (the key
-// routes that only read) answer it too.
+// OrgForbiddenError is the 403 api_key_org_forbidden of an org key on an
+// account-level route that is not open to org keys. Handlers that the table
+// cannot classify answer it too.
 func OrgForbiddenError() *apierr.Error {
 	return apierr.New(http.StatusForbidden, apierr.CodeAPIKeyOrgForbidden,
 		"an organization API key cannot use the account's own settings or keys")

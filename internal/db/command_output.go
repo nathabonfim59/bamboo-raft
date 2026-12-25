@@ -607,6 +607,9 @@ type CommandHistoryParams struct {
 	Limit int
 	// After continues after the last row of the previous page.
 	After *HistoryCursor
+	// HidePrivate leaves out what ran while only the sandbox's creator could
+	// use it ([CommandRecord.Private]).
+	HidePrivate bool
 	// MaxBytes bounds the free text of the page (see [HistoryPageMaxBytes]);
 	// zero or negative means the default. Tests make it small.
 	MaxBytes int
@@ -707,8 +710,9 @@ func (s *Store) CommandHistory(ctx context.Context, owner uuid.UUID, p CommandHi
 			AND ($3::text[] IS NULL OR mode = ANY ($3))
 			AND ($4::text = '' OR command ILIKE $4)
 			AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6))
+			AND NOT ($8 AND private)
 		ORDER BY created_at DESC, id DESC
-		LIMIT $7`, owner, p.SandboxID, modes, pattern, afterAt, afterID, limit+1)
+		LIMIT $7`, owner, p.SandboxID, modes, pattern, afterAt, afterID, limit+1, p.HidePrivate)
 	if err != nil {
 		return nil, nil, fmtError("read command history", err)
 	}

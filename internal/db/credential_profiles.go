@@ -594,7 +594,7 @@ func (s *Store) DeleteCredentialProfile(ctx context.Context, owner uuid.UUID, re
 		if _, err := queueCredentialRedeliveryTx(ctx, tx, owner, p.ID); err != nil {
 			return err
 		}
-		if err := revokeProfileAIPlaceholdersTx(ctx, tx, owner, p.ID, nil); err != nil {
+		if err := revokeProfileAIPlaceholdersTx(ctx, tx, p.ID, nil); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `DELETE FROM credential_profiles WHERE id = $1`, p.ID); err != nil {
@@ -708,7 +708,7 @@ func (s *Store) DeleteCredentialKey(ctx context.Context, owner uuid.UUID, ref, c
 			return fmtError("delete credential accounts", err)
 		}
 		if tag.RowsAffected() > 0 {
-			if err := revokeProfileAIPlaceholdersTx(ctx, tx, owner, p.ID, []string{credential}); err != nil {
+			if err := revokeProfileAIPlaceholdersTx(ctx, tx, p.ID, []string{credential}); err != nil {
 				return err
 			}
 			if _, err := queueCredentialRedeliveryTx(ctx, tx, owner, p.ID); err != nil {
@@ -866,7 +866,7 @@ func (s *Store) DeleteCredentialAccount(ctx context.Context, owner uuid.UUID, re
 			return err
 		}
 		if left == 0 {
-			if err := revokeProfileAIPlaceholdersTx(ctx, tx, owner, p.ID, []string{credential}); err != nil {
+			if err := revokeProfileAIPlaceholdersTx(ctx, tx, p.ID, []string{credential}); err != nil {
 				return err
 			}
 		}
@@ -981,7 +981,7 @@ func (s *Store) DeleteCustomAPI(ctx context.Context, owner uuid.UUID, ref, name 
 		if tag.RowsAffected() == 0 {
 			return ErrNotFound
 		}
-		if err := revokeProfileAIPlaceholdersTx(ctx, tx, owner, p.ID, []string{credprofiles.CustomCredential(name)}); err != nil {
+		if err := revokeProfileAIPlaceholdersTx(ctx, tx, p.ID, []string{credprofiles.CustomCredential(name)}); err != nil {
 			return err
 		}
 		if _, err := queueCredentialRedeliveryTx(ctx, tx, owner, p.ID); err != nil {

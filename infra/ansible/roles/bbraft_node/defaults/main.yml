@@ -398,3 +398,29 @@ bbraft_node_allow_plain_swap: false
 # and not above the total.
 bbraft_node_output_journal_max: 4294967296
 bbraft_node_output_journal_max_per_sandbox: 0
+
+# --- Serial console logs (cmd/bbraft-node/config.go) -----------------------
+#
+# bbraft_node_console_log_max: the disk space in bytes of each VM's serial
+# console log (two files of half of it each; the oldest output goes first).
+# 65536 (64 KiB) to 1073741824 (1 GiB). The default is the binary's, 2 MiB.
+bbraft_node_console_log_max: 2097152
+
+# --- Phase 7 snapshot inspectors -------------------------------------------
+#
+# Inspector VMs (1 vCPU, 512 MiB, no network) open at once on this host, 0..64;
+# 0 turns inspection off. The binary's own default, rendered explicitly. An
+# image without inspector.cpio.zst (before v7) cannot be used to inspect.
+bbraft_node_inspectors_max: 4
+
+# --- Phase 7 host kernel -----------------------------------------------------
+#
+# Whether the host kernel's vhost_vsock has Linux commit bb52825eddec (first in
+# Linux 7.4). Without it a guest can fall silent after a pause; the node fills
+# the guest's vsock ring to wake it either way. `auto` reads the answer from
+# the kernel release (7.4 or newer: present; an older mainline kernel: absent;
+# a distribution kernel older than 7.4, which may carry the commit as a
+# backport: unknown). `present` and `absent` are your word, for a distribution
+# kernel you know. Only reported: the node's Info and the server's connect
+# line show it, and no call depends on it.
+bbraft_node_vsock_kick_fix: auto

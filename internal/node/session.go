@@ -147,11 +147,13 @@ func (v *vm) setStateLocked(state nodev1.VMState, cause error) {
 
 // detachGuestLocked ends v's ready session with cause, clears the guest
 // connection and client and returns the connection for the caller to close
-// outside the lock. v.mu must be held.
+// outside the lock. What a failed snapshot left open about that guest goes with
+// it. v.mu must be held.
 func (v *vm) detachGuestLocked(cause error) *grpc.ClientConn {
 	v.leaveReadyLocked(cause)
 	conn := v.conn
 	v.conn, v.client = nil, nil
+	v.unthawed = nil
 	return conn
 }
 

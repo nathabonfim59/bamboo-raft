@@ -15,6 +15,7 @@ package api
 
 import (
 	"crypto/ecdh"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
 	"math/big"
@@ -76,6 +77,14 @@ func canonicalSSHPublicKey(line string) (string, bool) {
 		return "", false
 	}
 	return strings.Join(fields, " "), true
+}
+
+// sshKeyFingerprint is the SHA256 fingerprint of a line that
+// canonicalSSHPublicKey returned, as ssh-keygen -l prints it.
+func sshKeyFingerprint(canonical string) string {
+	blob, _ := base64.StdEncoding.DecodeString(strings.Fields(canonical)[1]) // decoded once already
+	sum := sha256.Sum256(blob)
+	return "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])
 }
 
 // canonicalSSHHostKey is canonicalSSHPublicKey plus the structural check a

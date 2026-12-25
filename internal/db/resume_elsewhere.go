@@ -81,10 +81,14 @@ func (s *Store) AcceptSandboxResumeElsewhere(ctx context.Context, p ResumeElsewh
 		// The account's retention row first (see lockRetentionTx): the
 		// memory snapshot's decision reads it (resumeMemoryTx). It sets the
 		// lock timeout too.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 		account, err := s.lockQuotaTx(ctx, tx, p.Owner)
+		if err != nil {
+			return err
+		}
+		member, err := lockCreatorCapTx(ctx, tx, p.Owner, p.SandboxID)
 		if err != nil {
 			return err
 		}
@@ -171,6 +175,9 @@ func (s *Store) AcceptSandboxResumeElsewhere(ctx context.Context, p ResumeElsewh
 			return fmtError("resume elsewhere disk node", err)
 		}
 		if err := admitStartsTx(ctx, tx, account, startResume, out.Sandbox); err != nil {
+			return err
+		}
+		if err := member.admitTx(ctx, tx, out.Sandbox); err != nil {
 			return err
 		}
 		// A memory snapshot serves a StartVM of its own disk only, never a
@@ -309,7 +316,7 @@ func (s *Store) FinalizeSandboxResumeElsewhereFailure(ctx context.Context, jobID
 	var out Sandbox
 	err := s.runTx(ctx, "finalize sandbox resume elsewhere failure", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 

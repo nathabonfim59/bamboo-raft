@@ -49,7 +49,9 @@ var _ ForkStore = (*db.Store)(nil)
 // source has none) and the validated request; placement and the durable accept
 // belong to the admission implementation, exactly like a create.
 type ForkRequest struct {
-	Owner     uuid.UUID
+	Owner uuid.UUID
+	// CreatedBy is the person making the fork; the source stays in Owner's wallet.
+	CreatedBy uuid.UUID
 	SandboxID string
 	// SourceID names the sandbox being forked.
 	SourceID string
@@ -221,6 +223,13 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
+	input.environment.ID = requestEnvironment(r)
+	createdBy, apiErr := corePerson(r)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	input.idempotencyKey = walletIdempotencyKey(owner, createdBy, input.idempotencyKey)
 	if h.snapshots != nil {
 		input.requestSHA256 = forkSnapshotRequestHash(snapshotID, input.requestSHA256)
 	}
@@ -336,6 +345,7 @@ func (h *forkHandler) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 	result, err := h.admission.Fork(ctx, ForkRequest{
 		Owner:          owner,
+		CreatedBy:      createdBy,
 		SandboxID:      ids.Sandbox(),
 		SourceID:       sourceID,
 		Source:         source,

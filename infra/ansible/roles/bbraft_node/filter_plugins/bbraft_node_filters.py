@@ -153,7 +153,10 @@ def bbraft_node_path_valid(path):
     if any(ch in text for ch in ("\n", "\r", "\0")):
         raise ValueError(f"path {text!r} contains a line break or NUL")
     if ".." in text.split("/"):
-        raise ValueError(f"path {text!r} contains a '..' component")
+        raise ValueError(
+            f"path {text!r} contains a '..' component; write a path on the "
+            "controller as \"{{ (playbook_dir ~ '/../../bin/bbraft-node') | realpath }}\""
+        )
     if "//" in text:
         raise ValueError(f"path {text!r} contains repeated slashes")
     if posixpath.normpath(text) != text:

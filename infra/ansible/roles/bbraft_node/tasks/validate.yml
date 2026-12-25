@@ -645,6 +645,8 @@
     bbraft_node_memory_snapshots_max_int: "{{ bbraft_node_memory_snapshots_max | bbraft_node_uint }}"
     bbraft_node_output_journal_max_int: "{{ bbraft_node_output_journal_max | bbraft_node_uint }}"
     bbraft_node_output_journal_max_per_sandbox_int: "{{ bbraft_node_output_journal_max_per_sandbox | bbraft_node_uint }}"
+    bbraft_node_console_log_max_int: "{{ bbraft_node_console_log_max | bbraft_node_uint }}"
+    bbraft_node_inspectors_max_int: "{{ bbraft_node_inspectors_max | bbraft_node_uint }}"
     bbraft_node_server_tls_flag: "{{ 'true' if (bbraft_node_server_tls | bool) else 'false' }}"
     bbraft_node_server_tls_ca_enabled: >-
       {{ (bbraft_node_server_tls | bool) and (bbraft_node_server_tls_ca_file | length > 0) }}
@@ -753,6 +755,31 @@
       524288
     quiet: true
 
+# The same rule as node.ValidateConsoleLogMax.
+- name: The console log bound is within the node's rules
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_console_log_max_int >= 65536
+      - bbraft_node_console_log_max_int <= 1073741824
+    fail_msg: bbraft_node_console_log_max must be 65536..1073741824 bytes
+    quiet: true
+
+# Phase 7: node.MaxInspectors.
+- name: The inspector limit is within the node's bounds
+  ansible.builtin.assert:
+    that: bbraft_node_inspectors_max_int <= 64
+    fail_msg: "bbraft_node_inspectors_max must be 0 (off) to 64"
+    quiet: true
+
+# Phase 7: node.ValidateVsockKickFix.
+- name: The vsock kick fix setting is auto, present or absent
+  ansible.builtin.assert:
+    that:
+      - bbraft_node_vsock_kick_fix is string
+      - bbraft_node_vsock_kick_fix in ['auto', 'present', 'absent']
+    fail_msg: "bbraft_node_vsock_kick_fix must be auto, present or absent"
+    quiet: true
+
 - name: Select the object store mode
   ansible.builtin.set_fact:
     bbraft_node_s3_configured: >-
@@ -803,12 +830,11 @@
       - item.manifest.id is match('^[a-z0-9][a-z0-9._-]{0,63}$')
       - item.manifest.id == (item.src | basename)
       - item.manifest.artifacts is mapping
-      - (item.manifest.artifacts | length) == 4
-      - (item.manifest.artifacts.keys() | list | sort) == ['initrd', 'kernel', 'packages.json', 'root.qcow2']
+      - (item.manifest.artifacts.keys() | list | sort) in bbraft_node_image_artifact_sets
       - (item.manifest.artifacts.values() | rejectattr('sha256', 'defined') | list | length) == 0
       - (item.manifest.artifacts.values() | rejectattr('size', 'defined') | list | length) == 0
       - (item.manifest.artifacts.values() | map(attribute='sha256') | reject('match', '^[0-9a-f]{64}$') | list | length) == 0
-      - (item.manifest.artifacts.values() | map(attribute='size') | map('bbraft_node_is_int') | select('equalto', true) | list | length) == 4
+      - (item.manifest.artifacts.values() | map(attribute='size') | map('bbraft_node_is_int') | select('equalto', true) | list | length) == (item.manifest.artifacts | length)
       - (item.manifest.artifacts.values() | map(attribute='size') | min) > 0
       - item.manifest.root is mapping
       - item.manifest.root.format == 'qcow2'
@@ -821,7 +847,8 @@
     fail_msg: >-
       {{ item.src }}/manifest.json must be schemaVersion 1 with id equal to
       the directory basename and exactly kernel, initrd, root.qcow2 and
-      packages.json, each with a genuine positive integer size and lowercase
+      packages.json, in newer images also inspector.cpio.zst, each with a
+      genuine positive integer size and lowercase
       sha256 (numeric strings and booleans are rejected); root must be
       qcow2/ext4 with genuine integer 1..1024 GiB matching virtualSizeBytes
     quiet: true

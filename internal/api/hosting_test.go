@@ -114,7 +114,8 @@ func (s *hostingFakeStore) put(id string, spec db.HostedPortSpec, epoch uint) db
 	return row
 }
 
-func (s *hostingFakeStore) HostedPorts(_ context.Context, _ uuid.UUID, id string) ([]db.HostedPort, error) {
+// RenewHostedPortTokens lists the ports: the fake never retires a token.
+func (s *hostingFakeStore) RenewHostedPortTokens(_ context.Context, _ uuid.UUID, id string, _ func(int, uint) []byte) ([]db.HostedPort, error) {
 	if s.listErr != nil {
 		return nil, s.listErr
 	}

@@ -58,8 +58,8 @@
 // stopped or booted from its disk anyway, and VM.memory_refused says why.
 //
 // Phase 7 rows (the inspector, SearchFiles, FindInFiles, ReplaceInFiles,
-// RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins; each RPC
-// below says which apply):
+// RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins,
+// SetSSHIngress; each RPC below says which apply):
 //   INVALID_ARGUMENT     a bad inspector path, glob or regular expression,
 //                        a bad fingerprint, a limit broken
 //   NOT_FOUND            an unknown or expired inspector (InspectError
@@ -68,11 +68,12 @@
 //   FAILED_PRECONDITION  InspectRead of an unchanged base image file
 //                        (BASE_IMAGE_FILE → 409 base_image_file) or through
 //                        a symlink (IS_SYMLINK → 409 is_symlink); OpenInspector
-//                        of a manifest whose image is not on this node
+//                        of a manifest whose image is not on this node;
+//                        SetSSHIngress of a BOOTING or STOPPING VM
 //   RESOURCE_EXHAUSTED   OpenInspector at InfoResponse.inspectors_max, or no
 //                        room for one more inspector
 //   UNIMPLEMENTED        the node lacks the capability (InfoResponse
-//                        inspector, file_search, logins) or the VM's guest
+//                        inspector, file_search, logins, ssh_ingress) or the VM's guest
 //                        agent is too old
 //
 // FAILED_PRECONDITION always means "the VM is not in a state that allows
@@ -110,6 +111,62 @@ const (
 	// Verify that runtime/protoimpl is sufficiently up-to-date.
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
+
+// VsockKickFix is what the node knows of bb52825eddec in its host kernel.
+type VsockKickFix int32
+
+const (
+	// The node cannot tell: a distribution kernel older than 7.4, which may
+	// carry the commit as a backport, or a version it cannot read. The ring
+	// fill covers it either way.
+	VsockKickFix_VSOCK_KICK_FIX_UNSPECIFIED VsockKickFix = 0
+	// Linux 7.4 or newer, or the operator said so (-node.vsock-kick-fix=present).
+	VsockKickFix_VSOCK_KICK_FIX_PRESENT VsockKickFix = 1
+	// A mainline kernel older than 7.4 (no distribution suffix), or the
+	// operator said so (-node.vsock-kick-fix=absent).
+	VsockKickFix_VSOCK_KICK_FIX_ABSENT VsockKickFix = 2
+)
+
+// Enum value maps for VsockKickFix.
+var (
+	VsockKickFix_name = map[int32]string{
+		0: "VSOCK_KICK_FIX_UNSPECIFIED",
+		1: "VSOCK_KICK_FIX_PRESENT",
+		2: "VSOCK_KICK_FIX_ABSENT",
+	}
+	VsockKickFix_value = map[string]int32{
+		"VSOCK_KICK_FIX_UNSPECIFIED": 0,
+		"VSOCK_KICK_FIX_PRESENT":     1,
+		"VSOCK_KICK_FIX_ABSENT":      2,
+	}
+)
+
+func (x VsockKickFix) Enum() *VsockKickFix {
+	p := new(VsockKickFix)
+	*p = x
+	return p
+}
+
+func (x VsockKickFix) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (VsockKickFix) Descriptor() protoreflect.EnumDescriptor {
+	return file_bbraft_node_v1_node_proto_enumTypes[0].Descriptor()
+}
+
+func (VsockKickFix) Type() protoreflect.EnumType {
+	return &file_bbraft_node_v1_node_proto_enumTypes[0]
+}
+
+func (x VsockKickFix) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use VsockKickFix.Descriptor instead.
+func (VsockKickFix) EnumDescriptor() ([]byte, []int) {
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{0}
+}
 
 type VMState int32
 
@@ -153,11 +210,11 @@ func (x VMState) String() string {
 }
 
 func (VMState) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[0].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[1].Descriptor()
 }
 
 func (VMState) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[0]
+	return &file_bbraft_node_v1_node_proto_enumTypes[1]
 }
 
 func (x VMState) Number() protoreflect.EnumNumber {
@@ -166,7 +223,7 @@ func (x VMState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use VMState.Descriptor instead.
 func (VMState) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{0}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{1}
 }
 
 type ProcessState int32
@@ -205,11 +262,11 @@ func (x ProcessState) String() string {
 }
 
 func (ProcessState) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[1].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[2].Descriptor()
 }
 
 func (ProcessState) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[1]
+	return &file_bbraft_node_v1_node_proto_enumTypes[2]
 }
 
 func (x ProcessState) Number() protoreflect.EnumNumber {
@@ -218,7 +275,7 @@ func (x ProcessState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use ProcessState.Descriptor instead.
 func (ProcessState) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{1}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{2}
 }
 
 type FileType int32
@@ -257,11 +314,11 @@ func (x FileType) String() string {
 }
 
 func (FileType) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[2].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[3].Descriptor()
 }
 
 func (FileType) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[2]
+	return &file_bbraft_node_v1_node_proto_enumTypes[3]
 }
 
 func (x FileType) Number() protoreflect.EnumNumber {
@@ -270,7 +327,7 @@ func (x FileType) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use FileType.Descriptor instead.
 func (FileType) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{2}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{3}
 }
 
 type Protocol int32
@@ -306,11 +363,11 @@ func (x Protocol) String() string {
 }
 
 func (Protocol) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[3].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[4].Descriptor()
 }
 
 func (Protocol) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[3]
+	return &file_bbraft_node_v1_node_proto_enumTypes[4]
 }
 
 func (x Protocol) Number() protoreflect.EnumNumber {
@@ -319,7 +376,7 @@ func (x Protocol) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use Protocol.Descriptor instead.
 func (Protocol) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{3}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{4}
 }
 
 // DesktopView is which screen EnsureDesktop starts.
@@ -356,11 +413,11 @@ func (x DesktopView) String() string {
 }
 
 func (DesktopView) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[4].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[5].Descriptor()
 }
 
 func (DesktopView) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[4]
+	return &file_bbraft_node_v1_node_proto_enumTypes[5]
 }
 
 func (x DesktopView) Number() protoreflect.EnumNumber {
@@ -369,7 +426,7 @@ func (x DesktopView) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use DesktopView.Descriptor instead.
 func (DesktopView) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{4}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{5}
 }
 
 type HealthState int32
@@ -405,11 +462,11 @@ func (x HealthState) String() string {
 }
 
 func (HealthState) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[5].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[6].Descriptor()
 }
 
 func (HealthState) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[5]
+	return &file_bbraft_node_v1_node_proto_enumTypes[6]
 }
 
 func (x HealthState) Number() protoreflect.EnumNumber {
@@ -418,7 +475,7 @@ func (x HealthState) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use HealthState.Descriptor instead.
 func (HealthState) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{5}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{6}
 }
 
 type OutputStream int32
@@ -454,11 +511,11 @@ func (x OutputStream) String() string {
 }
 
 func (OutputStream) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[6].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[7].Descriptor()
 }
 
 func (OutputStream) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[6]
+	return &file_bbraft_node_v1_node_proto_enumTypes[7]
 }
 
 func (x OutputStream) Number() protoreflect.EnumNumber {
@@ -467,7 +524,7 @@ func (x OutputStream) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use OutputStream.Descriptor instead.
 func (OutputStream) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{6}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{7}
 }
 
 // CommandStatus is how a captured command ended ("Command output" in the
@@ -511,11 +568,11 @@ func (x CommandStatus) String() string {
 }
 
 func (CommandStatus) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[7].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[8].Descriptor()
 }
 
 func (CommandStatus) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[7]
+	return &file_bbraft_node_v1_node_proto_enumTypes[8]
 }
 
 func (x CommandStatus) Number() protoreflect.EnumNumber {
@@ -524,7 +581,7 @@ func (x CommandStatus) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use CommandStatus.Descriptor instead.
 func (CommandStatus) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{7}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{8}
 }
 
 type SkipReason int32
@@ -575,11 +632,11 @@ func (x SkipReason) String() string {
 }
 
 func (SkipReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[8].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[9].Descriptor()
 }
 
 func (SkipReason) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[8]
+	return &file_bbraft_node_v1_node_proto_enumTypes[9]
 }
 
 func (x SkipReason) Number() protoreflect.EnumNumber {
@@ -588,7 +645,7 @@ func (x SkipReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use SkipReason.Descriptor instead.
 func (SkipReason) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{8}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{9}
 }
 
 // RestoredFrom is how a VM's boot began (VM.restored_from).
@@ -625,11 +682,11 @@ func (x RestoredFrom) String() string {
 }
 
 func (RestoredFrom) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[9].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[10].Descriptor()
 }
 
 func (RestoredFrom) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[9]
+	return &file_bbraft_node_v1_node_proto_enumTypes[10]
 }
 
 func (x RestoredFrom) Number() protoreflect.EnumNumber {
@@ -638,7 +695,7 @@ func (x RestoredFrom) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use RestoredFrom.Descriptor instead.
 func (RestoredFrom) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{9}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{10}
 }
 
 // EntryKind is what an inspector entry is.
@@ -675,11 +732,11 @@ func (x EntryKind) String() string {
 }
 
 func (EntryKind) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[10].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[11].Descriptor()
 }
 
 func (EntryKind) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[10]
+	return &file_bbraft_node_v1_node_proto_enumTypes[11]
 }
 
 func (x EntryKind) Number() protoreflect.EnumNumber {
@@ -688,7 +745,7 @@ func (x EntryKind) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use EntryKind.Descriptor instead.
 func (EntryKind) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{10}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{11}
 }
 
 // InspectReason tells inspector errors with the same code apart. It travels
@@ -732,11 +789,11 @@ func (x InspectReason) String() string {
 }
 
 func (InspectReason) Descriptor() protoreflect.EnumDescriptor {
-	return file_bbraft_node_v1_node_proto_enumTypes[11].Descriptor()
+	return file_bbraft_node_v1_node_proto_enumTypes[12].Descriptor()
 }
 
 func (InspectReason) Type() protoreflect.EnumType {
-	return &file_bbraft_node_v1_node_proto_enumTypes[11]
+	return &file_bbraft_node_v1_node_proto_enumTypes[12]
 }
 
 func (x InspectReason) Number() protoreflect.EnumNumber {
@@ -745,7 +802,7 @@ func (x InspectReason) Number() protoreflect.EnumNumber {
 
 // Deprecated: Use InspectReason.Descriptor instead.
 func (InspectReason) EnumDescriptor() ([]byte, []int) {
-	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{11}
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{12}
 }
 
 type InfoRequest struct {
@@ -847,9 +904,26 @@ type InfoResponse struct {
 	InspectorsMax uint32 `protobuf:"varint,32,opt,name=inspectors_max,json=inspectorsMax,proto3" json:"inspectors_max,omitempty"`
 	Logins        bool   `protobuf:"varint,33,opt,name=logins,proto3" json:"logins,omitempty"` // RemoveSSHKeys, ApplyEnvironmentRequest.wipe_creator_logins
 	// Phase 6 (30-33 are another change's).
-	DesktopViews  bool `protobuf:"varint,34,opt,name=desktop_views,json=desktopViews,proto3" json:"desktop_views,omitempty"` // EnsureDesktopRequest.view and chrome_profile_dir honoured
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	DesktopViews bool `protobuf:"varint,34,opt,name=desktop_views,json=desktopViews,proto3" json:"desktop_views,omitempty"` // EnsureDesktopRequest.view and chrome_profile_dir honoured
+	// Phase 7: SetSSHIngress and VM.ssh_ingress_closed. Without it a running
+	// VM's SSH ingress cannot be closed: the server leaves it open (see
+	// docs/node.md, "Closing the SSH ingress").
+	SshIngress bool `protobuf:"varint,35,opt,name=ssh_ingress,json=sshIngress,proto3" json:"ssh_ingress,omitempty"`
+	// Phase 7: the host kernel and whether its vhost_vsock has Linux commit
+	// bb52825eddec ("vhost/vsock: re-scan TX virtqueue on device start", first
+	// in Linux 7.4). Without it a guest can fall silent after a pause, and the
+	// node fills its vsock ring to wake it (docs/node.md, "A guest that falls
+	// silent after a pause"). Informational: no RPC depends on it.
+	HostKernel   string       `protobuf:"bytes,36,opt,name=host_kernel,json=hostKernel,proto3" json:"host_kernel,omitempty"` // uname -r, e.g. "7.0.0-1021-aws"
+	VsockKickFix VsockKickFix `protobuf:"varint,37,opt,name=vsock_kick_fix,json=vsockKickFix,proto3,enum=bbraft.node.v1.VsockKickFix" json:"vsock_kick_fix,omitempty"`
+	// Phase 7: vsock ring fills since the node process started (all VMs), and
+	// the times a silent guest was not filled because its VM had had its
+	// fills for the hour. Both only grow while the process runs; a restart
+	// starts them at 0.
+	RingFills       uint64 `protobuf:"varint,38,opt,name=ring_fills,json=ringFills,proto3" json:"ring_fills,omitempty"`
+	RingFillsCapped uint64 `protobuf:"varint,39,opt,name=ring_fills_capped,json=ringFillsCapped,proto3" json:"ring_fills_capped,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *InfoResponse) Reset() {
@@ -1118,6 +1192,41 @@ func (x *InfoResponse) GetDesktopViews() bool {
 		return x.DesktopViews
 	}
 	return false
+}
+
+func (x *InfoResponse) GetSshIngress() bool {
+	if x != nil {
+		return x.SshIngress
+	}
+	return false
+}
+
+func (x *InfoResponse) GetHostKernel() string {
+	if x != nil {
+		return x.HostKernel
+	}
+	return ""
+}
+
+func (x *InfoResponse) GetVsockKickFix() VsockKickFix {
+	if x != nil {
+		return x.VsockKickFix
+	}
+	return VsockKickFix_VSOCK_KICK_FIX_UNSPECIFIED
+}
+
+func (x *InfoResponse) GetRingFills() uint64 {
+	if x != nil {
+		return x.RingFills
+	}
+	return 0
+}
+
+func (x *InfoResponse) GetRingFillsCapped() uint64 {
+	if x != nil {
+		return x.RingFillsCapped
+	}
+	return 0
 }
 
 type Image struct {
@@ -1462,9 +1571,13 @@ type VM struct {
 	RestoredFrom RestoredFrom `protobuf:"varint,18,opt,name=restored_from,json=restoredFrom,proto3,enum=bbraft.node.v1.RestoredFrom" json:"restored_from,omitempty"`
 	// Phase 5: created with CreateVMRequest.pool and not assigned yet
 	// (AssignVM). Kept across StopVM, StartVM and node restarts.
-	Pool          bool `protobuf:"varint,19,opt,name=pool,proto3" json:"pool,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Pool bool `protobuf:"varint,19,opt,name=pool,proto3" json:"pool,omitempty"`
+	// Phase 7: a SetSSHIngress closed the SSH ingress and none opened it since.
+	// Kept across StopVM, StartVM and node restarts; false on a node without
+	// InfoResponse.ssh_ingress.
+	SshIngressClosed bool `protobuf:"varint,20,opt,name=ssh_ingress_closed,json=sshIngressClosed,proto3" json:"ssh_ingress_closed,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
 }
 
 func (x *VM) Reset() {
@@ -1626,6 +1739,13 @@ func (x *VM) GetRestoredFrom() RestoredFrom {
 func (x *VM) GetPool() bool {
 	if x != nil {
 		return x.Pool
+	}
+	return false
+}
+
+func (x *VM) GetSshIngressClosed() bool {
+	if x != nil {
+		return x.SshIngressClosed
 	}
 	return false
 }
@@ -8676,6 +8796,59 @@ func (x *RemoveSSHKeysResponse) GetRemovedLines() uint32 {
 	return 0
 }
 
+type SetSSHIngressRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	// true opens the ingress again; false, the default, closes it.
+	Open          bool `protobuf:"varint,2,opt,name=open,proto3" json:"open,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SetSSHIngressRequest) Reset() {
+	*x = SetSSHIngressRequest{}
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[110]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SetSSHIngressRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SetSSHIngressRequest) ProtoMessage() {}
+
+func (x *SetSSHIngressRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[110]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SetSSHIngressRequest.ProtoReflect.Descriptor instead.
+func (*SetSSHIngressRequest) Descriptor() ([]byte, []int) {
+	return file_bbraft_node_v1_node_proto_rawDescGZIP(), []int{110}
+}
+
+func (x *SetSSHIngressRequest) GetSandboxId() string {
+	if x != nil {
+		return x.SandboxId
+	}
+	return ""
+}
+
+func (x *SetSSHIngressRequest) GetOpen() bool {
+	if x != nil {
+		return x.Open
+	}
+	return false
+}
+
 type ExecEvent_Started struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Pid           int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
@@ -8685,7 +8858,7 @@ type ExecEvent_Started struct {
 
 func (x *ExecEvent_Started) Reset() {
 	*x = ExecEvent_Started{}
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[112]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8697,7 +8870,7 @@ func (x *ExecEvent_Started) String() string {
 func (*ExecEvent_Started) ProtoMessage() {}
 
 func (x *ExecEvent_Started) ProtoReflect() protoreflect.Message {
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[112]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8734,7 +8907,7 @@ type ExecEvent_Exit struct {
 
 func (x *ExecEvent_Exit) Reset() {
 	*x = ExecEvent_Exit{}
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[113]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8746,7 +8919,7 @@ func (x *ExecEvent_Exit) String() string {
 func (*ExecEvent_Exit) ProtoMessage() {}
 
 func (x *ExecEvent_Exit) ProtoReflect() protoreflect.Message {
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[113]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8808,7 +8981,7 @@ type PutFileRequest_Header struct {
 
 func (x *PutFileRequest_Header) Reset() {
 	*x = PutFileRequest_Header{}
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[114]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8820,7 +8993,7 @@ func (x *PutFileRequest_Header) String() string {
 func (*PutFileRequest_Header) ProtoMessage() {}
 
 func (x *PutFileRequest_Header) ProtoReflect() protoreflect.Message {
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[114]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8868,7 +9041,7 @@ type ProcessEvent_Attached struct {
 
 func (x *ProcessEvent_Attached) Reset() {
 	*x = ProcessEvent_Attached{}
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[117]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8880,7 +9053,7 @@ func (x *ProcessEvent_Attached) String() string {
 func (*ProcessEvent_Attached) ProtoMessage() {}
 
 func (x *ProcessEvent_Attached) ProtoReflect() protoreflect.Message {
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[117]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8927,7 +9100,7 @@ type ProcessEvent_Chunk struct {
 
 func (x *ProcessEvent_Chunk) Reset() {
 	*x = ProcessEvent_Chunk{}
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[118]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8939,7 +9112,7 @@ func (x *ProcessEvent_Chunk) String() string {
 func (*ProcessEvent_Chunk) ProtoMessage() {}
 
 func (x *ProcessEvent_Chunk) ProtoReflect() protoreflect.Message {
-	mi := &file_bbraft_node_v1_node_proto_msgTypes[118]
+	mi := &file_bbraft_node_v1_node_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8974,7 +9147,7 @@ var File_bbraft_node_v1_node_proto protoreflect.FileDescriptor
 const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	"\n" +
 	"\x19bbraft/node/v1/node.proto\x12\x0ebbraft.node.v1\"\r\n" +
-	"\vInfoRequest\"\xbe\t\n" +
+	"\vInfoRequest\"\x8f\v\n" +
 	"\fInfoResponse\x12\x17\n" +
 	"\anode_id\x18\x01 \x01(\tR\x06nodeId\x12\x14\n" +
 	"\x05vcpus\x18\x02 \x01(\rR\x05vcpus\x12\x1d\n" +
@@ -9014,7 +9187,15 @@ const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	"fileSearch\x12%\n" +
 	"\x0einspectors_max\x18  \x01(\rR\rinspectorsMax\x12\x16\n" +
 	"\x06logins\x18! \x01(\bR\x06logins\x12#\n" +
-	"\rdesktop_views\x18\" \x01(\bR\fdesktopViews\"/\n" +
+	"\rdesktop_views\x18\" \x01(\bR\fdesktopViews\x12\x1f\n" +
+	"\vssh_ingress\x18# \x01(\bR\n" +
+	"sshIngress\x12\x1f\n" +
+	"\vhost_kernel\x18$ \x01(\tR\n" +
+	"hostKernel\x12B\n" +
+	"\x0evsock_kick_fix\x18% \x01(\x0e2\x1c.bbraft.node.v1.VsockKickFixR\fvsockKickFix\x12\x1d\n" +
+	"\n" +
+	"ring_fills\x18& \x01(\x04R\tringFills\x12*\n" +
+	"\x11ring_fills_capped\x18' \x01(\x04R\x0fringFillsCapped\"/\n" +
 	"\x05Image\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x16\n" +
 	"\x06sha256\x18\x02 \x01(\tR\x06sha256\"[\n" +
@@ -9041,7 +9222,7 @@ const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	"machine_id\x18\f \x01(\tR\tmachineId\x1a6\n" +
 	"\bEnvEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xc3\x06\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf1\x06\n" +
 	"\x02VM\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12-\n" +
@@ -9063,7 +9244,8 @@ const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	"\x06memory\x18\x10 \x01(\v2\x1e.bbraft.node.v1.MemorySnapshotR\x06memory\x12%\n" +
 	"\x0ememory_refused\x18\x11 \x01(\tR\rmemoryRefused\x12A\n" +
 	"\rrestored_from\x18\x12 \x01(\x0e2\x1c.bbraft.node.v1.RestoredFromR\frestoredFrom\x12\x12\n" +
-	"\x04pool\x18\x13 \x01(\bR\x04pool\"\xe3\x01\n" +
+	"\x04pool\x18\x13 \x01(\bR\x04pool\x12,\n" +
+	"\x12ssh_ingress_closed\x18\x14 \x01(\bR\x10sshIngressClosed\"\xe3\x01\n" +
 	"\tHydration\x12\x1a\n" +
 	"\bhydrated\x18\x01 \x01(\bR\bhydrated\x12-\n" +
 	"\x13hydrated_at_unix_ms\x18\x02 \x01(\x03R\x10hydratedAtUnixMs\x12\x1f\n" +
@@ -9661,7 +9843,15 @@ const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\"\n" +
 	"\ffingerprints\x18\x02 \x03(\tR\ffingerprints\"<\n" +
 	"\x15RemoveSSHKeysResponse\x12#\n" +
-	"\rremoved_lines\x18\x01 \x01(\rR\fremovedLines*\x8f\x01\n" +
+	"\rremoved_lines\x18\x01 \x01(\rR\fremovedLines\"I\n" +
+	"\x14SetSSHIngressRequest\x12\x1d\n" +
+	"\n" +
+	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x12\n" +
+	"\x04open\x18\x02 \x01(\bR\x04open*e\n" +
+	"\fVsockKickFix\x12\x1e\n" +
+	"\x1aVSOCK_KICK_FIX_UNSPECIFIED\x10\x00\x12\x1a\n" +
+	"\x16VSOCK_KICK_FIX_PRESENT\x10\x01\x12\x19\n" +
+	"\x15VSOCK_KICK_FIX_ABSENT\x10\x02*\x8f\x01\n" +
 	"\aVMState\x12\x18\n" +
 	"\x14VM_STATE_UNSPECIFIED\x10\x00\x12\x14\n" +
 	"\x10VM_STATE_BOOTING\x10\x01\x12\x12\n" +
@@ -9724,7 +9914,7 @@ const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	" INSPECT_REASON_UNKNOWN_INSPECTOR\x10\x01\x12\x1f\n" +
 	"\x1bINSPECT_REASON_NO_SUCH_PATH\x10\x02\x12\"\n" +
 	"\x1eINSPECT_REASON_BASE_IMAGE_FILE\x10\x03\x12\x1d\n" +
-	"\x19INSPECT_REASON_IS_SYMLINK\x10\x042\x9b\x1e\n" +
+	"\x19INSPECT_REASON_IS_SYMLINK\x10\x042\xe6\x1e\n" +
 	"\x04Node\x12A\n" +
 	"\x04Info\x12\x1b.bbraft.node.v1.InfoRequest\x1a\x1c.bbraft.node.v1.InfoResponse\x12?\n" +
 	"\bCreateVM\x12\x1f.bbraft.node.v1.CreateVMRequest\x1a\x12.bbraft.node.v1.VM\x129\n" +
@@ -9779,7 +9969,8 @@ const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	"\vSearchFiles\x12\".bbraft.node.v1.SearchFilesRequest\x1a#.bbraft.node.v1.SearchFilesResponse\x12V\n" +
 	"\vFindInFiles\x12\".bbraft.node.v1.FindInFilesRequest\x1a#.bbraft.node.v1.FindInFilesResponse\x12_\n" +
 	"\x0eReplaceInFiles\x12%.bbraft.node.v1.ReplaceInFilesRequest\x1a&.bbraft.node.v1.ReplaceInFilesResponse\x12\\\n" +
-	"\rRemoveSSHKeys\x12$.bbraft.node.v1.RemoveSSHKeysRequest\x1a%.bbraft.node.v1.RemoveSSHKeysResponseBCZAgithub.com/nathabonfim59/bamboo-raft/internal/proto/nodev1;nodev1b\x06proto3"
+	"\rRemoveSSHKeys\x12$.bbraft.node.v1.RemoveSSHKeysRequest\x1a%.bbraft.node.v1.RemoveSSHKeysResponse\x12I\n" +
+	"\rSetSSHIngress\x12$.bbraft.node.v1.SetSSHIngressRequest\x1a\x12.bbraft.node.v1.VMBCZAgithub.com/nathabonfim59/bamboo-raft/internal/proto/nodev1;nodev1b\x06proto3"
 
 var (
 	file_bbraft_node_v1_node_proto_rawDescOnce sync.Once
@@ -9793,310 +9984,315 @@ func file_bbraft_node_v1_node_proto_rawDescGZIP() []byte {
 	return file_bbraft_node_v1_node_proto_rawDescData
 }
 
-var file_bbraft_node_v1_node_proto_enumTypes = make([]protoimpl.EnumInfo, 12)
-var file_bbraft_node_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 120)
+var file_bbraft_node_v1_node_proto_enumTypes = make([]protoimpl.EnumInfo, 13)
+var file_bbraft_node_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 121)
 var file_bbraft_node_v1_node_proto_goTypes = []any{
-	(VMState)(0),                      // 0: bbraft.node.v1.VMState
-	(ProcessState)(0),                 // 1: bbraft.node.v1.ProcessState
-	(FileType)(0),                     // 2: bbraft.node.v1.FileType
-	(Protocol)(0),                     // 3: bbraft.node.v1.Protocol
-	(DesktopView)(0),                  // 4: bbraft.node.v1.DesktopView
-	(HealthState)(0),                  // 5: bbraft.node.v1.HealthState
-	(OutputStream)(0),                 // 6: bbraft.node.v1.OutputStream
-	(CommandStatus)(0),                // 7: bbraft.node.v1.CommandStatus
-	(SkipReason)(0),                   // 8: bbraft.node.v1.SkipReason
-	(RestoredFrom)(0),                 // 9: bbraft.node.v1.RestoredFrom
-	(EntryKind)(0),                    // 10: bbraft.node.v1.EntryKind
-	(InspectReason)(0),                // 11: bbraft.node.v1.InspectReason
-	(*InfoRequest)(nil),               // 12: bbraft.node.v1.InfoRequest
-	(*InfoResponse)(nil),              // 13: bbraft.node.v1.InfoResponse
-	(*Image)(nil),                     // 14: bbraft.node.v1.Image
-	(*Resources)(nil),                 // 15: bbraft.node.v1.Resources
-	(*CreateVMRequest)(nil),           // 16: bbraft.node.v1.CreateVMRequest
-	(*VM)(nil),                        // 17: bbraft.node.v1.VM
-	(*Hydration)(nil),                 // 18: bbraft.node.v1.Hydration
-	(*GetVMRequest)(nil),              // 19: bbraft.node.v1.GetVMRequest
-	(*ListVMsRequest)(nil),            // 20: bbraft.node.v1.ListVMsRequest
-	(*ListVMsResponse)(nil),           // 21: bbraft.node.v1.ListVMsResponse
-	(*DeleteVMRequest)(nil),           // 22: bbraft.node.v1.DeleteVMRequest
-	(*DeleteVMResponse)(nil),          // 23: bbraft.node.v1.DeleteVMResponse
-	(*ExecRequest)(nil),               // 24: bbraft.node.v1.ExecRequest
-	(*Capture)(nil),                   // 25: bbraft.node.v1.Capture
-	(*ExecEvent)(nil),                 // 26: bbraft.node.v1.ExecEvent
-	(*PutFileRequest)(nil),            // 27: bbraft.node.v1.PutFileRequest
-	(*PutFileResponse)(nil),           // 28: bbraft.node.v1.PutFileResponse
-	(*SaveSnapshotRequest)(nil),       // 29: bbraft.node.v1.SaveSnapshotRequest
-	(*Snapshot)(nil),                  // 30: bbraft.node.v1.Snapshot
-	(*DeleteSnapshotRequest)(nil),     // 31: bbraft.node.v1.DeleteSnapshotRequest
-	(*DeleteSnapshotResponse)(nil),    // 32: bbraft.node.v1.DeleteSnapshotResponse
-	(*StopVMRequest)(nil),             // 33: bbraft.node.v1.StopVMRequest
-	(*StartVMRequest)(nil),            // 34: bbraft.node.v1.StartVMRequest
-	(*Process)(nil),                   // 35: bbraft.node.v1.Process
-	(*StartProcessRequest)(nil),       // 36: bbraft.node.v1.StartProcessRequest
-	(*GetProcessRequest)(nil),         // 37: bbraft.node.v1.GetProcessRequest
-	(*ProcessOutput)(nil),             // 38: bbraft.node.v1.ProcessOutput
-	(*AttachProcessRequest)(nil),      // 39: bbraft.node.v1.AttachProcessRequest
-	(*ProcessEvent)(nil),              // 40: bbraft.node.v1.ProcessEvent
-	(*KillProcessRequest)(nil),        // 41: bbraft.node.v1.KillProcessRequest
-	(*KillProcessResponse)(nil),       // 42: bbraft.node.v1.KillProcessResponse
-	(*FileInfo)(nil),                  // 43: bbraft.node.v1.FileInfo
-	(*ReadFileRequest)(nil),           // 44: bbraft.node.v1.ReadFileRequest
-	(*ReadFileResponse)(nil),          // 45: bbraft.node.v1.ReadFileResponse
-	(*StatFileRequest)(nil),           // 46: bbraft.node.v1.StatFileRequest
-	(*ListFilesRequest)(nil),          // 47: bbraft.node.v1.ListFilesRequest
-	(*ListFilesResponse)(nil),         // 48: bbraft.node.v1.ListFilesResponse
-	(*DeleteFileRequest)(nil),         // 49: bbraft.node.v1.DeleteFileRequest
-	(*DeleteFileResponse)(nil),        // 50: bbraft.node.v1.DeleteFileResponse
-	(*MakeDirRequest)(nil),            // 51: bbraft.node.v1.MakeDirRequest
-	(*MoveFileRequest)(nil),           // 52: bbraft.node.v1.MoveFileRequest
-	(*MoveFileResponse)(nil),          // 53: bbraft.node.v1.MoveFileResponse
-	(*ChmodFileRequest)(nil),          // 54: bbraft.node.v1.ChmodFileRequest
-	(*AddSSHKeyRequest)(nil),          // 55: bbraft.node.v1.AddSSHKeyRequest
-	(*SSHAccess)(nil),                 // 56: bbraft.node.v1.SSHAccess
-	(*SnapshotVMRequest)(nil),         // 57: bbraft.node.v1.SnapshotVMRequest
-	(*Generation)(nil),                // 58: bbraft.node.v1.Generation
-	(*ResetVMRequest)(nil),            // 59: bbraft.node.v1.ResetVMRequest
-	(*PortFrame)(nil),                 // 60: bbraft.node.v1.PortFrame
-	(*PortOpen)(nil),                  // 61: bbraft.node.v1.PortOpen
-	(*PortOpened)(nil),                // 62: bbraft.node.v1.PortOpened
-	(*GuestCall)(nil),                 // 63: bbraft.node.v1.GuestCall
-	(*GuestCallResult)(nil),           // 64: bbraft.node.v1.GuestCallResult
-	(*PublishPortRequest)(nil),        // 65: bbraft.node.v1.PublishPortRequest
-	(*PublishedPort)(nil),             // 66: bbraft.node.v1.PublishedPort
-	(*UnpublishPortRequest)(nil),      // 67: bbraft.node.v1.UnpublishPortRequest
-	(*UnpublishPortResponse)(nil),     // 68: bbraft.node.v1.UnpublishPortResponse
-	(*EnsureDesktopRequest)(nil),      // 69: bbraft.node.v1.EnsureDesktopRequest
-	(*Desktop)(nil),                   // 70: bbraft.node.v1.Desktop
-	(*Health)(nil),                    // 71: bbraft.node.v1.Health
-	(*OutputAck)(nil),                 // 72: bbraft.node.v1.OutputAck
-	(*OutputEvent)(nil),               // 73: bbraft.node.v1.OutputEvent
-	(*OutputStarted)(nil),             // 74: bbraft.node.v1.OutputStarted
-	(*OutputChunk)(nil),               // 75: bbraft.node.v1.OutputChunk
-	(*OutputGap)(nil),                 // 76: bbraft.node.v1.OutputGap
-	(*OutputFinished)(nil),            // 77: bbraft.node.v1.OutputFinished
-	(*ReadCommandOutputRequest)(nil),  // 78: bbraft.node.v1.ReadCommandOutputRequest
-	(*ReadCommandOutputResponse)(nil), // 79: bbraft.node.v1.ReadCommandOutputResponse
-	(*ApplyEnvironmentRequest)(nil),   // 80: bbraft.node.v1.ApplyEnvironmentRequest
-	(*SecretFile)(nil),                // 81: bbraft.node.v1.SecretFile
-	(*ApplyEnvironmentResponse)(nil),  // 82: bbraft.node.v1.ApplyEnvironmentResponse
-	(*SkippedFile)(nil),               // 83: bbraft.node.v1.SkippedFile
-	(*ListProcessesRequest)(nil),      // 84: bbraft.node.v1.ListProcessesRequest
-	(*ProcessList)(nil),               // 85: bbraft.node.v1.ProcessList
-	(*ProcessInfo)(nil),               // 86: bbraft.node.v1.ProcessInfo
-	(*SandboxStatsRequest)(nil),       // 87: bbraft.node.v1.SandboxStatsRequest
-	(*SandboxStatsResponse)(nil),      // 88: bbraft.node.v1.SandboxStatsResponse
-	(*SandboxSample)(nil),             // 89: bbraft.node.v1.SandboxSample
-	(*EraseSandboxRequest)(nil),       // 90: bbraft.node.v1.EraseSandboxRequest
-	(*EraseSandboxResponse)(nil),      // 91: bbraft.node.v1.EraseSandboxResponse
-	(*DropChunksRequest)(nil),         // 92: bbraft.node.v1.DropChunksRequest
-	(*DropChunksResponse)(nil),        // 93: bbraft.node.v1.DropChunksResponse
-	(*MemoryKey)(nil),                 // 94: bbraft.node.v1.MemoryKey
-	(*MemorySnapshot)(nil),            // 95: bbraft.node.v1.MemorySnapshot
-	(*SuspendVMRequest)(nil),          // 96: bbraft.node.v1.SuspendVMRequest
-	(*DropMemoryRequest)(nil),         // 97: bbraft.node.v1.DropMemoryRequest
-	(*DropMemoryResponse)(nil),        // 98: bbraft.node.v1.DropMemoryResponse
-	(*AssignVMRequest)(nil),           // 99: bbraft.node.v1.AssignVMRequest
-	(*OpenInspectorRequest)(nil),      // 100: bbraft.node.v1.OpenInspectorRequest
-	(*Inspector)(nil),                 // 101: bbraft.node.v1.Inspector
-	(*CloseInspectorRequest)(nil),     // 102: bbraft.node.v1.CloseInspectorRequest
-	(*CloseInspectorResponse)(nil),    // 103: bbraft.node.v1.CloseInspectorResponse
-	(*InspectTreeRequest)(nil),        // 104: bbraft.node.v1.InspectTreeRequest
-	(*InspectEntry)(nil),              // 105: bbraft.node.v1.InspectEntry
-	(*InspectSummary)(nil),            // 106: bbraft.node.v1.InspectSummary
-	(*InspectTreeResponse)(nil),       // 107: bbraft.node.v1.InspectTreeResponse
-	(*InspectReadRequest)(nil),        // 108: bbraft.node.v1.InspectReadRequest
-	(*InspectReadHeader)(nil),         // 109: bbraft.node.v1.InspectReadHeader
-	(*InspectReadResponse)(nil),       // 110: bbraft.node.v1.InspectReadResponse
-	(*InspectError)(nil),              // 111: bbraft.node.v1.InspectError
-	(*SearchFilesRequest)(nil),        // 112: bbraft.node.v1.SearchFilesRequest
-	(*SearchFilesResponse)(nil),       // 113: bbraft.node.v1.SearchFilesResponse
-	(*FindInFilesRequest)(nil),        // 114: bbraft.node.v1.FindInFilesRequest
-	(*FindMatch)(nil),                 // 115: bbraft.node.v1.FindMatch
-	(*FindInFilesResponse)(nil),       // 116: bbraft.node.v1.FindInFilesResponse
-	(*ReplaceInFilesRequest)(nil),     // 117: bbraft.node.v1.ReplaceInFilesRequest
-	(*ReplaceResult)(nil),             // 118: bbraft.node.v1.ReplaceResult
-	(*ReplaceInFilesResponse)(nil),    // 119: bbraft.node.v1.ReplaceInFilesResponse
-	(*RemoveSSHKeysRequest)(nil),      // 120: bbraft.node.v1.RemoveSSHKeysRequest
-	(*RemoveSSHKeysResponse)(nil),     // 121: bbraft.node.v1.RemoveSSHKeysResponse
-	nil,                               // 122: bbraft.node.v1.CreateVMRequest.EnvEntry
-	nil,                               // 123: bbraft.node.v1.ExecRequest.EnvEntry
-	(*ExecEvent_Started)(nil),         // 124: bbraft.node.v1.ExecEvent.Started
-	(*ExecEvent_Exit)(nil),            // 125: bbraft.node.v1.ExecEvent.Exit
-	(*PutFileRequest_Header)(nil),     // 126: bbraft.node.v1.PutFileRequest.Header
-	nil,                               // 127: bbraft.node.v1.StartVMRequest.EnvEntry
-	nil,                               // 128: bbraft.node.v1.StartProcessRequest.EnvEntry
-	(*ProcessEvent_Attached)(nil),     // 129: bbraft.node.v1.ProcessEvent.Attached
-	(*ProcessEvent_Chunk)(nil),        // 130: bbraft.node.v1.ProcessEvent.Chunk
-	nil,                               // 131: bbraft.node.v1.ApplyEnvironmentRequest.EnvEntry
+	(VsockKickFix)(0),                 // 0: bbraft.node.v1.VsockKickFix
+	(VMState)(0),                      // 1: bbraft.node.v1.VMState
+	(ProcessState)(0),                 // 2: bbraft.node.v1.ProcessState
+	(FileType)(0),                     // 3: bbraft.node.v1.FileType
+	(Protocol)(0),                     // 4: bbraft.node.v1.Protocol
+	(DesktopView)(0),                  // 5: bbraft.node.v1.DesktopView
+	(HealthState)(0),                  // 6: bbraft.node.v1.HealthState
+	(OutputStream)(0),                 // 7: bbraft.node.v1.OutputStream
+	(CommandStatus)(0),                // 8: bbraft.node.v1.CommandStatus
+	(SkipReason)(0),                   // 9: bbraft.node.v1.SkipReason
+	(RestoredFrom)(0),                 // 10: bbraft.node.v1.RestoredFrom
+	(EntryKind)(0),                    // 11: bbraft.node.v1.EntryKind
+	(InspectReason)(0),                // 12: bbraft.node.v1.InspectReason
+	(*InfoRequest)(nil),               // 13: bbraft.node.v1.InfoRequest
+	(*InfoResponse)(nil),              // 14: bbraft.node.v1.InfoResponse
+	(*Image)(nil),                     // 15: bbraft.node.v1.Image
+	(*Resources)(nil),                 // 16: bbraft.node.v1.Resources
+	(*CreateVMRequest)(nil),           // 17: bbraft.node.v1.CreateVMRequest
+	(*VM)(nil),                        // 18: bbraft.node.v1.VM
+	(*Hydration)(nil),                 // 19: bbraft.node.v1.Hydration
+	(*GetVMRequest)(nil),              // 20: bbraft.node.v1.GetVMRequest
+	(*ListVMsRequest)(nil),            // 21: bbraft.node.v1.ListVMsRequest
+	(*ListVMsResponse)(nil),           // 22: bbraft.node.v1.ListVMsResponse
+	(*DeleteVMRequest)(nil),           // 23: bbraft.node.v1.DeleteVMRequest
+	(*DeleteVMResponse)(nil),          // 24: bbraft.node.v1.DeleteVMResponse
+	(*ExecRequest)(nil),               // 25: bbraft.node.v1.ExecRequest
+	(*Capture)(nil),                   // 26: bbraft.node.v1.Capture
+	(*ExecEvent)(nil),                 // 27: bbraft.node.v1.ExecEvent
+	(*PutFileRequest)(nil),            // 28: bbraft.node.v1.PutFileRequest
+	(*PutFileResponse)(nil),           // 29: bbraft.node.v1.PutFileResponse
+	(*SaveSnapshotRequest)(nil),       // 30: bbraft.node.v1.SaveSnapshotRequest
+	(*Snapshot)(nil),                  // 31: bbraft.node.v1.Snapshot
+	(*DeleteSnapshotRequest)(nil),     // 32: bbraft.node.v1.DeleteSnapshotRequest
+	(*DeleteSnapshotResponse)(nil),    // 33: bbraft.node.v1.DeleteSnapshotResponse
+	(*StopVMRequest)(nil),             // 34: bbraft.node.v1.StopVMRequest
+	(*StartVMRequest)(nil),            // 35: bbraft.node.v1.StartVMRequest
+	(*Process)(nil),                   // 36: bbraft.node.v1.Process
+	(*StartProcessRequest)(nil),       // 37: bbraft.node.v1.StartProcessRequest
+	(*GetProcessRequest)(nil),         // 38: bbraft.node.v1.GetProcessRequest
+	(*ProcessOutput)(nil),             // 39: bbraft.node.v1.ProcessOutput
+	(*AttachProcessRequest)(nil),      // 40: bbraft.node.v1.AttachProcessRequest
+	(*ProcessEvent)(nil),              // 41: bbraft.node.v1.ProcessEvent
+	(*KillProcessRequest)(nil),        // 42: bbraft.node.v1.KillProcessRequest
+	(*KillProcessResponse)(nil),       // 43: bbraft.node.v1.KillProcessResponse
+	(*FileInfo)(nil),                  // 44: bbraft.node.v1.FileInfo
+	(*ReadFileRequest)(nil),           // 45: bbraft.node.v1.ReadFileRequest
+	(*ReadFileResponse)(nil),          // 46: bbraft.node.v1.ReadFileResponse
+	(*StatFileRequest)(nil),           // 47: bbraft.node.v1.StatFileRequest
+	(*ListFilesRequest)(nil),          // 48: bbraft.node.v1.ListFilesRequest
+	(*ListFilesResponse)(nil),         // 49: bbraft.node.v1.ListFilesResponse
+	(*DeleteFileRequest)(nil),         // 50: bbraft.node.v1.DeleteFileRequest
+	(*DeleteFileResponse)(nil),        // 51: bbraft.node.v1.DeleteFileResponse
+	(*MakeDirRequest)(nil),            // 52: bbraft.node.v1.MakeDirRequest
+	(*MoveFileRequest)(nil),           // 53: bbraft.node.v1.MoveFileRequest
+	(*MoveFileResponse)(nil),          // 54: bbraft.node.v1.MoveFileResponse
+	(*ChmodFileRequest)(nil),          // 55: bbraft.node.v1.ChmodFileRequest
+	(*AddSSHKeyRequest)(nil),          // 56: bbraft.node.v1.AddSSHKeyRequest
+	(*SSHAccess)(nil),                 // 57: bbraft.node.v1.SSHAccess
+	(*SnapshotVMRequest)(nil),         // 58: bbraft.node.v1.SnapshotVMRequest
+	(*Generation)(nil),                // 59: bbraft.node.v1.Generation
+	(*ResetVMRequest)(nil),            // 60: bbraft.node.v1.ResetVMRequest
+	(*PortFrame)(nil),                 // 61: bbraft.node.v1.PortFrame
+	(*PortOpen)(nil),                  // 62: bbraft.node.v1.PortOpen
+	(*PortOpened)(nil),                // 63: bbraft.node.v1.PortOpened
+	(*GuestCall)(nil),                 // 64: bbraft.node.v1.GuestCall
+	(*GuestCallResult)(nil),           // 65: bbraft.node.v1.GuestCallResult
+	(*PublishPortRequest)(nil),        // 66: bbraft.node.v1.PublishPortRequest
+	(*PublishedPort)(nil),             // 67: bbraft.node.v1.PublishedPort
+	(*UnpublishPortRequest)(nil),      // 68: bbraft.node.v1.UnpublishPortRequest
+	(*UnpublishPortResponse)(nil),     // 69: bbraft.node.v1.UnpublishPortResponse
+	(*EnsureDesktopRequest)(nil),      // 70: bbraft.node.v1.EnsureDesktopRequest
+	(*Desktop)(nil),                   // 71: bbraft.node.v1.Desktop
+	(*Health)(nil),                    // 72: bbraft.node.v1.Health
+	(*OutputAck)(nil),                 // 73: bbraft.node.v1.OutputAck
+	(*OutputEvent)(nil),               // 74: bbraft.node.v1.OutputEvent
+	(*OutputStarted)(nil),             // 75: bbraft.node.v1.OutputStarted
+	(*OutputChunk)(nil),               // 76: bbraft.node.v1.OutputChunk
+	(*OutputGap)(nil),                 // 77: bbraft.node.v1.OutputGap
+	(*OutputFinished)(nil),            // 78: bbraft.node.v1.OutputFinished
+	(*ReadCommandOutputRequest)(nil),  // 79: bbraft.node.v1.ReadCommandOutputRequest
+	(*ReadCommandOutputResponse)(nil), // 80: bbraft.node.v1.ReadCommandOutputResponse
+	(*ApplyEnvironmentRequest)(nil),   // 81: bbraft.node.v1.ApplyEnvironmentRequest
+	(*SecretFile)(nil),                // 82: bbraft.node.v1.SecretFile
+	(*ApplyEnvironmentResponse)(nil),  // 83: bbraft.node.v1.ApplyEnvironmentResponse
+	(*SkippedFile)(nil),               // 84: bbraft.node.v1.SkippedFile
+	(*ListProcessesRequest)(nil),      // 85: bbraft.node.v1.ListProcessesRequest
+	(*ProcessList)(nil),               // 86: bbraft.node.v1.ProcessList
+	(*ProcessInfo)(nil),               // 87: bbraft.node.v1.ProcessInfo
+	(*SandboxStatsRequest)(nil),       // 88: bbraft.node.v1.SandboxStatsRequest
+	(*SandboxStatsResponse)(nil),      // 89: bbraft.node.v1.SandboxStatsResponse
+	(*SandboxSample)(nil),             // 90: bbraft.node.v1.SandboxSample
+	(*EraseSandboxRequest)(nil),       // 91: bbraft.node.v1.EraseSandboxRequest
+	(*EraseSandboxResponse)(nil),      // 92: bbraft.node.v1.EraseSandboxResponse
+	(*DropChunksRequest)(nil),         // 93: bbraft.node.v1.DropChunksRequest
+	(*DropChunksResponse)(nil),        // 94: bbraft.node.v1.DropChunksResponse
+	(*MemoryKey)(nil),                 // 95: bbraft.node.v1.MemoryKey
+	(*MemorySnapshot)(nil),            // 96: bbraft.node.v1.MemorySnapshot
+	(*SuspendVMRequest)(nil),          // 97: bbraft.node.v1.SuspendVMRequest
+	(*DropMemoryRequest)(nil),         // 98: bbraft.node.v1.DropMemoryRequest
+	(*DropMemoryResponse)(nil),        // 99: bbraft.node.v1.DropMemoryResponse
+	(*AssignVMRequest)(nil),           // 100: bbraft.node.v1.AssignVMRequest
+	(*OpenInspectorRequest)(nil),      // 101: bbraft.node.v1.OpenInspectorRequest
+	(*Inspector)(nil),                 // 102: bbraft.node.v1.Inspector
+	(*CloseInspectorRequest)(nil),     // 103: bbraft.node.v1.CloseInspectorRequest
+	(*CloseInspectorResponse)(nil),    // 104: bbraft.node.v1.CloseInspectorResponse
+	(*InspectTreeRequest)(nil),        // 105: bbraft.node.v1.InspectTreeRequest
+	(*InspectEntry)(nil),              // 106: bbraft.node.v1.InspectEntry
+	(*InspectSummary)(nil),            // 107: bbraft.node.v1.InspectSummary
+	(*InspectTreeResponse)(nil),       // 108: bbraft.node.v1.InspectTreeResponse
+	(*InspectReadRequest)(nil),        // 109: bbraft.node.v1.InspectReadRequest
+	(*InspectReadHeader)(nil),         // 110: bbraft.node.v1.InspectReadHeader
+	(*InspectReadResponse)(nil),       // 111: bbraft.node.v1.InspectReadResponse
+	(*InspectError)(nil),              // 112: bbraft.node.v1.InspectError
+	(*SearchFilesRequest)(nil),        // 113: bbraft.node.v1.SearchFilesRequest
+	(*SearchFilesResponse)(nil),       // 114: bbraft.node.v1.SearchFilesResponse
+	(*FindInFilesRequest)(nil),        // 115: bbraft.node.v1.FindInFilesRequest
+	(*FindMatch)(nil),                 // 116: bbraft.node.v1.FindMatch
+	(*FindInFilesResponse)(nil),       // 117: bbraft.node.v1.FindInFilesResponse
+	(*ReplaceInFilesRequest)(nil),     // 118: bbraft.node.v1.ReplaceInFilesRequest
+	(*ReplaceResult)(nil),             // 119: bbraft.node.v1.ReplaceResult
+	(*ReplaceInFilesResponse)(nil),    // 120: bbraft.node.v1.ReplaceInFilesResponse
+	(*RemoveSSHKeysRequest)(nil),      // 121: bbraft.node.v1.RemoveSSHKeysRequest
+	(*RemoveSSHKeysResponse)(nil),     // 122: bbraft.node.v1.RemoveSSHKeysResponse
+	(*SetSSHIngressRequest)(nil),      // 123: bbraft.node.v1.SetSSHIngressRequest
+	nil,                               // 124: bbraft.node.v1.CreateVMRequest.EnvEntry
+	nil,                               // 125: bbraft.node.v1.ExecRequest.EnvEntry
+	(*ExecEvent_Started)(nil),         // 126: bbraft.node.v1.ExecEvent.Started
+	(*ExecEvent_Exit)(nil),            // 127: bbraft.node.v1.ExecEvent.Exit
+	(*PutFileRequest_Header)(nil),     // 128: bbraft.node.v1.PutFileRequest.Header
+	nil,                               // 129: bbraft.node.v1.StartVMRequest.EnvEntry
+	nil,                               // 130: bbraft.node.v1.StartProcessRequest.EnvEntry
+	(*ProcessEvent_Attached)(nil),     // 131: bbraft.node.v1.ProcessEvent.Attached
+	(*ProcessEvent_Chunk)(nil),        // 132: bbraft.node.v1.ProcessEvent.Chunk
+	nil,                               // 133: bbraft.node.v1.ApplyEnvironmentRequest.EnvEntry
 }
 var file_bbraft_node_v1_node_proto_depIdxs = []int32{
-	14,  // 0: bbraft.node.v1.InfoResponse.images:type_name -> bbraft.node.v1.Image
-	30,  // 1: bbraft.node.v1.InfoResponse.snapshots:type_name -> bbraft.node.v1.Snapshot
-	15,  // 2: bbraft.node.v1.CreateVMRequest.resources:type_name -> bbraft.node.v1.Resources
-	122, // 3: bbraft.node.v1.CreateVMRequest.env:type_name -> bbraft.node.v1.CreateVMRequest.EnvEntry
-	0,   // 4: bbraft.node.v1.VM.state:type_name -> bbraft.node.v1.VMState
-	15,  // 5: bbraft.node.v1.VM.resources:type_name -> bbraft.node.v1.Resources
-	18,  // 6: bbraft.node.v1.VM.hydration:type_name -> bbraft.node.v1.Hydration
-	66,  // 7: bbraft.node.v1.VM.published_ports:type_name -> bbraft.node.v1.PublishedPort
-	71,  // 8: bbraft.node.v1.VM.health:type_name -> bbraft.node.v1.Health
-	95,  // 9: bbraft.node.v1.VM.memory:type_name -> bbraft.node.v1.MemorySnapshot
-	9,   // 10: bbraft.node.v1.VM.restored_from:type_name -> bbraft.node.v1.RestoredFrom
-	17,  // 11: bbraft.node.v1.ListVMsResponse.vms:type_name -> bbraft.node.v1.VM
-	123, // 12: bbraft.node.v1.ExecRequest.env:type_name -> bbraft.node.v1.ExecRequest.EnvEntry
-	25,  // 13: bbraft.node.v1.ExecRequest.capture:type_name -> bbraft.node.v1.Capture
-	124, // 14: bbraft.node.v1.ExecEvent.started:type_name -> bbraft.node.v1.ExecEvent.Started
-	125, // 15: bbraft.node.v1.ExecEvent.exit:type_name -> bbraft.node.v1.ExecEvent.Exit
-	126, // 16: bbraft.node.v1.PutFileRequest.header:type_name -> bbraft.node.v1.PutFileRequest.Header
-	15,  // 17: bbraft.node.v1.StartVMRequest.resources:type_name -> bbraft.node.v1.Resources
-	127, // 18: bbraft.node.v1.StartVMRequest.env:type_name -> bbraft.node.v1.StartVMRequest.EnvEntry
-	94,  // 19: bbraft.node.v1.StartVMRequest.memory:type_name -> bbraft.node.v1.MemoryKey
-	1,   // 20: bbraft.node.v1.Process.state:type_name -> bbraft.node.v1.ProcessState
-	125, // 21: bbraft.node.v1.Process.exit:type_name -> bbraft.node.v1.ExecEvent.Exit
-	128, // 22: bbraft.node.v1.StartProcessRequest.env:type_name -> bbraft.node.v1.StartProcessRequest.EnvEntry
-	25,  // 23: bbraft.node.v1.StartProcessRequest.capture:type_name -> bbraft.node.v1.Capture
-	35,  // 24: bbraft.node.v1.ProcessOutput.process:type_name -> bbraft.node.v1.Process
-	129, // 25: bbraft.node.v1.ProcessEvent.attached:type_name -> bbraft.node.v1.ProcessEvent.Attached
-	130, // 26: bbraft.node.v1.ProcessEvent.stdout:type_name -> bbraft.node.v1.ProcessEvent.Chunk
-	130, // 27: bbraft.node.v1.ProcessEvent.stderr:type_name -> bbraft.node.v1.ProcessEvent.Chunk
-	35,  // 28: bbraft.node.v1.ProcessEvent.exit:type_name -> bbraft.node.v1.Process
-	35,  // 29: bbraft.node.v1.KillProcessResponse.process:type_name -> bbraft.node.v1.Process
-	2,   // 30: bbraft.node.v1.FileInfo.type:type_name -> bbraft.node.v1.FileType
-	43,  // 31: bbraft.node.v1.ReadFileResponse.info:type_name -> bbraft.node.v1.FileInfo
-	43,  // 32: bbraft.node.v1.ListFilesResponse.entries:type_name -> bbraft.node.v1.FileInfo
-	61,  // 33: bbraft.node.v1.PortFrame.open:type_name -> bbraft.node.v1.PortOpen
-	62,  // 34: bbraft.node.v1.PortFrame.opened:type_name -> bbraft.node.v1.PortOpened
-	3,   // 35: bbraft.node.v1.PublishPortRequest.protocol:type_name -> bbraft.node.v1.Protocol
-	3,   // 36: bbraft.node.v1.PublishedPort.protocol:type_name -> bbraft.node.v1.Protocol
-	3,   // 37: bbraft.node.v1.UnpublishPortRequest.protocol:type_name -> bbraft.node.v1.Protocol
-	4,   // 38: bbraft.node.v1.EnsureDesktopRequest.view:type_name -> bbraft.node.v1.DesktopView
-	5,   // 39: bbraft.node.v1.Health.state:type_name -> bbraft.node.v1.HealthState
-	74,  // 40: bbraft.node.v1.OutputEvent.started:type_name -> bbraft.node.v1.OutputStarted
-	75,  // 41: bbraft.node.v1.OutputEvent.chunk:type_name -> bbraft.node.v1.OutputChunk
-	76,  // 42: bbraft.node.v1.OutputEvent.gap:type_name -> bbraft.node.v1.OutputGap
-	77,  // 43: bbraft.node.v1.OutputEvent.finished:type_name -> bbraft.node.v1.OutputFinished
-	6,   // 44: bbraft.node.v1.OutputChunk.stream:type_name -> bbraft.node.v1.OutputStream
-	6,   // 45: bbraft.node.v1.OutputGap.stream:type_name -> bbraft.node.v1.OutputStream
-	7,   // 46: bbraft.node.v1.OutputFinished.status:type_name -> bbraft.node.v1.CommandStatus
-	125, // 47: bbraft.node.v1.OutputFinished.exit:type_name -> bbraft.node.v1.ExecEvent.Exit
-	6,   // 48: bbraft.node.v1.ReadCommandOutputRequest.stream:type_name -> bbraft.node.v1.OutputStream
-	131, // 49: bbraft.node.v1.ApplyEnvironmentRequest.env:type_name -> bbraft.node.v1.ApplyEnvironmentRequest.EnvEntry
-	81,  // 50: bbraft.node.v1.ApplyEnvironmentRequest.files:type_name -> bbraft.node.v1.SecretFile
-	83,  // 51: bbraft.node.v1.ApplyEnvironmentResponse.skipped:type_name -> bbraft.node.v1.SkippedFile
-	8,   // 52: bbraft.node.v1.SkippedFile.reason:type_name -> bbraft.node.v1.SkipReason
-	86,  // 53: bbraft.node.v1.ProcessList.processes:type_name -> bbraft.node.v1.ProcessInfo
-	89,  // 54: bbraft.node.v1.SandboxStatsResponse.samples:type_name -> bbraft.node.v1.SandboxSample
-	86,  // 55: bbraft.node.v1.SandboxSample.processes:type_name -> bbraft.node.v1.ProcessInfo
-	94,  // 56: bbraft.node.v1.SuspendVMRequest.memory:type_name -> bbraft.node.v1.MemoryKey
-	10,  // 57: bbraft.node.v1.InspectEntry.kind:type_name -> bbraft.node.v1.EntryKind
-	105, // 58: bbraft.node.v1.InspectTreeResponse.entry:type_name -> bbraft.node.v1.InspectEntry
-	106, // 59: bbraft.node.v1.InspectTreeResponse.summary:type_name -> bbraft.node.v1.InspectSummary
-	43,  // 60: bbraft.node.v1.InspectReadHeader.info:type_name -> bbraft.node.v1.FileInfo
-	109, // 61: bbraft.node.v1.InspectReadResponse.header:type_name -> bbraft.node.v1.InspectReadHeader
-	11,  // 62: bbraft.node.v1.InspectError.reason:type_name -> bbraft.node.v1.InspectReason
-	115, // 63: bbraft.node.v1.FindInFilesResponse.matches:type_name -> bbraft.node.v1.FindMatch
-	118, // 64: bbraft.node.v1.ReplaceInFilesResponse.results:type_name -> bbraft.node.v1.ReplaceResult
-	35,  // 65: bbraft.node.v1.ProcessEvent.Attached.process:type_name -> bbraft.node.v1.Process
-	12,  // 66: bbraft.node.v1.Node.Info:input_type -> bbraft.node.v1.InfoRequest
-	16,  // 67: bbraft.node.v1.Node.CreateVM:input_type -> bbraft.node.v1.CreateVMRequest
-	19,  // 68: bbraft.node.v1.Node.GetVM:input_type -> bbraft.node.v1.GetVMRequest
-	20,  // 69: bbraft.node.v1.Node.ListVMs:input_type -> bbraft.node.v1.ListVMsRequest
-	22,  // 70: bbraft.node.v1.Node.DeleteVM:input_type -> bbraft.node.v1.DeleteVMRequest
-	24,  // 71: bbraft.node.v1.Node.Exec:input_type -> bbraft.node.v1.ExecRequest
-	27,  // 72: bbraft.node.v1.Node.PutFile:input_type -> bbraft.node.v1.PutFileRequest
-	29,  // 73: bbraft.node.v1.Node.SaveSnapshot:input_type -> bbraft.node.v1.SaveSnapshotRequest
-	31,  // 74: bbraft.node.v1.Node.DeleteSnapshot:input_type -> bbraft.node.v1.DeleteSnapshotRequest
-	33,  // 75: bbraft.node.v1.Node.StopVM:input_type -> bbraft.node.v1.StopVMRequest
-	34,  // 76: bbraft.node.v1.Node.StartVM:input_type -> bbraft.node.v1.StartVMRequest
-	36,  // 77: bbraft.node.v1.Node.StartProcess:input_type -> bbraft.node.v1.StartProcessRequest
-	37,  // 78: bbraft.node.v1.Node.GetProcess:input_type -> bbraft.node.v1.GetProcessRequest
-	39,  // 79: bbraft.node.v1.Node.AttachProcess:input_type -> bbraft.node.v1.AttachProcessRequest
-	41,  // 80: bbraft.node.v1.Node.KillProcess:input_type -> bbraft.node.v1.KillProcessRequest
-	44,  // 81: bbraft.node.v1.Node.ReadFile:input_type -> bbraft.node.v1.ReadFileRequest
-	46,  // 82: bbraft.node.v1.Node.StatFile:input_type -> bbraft.node.v1.StatFileRequest
-	47,  // 83: bbraft.node.v1.Node.ListFiles:input_type -> bbraft.node.v1.ListFilesRequest
-	49,  // 84: bbraft.node.v1.Node.DeleteFile:input_type -> bbraft.node.v1.DeleteFileRequest
-	51,  // 85: bbraft.node.v1.Node.MakeDir:input_type -> bbraft.node.v1.MakeDirRequest
-	52,  // 86: bbraft.node.v1.Node.MoveFile:input_type -> bbraft.node.v1.MoveFileRequest
-	54,  // 87: bbraft.node.v1.Node.ChmodFile:input_type -> bbraft.node.v1.ChmodFileRequest
-	55,  // 88: bbraft.node.v1.Node.AddSSHKey:input_type -> bbraft.node.v1.AddSSHKeyRequest
-	57,  // 89: bbraft.node.v1.Node.SnapshotVM:input_type -> bbraft.node.v1.SnapshotVMRequest
-	59,  // 90: bbraft.node.v1.Node.ResetVM:input_type -> bbraft.node.v1.ResetVMRequest
-	60,  // 91: bbraft.node.v1.Node.OpenPort:input_type -> bbraft.node.v1.PortFrame
-	64,  // 92: bbraft.node.v1.Node.GuestCalls:input_type -> bbraft.node.v1.GuestCallResult
-	65,  // 93: bbraft.node.v1.Node.PublishPort:input_type -> bbraft.node.v1.PublishPortRequest
-	67,  // 94: bbraft.node.v1.Node.UnpublishPort:input_type -> bbraft.node.v1.UnpublishPortRequest
-	69,  // 95: bbraft.node.v1.Node.EnsureDesktop:input_type -> bbraft.node.v1.EnsureDesktopRequest
-	72,  // 96: bbraft.node.v1.Node.CollectOutput:input_type -> bbraft.node.v1.OutputAck
-	78,  // 97: bbraft.node.v1.Node.ReadCommandOutput:input_type -> bbraft.node.v1.ReadCommandOutputRequest
-	80,  // 98: bbraft.node.v1.Node.ApplyEnvironment:input_type -> bbraft.node.v1.ApplyEnvironmentRequest
-	84,  // 99: bbraft.node.v1.Node.ListProcesses:input_type -> bbraft.node.v1.ListProcessesRequest
-	87,  // 100: bbraft.node.v1.Node.SandboxStats:input_type -> bbraft.node.v1.SandboxStatsRequest
-	90,  // 101: bbraft.node.v1.Node.EraseSandbox:input_type -> bbraft.node.v1.EraseSandboxRequest
-	92,  // 102: bbraft.node.v1.Node.DropChunks:input_type -> bbraft.node.v1.DropChunksRequest
-	96,  // 103: bbraft.node.v1.Node.SuspendVM:input_type -> bbraft.node.v1.SuspendVMRequest
-	97,  // 104: bbraft.node.v1.Node.DropMemory:input_type -> bbraft.node.v1.DropMemoryRequest
-	99,  // 105: bbraft.node.v1.Node.AssignVM:input_type -> bbraft.node.v1.AssignVMRequest
-	100, // 106: bbraft.node.v1.Node.OpenInspector:input_type -> bbraft.node.v1.OpenInspectorRequest
-	102, // 107: bbraft.node.v1.Node.CloseInspector:input_type -> bbraft.node.v1.CloseInspectorRequest
-	104, // 108: bbraft.node.v1.Node.InspectTree:input_type -> bbraft.node.v1.InspectTreeRequest
-	108, // 109: bbraft.node.v1.Node.InspectRead:input_type -> bbraft.node.v1.InspectReadRequest
-	112, // 110: bbraft.node.v1.Node.SearchFiles:input_type -> bbraft.node.v1.SearchFilesRequest
-	114, // 111: bbraft.node.v1.Node.FindInFiles:input_type -> bbraft.node.v1.FindInFilesRequest
-	117, // 112: bbraft.node.v1.Node.ReplaceInFiles:input_type -> bbraft.node.v1.ReplaceInFilesRequest
-	120, // 113: bbraft.node.v1.Node.RemoveSSHKeys:input_type -> bbraft.node.v1.RemoveSSHKeysRequest
-	13,  // 114: bbraft.node.v1.Node.Info:output_type -> bbraft.node.v1.InfoResponse
-	17,  // 115: bbraft.node.v1.Node.CreateVM:output_type -> bbraft.node.v1.VM
-	17,  // 116: bbraft.node.v1.Node.GetVM:output_type -> bbraft.node.v1.VM
-	21,  // 117: bbraft.node.v1.Node.ListVMs:output_type -> bbraft.node.v1.ListVMsResponse
-	23,  // 118: bbraft.node.v1.Node.DeleteVM:output_type -> bbraft.node.v1.DeleteVMResponse
-	26,  // 119: bbraft.node.v1.Node.Exec:output_type -> bbraft.node.v1.ExecEvent
-	28,  // 120: bbraft.node.v1.Node.PutFile:output_type -> bbraft.node.v1.PutFileResponse
-	30,  // 121: bbraft.node.v1.Node.SaveSnapshot:output_type -> bbraft.node.v1.Snapshot
-	32,  // 122: bbraft.node.v1.Node.DeleteSnapshot:output_type -> bbraft.node.v1.DeleteSnapshotResponse
-	17,  // 123: bbraft.node.v1.Node.StopVM:output_type -> bbraft.node.v1.VM
-	17,  // 124: bbraft.node.v1.Node.StartVM:output_type -> bbraft.node.v1.VM
-	35,  // 125: bbraft.node.v1.Node.StartProcess:output_type -> bbraft.node.v1.Process
-	38,  // 126: bbraft.node.v1.Node.GetProcess:output_type -> bbraft.node.v1.ProcessOutput
-	40,  // 127: bbraft.node.v1.Node.AttachProcess:output_type -> bbraft.node.v1.ProcessEvent
-	42,  // 128: bbraft.node.v1.Node.KillProcess:output_type -> bbraft.node.v1.KillProcessResponse
-	45,  // 129: bbraft.node.v1.Node.ReadFile:output_type -> bbraft.node.v1.ReadFileResponse
-	43,  // 130: bbraft.node.v1.Node.StatFile:output_type -> bbraft.node.v1.FileInfo
-	48,  // 131: bbraft.node.v1.Node.ListFiles:output_type -> bbraft.node.v1.ListFilesResponse
-	50,  // 132: bbraft.node.v1.Node.DeleteFile:output_type -> bbraft.node.v1.DeleteFileResponse
-	43,  // 133: bbraft.node.v1.Node.MakeDir:output_type -> bbraft.node.v1.FileInfo
-	53,  // 134: bbraft.node.v1.Node.MoveFile:output_type -> bbraft.node.v1.MoveFileResponse
-	43,  // 135: bbraft.node.v1.Node.ChmodFile:output_type -> bbraft.node.v1.FileInfo
-	56,  // 136: bbraft.node.v1.Node.AddSSHKey:output_type -> bbraft.node.v1.SSHAccess
-	58,  // 137: bbraft.node.v1.Node.SnapshotVM:output_type -> bbraft.node.v1.Generation
-	17,  // 138: bbraft.node.v1.Node.ResetVM:output_type -> bbraft.node.v1.VM
-	60,  // 139: bbraft.node.v1.Node.OpenPort:output_type -> bbraft.node.v1.PortFrame
-	63,  // 140: bbraft.node.v1.Node.GuestCalls:output_type -> bbraft.node.v1.GuestCall
-	66,  // 141: bbraft.node.v1.Node.PublishPort:output_type -> bbraft.node.v1.PublishedPort
-	68,  // 142: bbraft.node.v1.Node.UnpublishPort:output_type -> bbraft.node.v1.UnpublishPortResponse
-	70,  // 143: bbraft.node.v1.Node.EnsureDesktop:output_type -> bbraft.node.v1.Desktop
-	73,  // 144: bbraft.node.v1.Node.CollectOutput:output_type -> bbraft.node.v1.OutputEvent
-	79,  // 145: bbraft.node.v1.Node.ReadCommandOutput:output_type -> bbraft.node.v1.ReadCommandOutputResponse
-	82,  // 146: bbraft.node.v1.Node.ApplyEnvironment:output_type -> bbraft.node.v1.ApplyEnvironmentResponse
-	85,  // 147: bbraft.node.v1.Node.ListProcesses:output_type -> bbraft.node.v1.ProcessList
-	88,  // 148: bbraft.node.v1.Node.SandboxStats:output_type -> bbraft.node.v1.SandboxStatsResponse
-	91,  // 149: bbraft.node.v1.Node.EraseSandbox:output_type -> bbraft.node.v1.EraseSandboxResponse
-	93,  // 150: bbraft.node.v1.Node.DropChunks:output_type -> bbraft.node.v1.DropChunksResponse
-	17,  // 151: bbraft.node.v1.Node.SuspendVM:output_type -> bbraft.node.v1.VM
-	98,  // 152: bbraft.node.v1.Node.DropMemory:output_type -> bbraft.node.v1.DropMemoryResponse
-	17,  // 153: bbraft.node.v1.Node.AssignVM:output_type -> bbraft.node.v1.VM
-	101, // 154: bbraft.node.v1.Node.OpenInspector:output_type -> bbraft.node.v1.Inspector
-	103, // 155: bbraft.node.v1.Node.CloseInspector:output_type -> bbraft.node.v1.CloseInspectorResponse
-	107, // 156: bbraft.node.v1.Node.InspectTree:output_type -> bbraft.node.v1.InspectTreeResponse
-	110, // 157: bbraft.node.v1.Node.InspectRead:output_type -> bbraft.node.v1.InspectReadResponse
-	113, // 158: bbraft.node.v1.Node.SearchFiles:output_type -> bbraft.node.v1.SearchFilesResponse
-	116, // 159: bbraft.node.v1.Node.FindInFiles:output_type -> bbraft.node.v1.FindInFilesResponse
-	119, // 160: bbraft.node.v1.Node.ReplaceInFiles:output_type -> bbraft.node.v1.ReplaceInFilesResponse
-	121, // 161: bbraft.node.v1.Node.RemoveSSHKeys:output_type -> bbraft.node.v1.RemoveSSHKeysResponse
-	114, // [114:162] is the sub-list for method output_type
-	66,  // [66:114] is the sub-list for method input_type
-	66,  // [66:66] is the sub-list for extension type_name
-	66,  // [66:66] is the sub-list for extension extendee
-	0,   // [0:66] is the sub-list for field type_name
+	15,  // 0: bbraft.node.v1.InfoResponse.images:type_name -> bbraft.node.v1.Image
+	31,  // 1: bbraft.node.v1.InfoResponse.snapshots:type_name -> bbraft.node.v1.Snapshot
+	0,   // 2: bbraft.node.v1.InfoResponse.vsock_kick_fix:type_name -> bbraft.node.v1.VsockKickFix
+	16,  // 3: bbraft.node.v1.CreateVMRequest.resources:type_name -> bbraft.node.v1.Resources
+	124, // 4: bbraft.node.v1.CreateVMRequest.env:type_name -> bbraft.node.v1.CreateVMRequest.EnvEntry
+	1,   // 5: bbraft.node.v1.VM.state:type_name -> bbraft.node.v1.VMState
+	16,  // 6: bbraft.node.v1.VM.resources:type_name -> bbraft.node.v1.Resources
+	19,  // 7: bbraft.node.v1.VM.hydration:type_name -> bbraft.node.v1.Hydration
+	67,  // 8: bbraft.node.v1.VM.published_ports:type_name -> bbraft.node.v1.PublishedPort
+	72,  // 9: bbraft.node.v1.VM.health:type_name -> bbraft.node.v1.Health
+	96,  // 10: bbraft.node.v1.VM.memory:type_name -> bbraft.node.v1.MemorySnapshot
+	10,  // 11: bbraft.node.v1.VM.restored_from:type_name -> bbraft.node.v1.RestoredFrom
+	18,  // 12: bbraft.node.v1.ListVMsResponse.vms:type_name -> bbraft.node.v1.VM
+	125, // 13: bbraft.node.v1.ExecRequest.env:type_name -> bbraft.node.v1.ExecRequest.EnvEntry
+	26,  // 14: bbraft.node.v1.ExecRequest.capture:type_name -> bbraft.node.v1.Capture
+	126, // 15: bbraft.node.v1.ExecEvent.started:type_name -> bbraft.node.v1.ExecEvent.Started
+	127, // 16: bbraft.node.v1.ExecEvent.exit:type_name -> bbraft.node.v1.ExecEvent.Exit
+	128, // 17: bbraft.node.v1.PutFileRequest.header:type_name -> bbraft.node.v1.PutFileRequest.Header
+	16,  // 18: bbraft.node.v1.StartVMRequest.resources:type_name -> bbraft.node.v1.Resources
+	129, // 19: bbraft.node.v1.StartVMRequest.env:type_name -> bbraft.node.v1.StartVMRequest.EnvEntry
+	95,  // 20: bbraft.node.v1.StartVMRequest.memory:type_name -> bbraft.node.v1.MemoryKey
+	2,   // 21: bbraft.node.v1.Process.state:type_name -> bbraft.node.v1.ProcessState
+	127, // 22: bbraft.node.v1.Process.exit:type_name -> bbraft.node.v1.ExecEvent.Exit
+	130, // 23: bbraft.node.v1.StartProcessRequest.env:type_name -> bbraft.node.v1.StartProcessRequest.EnvEntry
+	26,  // 24: bbraft.node.v1.StartProcessRequest.capture:type_name -> bbraft.node.v1.Capture
+	36,  // 25: bbraft.node.v1.ProcessOutput.process:type_name -> bbraft.node.v1.Process
+	131, // 26: bbraft.node.v1.ProcessEvent.attached:type_name -> bbraft.node.v1.ProcessEvent.Attached
+	132, // 27: bbraft.node.v1.ProcessEvent.stdout:type_name -> bbraft.node.v1.ProcessEvent.Chunk
+	132, // 28: bbraft.node.v1.ProcessEvent.stderr:type_name -> bbraft.node.v1.ProcessEvent.Chunk
+	36,  // 29: bbraft.node.v1.ProcessEvent.exit:type_name -> bbraft.node.v1.Process
+	36,  // 30: bbraft.node.v1.KillProcessResponse.process:type_name -> bbraft.node.v1.Process
+	3,   // 31: bbraft.node.v1.FileInfo.type:type_name -> bbraft.node.v1.FileType
+	44,  // 32: bbraft.node.v1.ReadFileResponse.info:type_name -> bbraft.node.v1.FileInfo
+	44,  // 33: bbraft.node.v1.ListFilesResponse.entries:type_name -> bbraft.node.v1.FileInfo
+	62,  // 34: bbraft.node.v1.PortFrame.open:type_name -> bbraft.node.v1.PortOpen
+	63,  // 35: bbraft.node.v1.PortFrame.opened:type_name -> bbraft.node.v1.PortOpened
+	4,   // 36: bbraft.node.v1.PublishPortRequest.protocol:type_name -> bbraft.node.v1.Protocol
+	4,   // 37: bbraft.node.v1.PublishedPort.protocol:type_name -> bbraft.node.v1.Protocol
+	4,   // 38: bbraft.node.v1.UnpublishPortRequest.protocol:type_name -> bbraft.node.v1.Protocol
+	5,   // 39: bbraft.node.v1.EnsureDesktopRequest.view:type_name -> bbraft.node.v1.DesktopView
+	6,   // 40: bbraft.node.v1.Health.state:type_name -> bbraft.node.v1.HealthState
+	75,  // 41: bbraft.node.v1.OutputEvent.started:type_name -> bbraft.node.v1.OutputStarted
+	76,  // 42: bbraft.node.v1.OutputEvent.chunk:type_name -> bbraft.node.v1.OutputChunk
+	77,  // 43: bbraft.node.v1.OutputEvent.gap:type_name -> bbraft.node.v1.OutputGap
+	78,  // 44: bbraft.node.v1.OutputEvent.finished:type_name -> bbraft.node.v1.OutputFinished
+	7,   // 45: bbraft.node.v1.OutputChunk.stream:type_name -> bbraft.node.v1.OutputStream
+	7,   // 46: bbraft.node.v1.OutputGap.stream:type_name -> bbraft.node.v1.OutputStream
+	8,   // 47: bbraft.node.v1.OutputFinished.status:type_name -> bbraft.node.v1.CommandStatus
+	127, // 48: bbraft.node.v1.OutputFinished.exit:type_name -> bbraft.node.v1.ExecEvent.Exit
+	7,   // 49: bbraft.node.v1.ReadCommandOutputRequest.stream:type_name -> bbraft.node.v1.OutputStream
+	133, // 50: bbraft.node.v1.ApplyEnvironmentRequest.env:type_name -> bbraft.node.v1.ApplyEnvironmentRequest.EnvEntry
+	82,  // 51: bbraft.node.v1.ApplyEnvironmentRequest.files:type_name -> bbraft.node.v1.SecretFile
+	84,  // 52: bbraft.node.v1.ApplyEnvironmentResponse.skipped:type_name -> bbraft.node.v1.SkippedFile
+	9,   // 53: bbraft.node.v1.SkippedFile.reason:type_name -> bbraft.node.v1.SkipReason
+	87,  // 54: bbraft.node.v1.ProcessList.processes:type_name -> bbraft.node.v1.ProcessInfo
+	90,  // 55: bbraft.node.v1.SandboxStatsResponse.samples:type_name -> bbraft.node.v1.SandboxSample
+	87,  // 56: bbraft.node.v1.SandboxSample.processes:type_name -> bbraft.node.v1.ProcessInfo
+	95,  // 57: bbraft.node.v1.SuspendVMRequest.memory:type_name -> bbraft.node.v1.MemoryKey
+	11,  // 58: bbraft.node.v1.InspectEntry.kind:type_name -> bbraft.node.v1.EntryKind
+	106, // 59: bbraft.node.v1.InspectTreeResponse.entry:type_name -> bbraft.node.v1.InspectEntry
+	107, // 60: bbraft.node.v1.InspectTreeResponse.summary:type_name -> bbraft.node.v1.InspectSummary
+	44,  // 61: bbraft.node.v1.InspectReadHeader.info:type_name -> bbraft.node.v1.FileInfo
+	110, // 62: bbraft.node.v1.InspectReadResponse.header:type_name -> bbraft.node.v1.InspectReadHeader
+	12,  // 63: bbraft.node.v1.InspectError.reason:type_name -> bbraft.node.v1.InspectReason
+	116, // 64: bbraft.node.v1.FindInFilesResponse.matches:type_name -> bbraft.node.v1.FindMatch
+	119, // 65: bbraft.node.v1.ReplaceInFilesResponse.results:type_name -> bbraft.node.v1.ReplaceResult
+	36,  // 66: bbraft.node.v1.ProcessEvent.Attached.process:type_name -> bbraft.node.v1.Process
+	13,  // 67: bbraft.node.v1.Node.Info:input_type -> bbraft.node.v1.InfoRequest
+	17,  // 68: bbraft.node.v1.Node.CreateVM:input_type -> bbraft.node.v1.CreateVMRequest
+	20,  // 69: bbraft.node.v1.Node.GetVM:input_type -> bbraft.node.v1.GetVMRequest
+	21,  // 70: bbraft.node.v1.Node.ListVMs:input_type -> bbraft.node.v1.ListVMsRequest
+	23,  // 71: bbraft.node.v1.Node.DeleteVM:input_type -> bbraft.node.v1.DeleteVMRequest
+	25,  // 72: bbraft.node.v1.Node.Exec:input_type -> bbraft.node.v1.ExecRequest
+	28,  // 73: bbraft.node.v1.Node.PutFile:input_type -> bbraft.node.v1.PutFileRequest
+	30,  // 74: bbraft.node.v1.Node.SaveSnapshot:input_type -> bbraft.node.v1.SaveSnapshotRequest
+	32,  // 75: bbraft.node.v1.Node.DeleteSnapshot:input_type -> bbraft.node.v1.DeleteSnapshotRequest
+	34,  // 76: bbraft.node.v1.Node.StopVM:input_type -> bbraft.node.v1.StopVMRequest
+	35,  // 77: bbraft.node.v1.Node.StartVM:input_type -> bbraft.node.v1.StartVMRequest
+	37,  // 78: bbraft.node.v1.Node.StartProcess:input_type -> bbraft.node.v1.StartProcessRequest
+	38,  // 79: bbraft.node.v1.Node.GetProcess:input_type -> bbraft.node.v1.GetProcessRequest
+	40,  // 80: bbraft.node.v1.Node.AttachProcess:input_type -> bbraft.node.v1.AttachProcessRequest
+	42,  // 81: bbraft.node.v1.Node.KillProcess:input_type -> bbraft.node.v1.KillProcessRequest
+	45,  // 82: bbraft.node.v1.Node.ReadFile:input_type -> bbraft.node.v1.ReadFileRequest
+	47,  // 83: bbraft.node.v1.Node.StatFile:input_type -> bbraft.node.v1.StatFileRequest
+	48,  // 84: bbraft.node.v1.Node.ListFiles:input_type -> bbraft.node.v1.ListFilesRequest
+	50,  // 85: bbraft.node.v1.Node.DeleteFile:input_type -> bbraft.node.v1.DeleteFileRequest
+	52,  // 86: bbraft.node.v1.Node.MakeDir:input_type -> bbraft.node.v1.MakeDirRequest
+	53,  // 87: bbraft.node.v1.Node.MoveFile:input_type -> bbraft.node.v1.MoveFileRequest
+	55,  // 88: bbraft.node.v1.Node.ChmodFile:input_type -> bbraft.node.v1.ChmodFileRequest
+	56,  // 89: bbraft.node.v1.Node.AddSSHKey:input_type -> bbraft.node.v1.AddSSHKeyRequest
+	58,  // 90: bbraft.node.v1.Node.SnapshotVM:input_type -> bbraft.node.v1.SnapshotVMRequest
+	60,  // 91: bbraft.node.v1.Node.ResetVM:input_type -> bbraft.node.v1.ResetVMRequest
+	61,  // 92: bbraft.node.v1.Node.OpenPort:input_type -> bbraft.node.v1.PortFrame
+	65,  // 93: bbraft.node.v1.Node.GuestCalls:input_type -> bbraft.node.v1.GuestCallResult
+	66,  // 94: bbraft.node.v1.Node.PublishPort:input_type -> bbraft.node.v1.PublishPortRequest
+	68,  // 95: bbraft.node.v1.Node.UnpublishPort:input_type -> bbraft.node.v1.UnpublishPortRequest
+	70,  // 96: bbraft.node.v1.Node.EnsureDesktop:input_type -> bbraft.node.v1.EnsureDesktopRequest
+	73,  // 97: bbraft.node.v1.Node.CollectOutput:input_type -> bbraft.node.v1.OutputAck
+	79,  // 98: bbraft.node.v1.Node.ReadCommandOutput:input_type -> bbraft.node.v1.ReadCommandOutputRequest
+	81,  // 99: bbraft.node.v1.Node.ApplyEnvironment:input_type -> bbraft.node.v1.ApplyEnvironmentRequest
+	85,  // 100: bbraft.node.v1.Node.ListProcesses:input_type -> bbraft.node.v1.ListProcessesRequest
+	88,  // 101: bbraft.node.v1.Node.SandboxStats:input_type -> bbraft.node.v1.SandboxStatsRequest
+	91,  // 102: bbraft.node.v1.Node.EraseSandbox:input_type -> bbraft.node.v1.EraseSandboxRequest
+	93,  // 103: bbraft.node.v1.Node.DropChunks:input_type -> bbraft.node.v1.DropChunksRequest
+	97,  // 104: bbraft.node.v1.Node.SuspendVM:input_type -> bbraft.node.v1.SuspendVMRequest
+	98,  // 105: bbraft.node.v1.Node.DropMemory:input_type -> bbraft.node.v1.DropMemoryRequest
+	100, // 106: bbraft.node.v1.Node.AssignVM:input_type -> bbraft.node.v1.AssignVMRequest
+	101, // 107: bbraft.node.v1.Node.OpenInspector:input_type -> bbraft.node.v1.OpenInspectorRequest
+	103, // 108: bbraft.node.v1.Node.CloseInspector:input_type -> bbraft.node.v1.CloseInspectorRequest
+	105, // 109: bbraft.node.v1.Node.InspectTree:input_type -> bbraft.node.v1.InspectTreeRequest
+	109, // 110: bbraft.node.v1.Node.InspectRead:input_type -> bbraft.node.v1.InspectReadRequest
+	113, // 111: bbraft.node.v1.Node.SearchFiles:input_type -> bbraft.node.v1.SearchFilesRequest
+	115, // 112: bbraft.node.v1.Node.FindInFiles:input_type -> bbraft.node.v1.FindInFilesRequest
+	118, // 113: bbraft.node.v1.Node.ReplaceInFiles:input_type -> bbraft.node.v1.ReplaceInFilesRequest
+	121, // 114: bbraft.node.v1.Node.RemoveSSHKeys:input_type -> bbraft.node.v1.RemoveSSHKeysRequest
+	123, // 115: bbraft.node.v1.Node.SetSSHIngress:input_type -> bbraft.node.v1.SetSSHIngressRequest
+	14,  // 116: bbraft.node.v1.Node.Info:output_type -> bbraft.node.v1.InfoResponse
+	18,  // 117: bbraft.node.v1.Node.CreateVM:output_type -> bbraft.node.v1.VM
+	18,  // 118: bbraft.node.v1.Node.GetVM:output_type -> bbraft.node.v1.VM
+	22,  // 119: bbraft.node.v1.Node.ListVMs:output_type -> bbraft.node.v1.ListVMsResponse
+	24,  // 120: bbraft.node.v1.Node.DeleteVM:output_type -> bbraft.node.v1.DeleteVMResponse
+	27,  // 121: bbraft.node.v1.Node.Exec:output_type -> bbraft.node.v1.ExecEvent
+	29,  // 122: bbraft.node.v1.Node.PutFile:output_type -> bbraft.node.v1.PutFileResponse
+	31,  // 123: bbraft.node.v1.Node.SaveSnapshot:output_type -> bbraft.node.v1.Snapshot
+	33,  // 124: bbraft.node.v1.Node.DeleteSnapshot:output_type -> bbraft.node.v1.DeleteSnapshotResponse
+	18,  // 125: bbraft.node.v1.Node.StopVM:output_type -> bbraft.node.v1.VM
+	18,  // 126: bbraft.node.v1.Node.StartVM:output_type -> bbraft.node.v1.VM
+	36,  // 127: bbraft.node.v1.Node.StartProcess:output_type -> bbraft.node.v1.Process
+	39,  // 128: bbraft.node.v1.Node.GetProcess:output_type -> bbraft.node.v1.ProcessOutput
+	41,  // 129: bbraft.node.v1.Node.AttachProcess:output_type -> bbraft.node.v1.ProcessEvent
+	43,  // 130: bbraft.node.v1.Node.KillProcess:output_type -> bbraft.node.v1.KillProcessResponse
+	46,  // 131: bbraft.node.v1.Node.ReadFile:output_type -> bbraft.node.v1.ReadFileResponse
+	44,  // 132: bbraft.node.v1.Node.StatFile:output_type -> bbraft.node.v1.FileInfo
+	49,  // 133: bbraft.node.v1.Node.ListFiles:output_type -> bbraft.node.v1.ListFilesResponse
+	51,  // 134: bbraft.node.v1.Node.DeleteFile:output_type -> bbraft.node.v1.DeleteFileResponse
+	44,  // 135: bbraft.node.v1.Node.MakeDir:output_type -> bbraft.node.v1.FileInfo
+	54,  // 136: bbraft.node.v1.Node.MoveFile:output_type -> bbraft.node.v1.MoveFileResponse
+	44,  // 137: bbraft.node.v1.Node.ChmodFile:output_type -> bbraft.node.v1.FileInfo
+	57,  // 138: bbraft.node.v1.Node.AddSSHKey:output_type -> bbraft.node.v1.SSHAccess
+	59,  // 139: bbraft.node.v1.Node.SnapshotVM:output_type -> bbraft.node.v1.Generation
+	18,  // 140: bbraft.node.v1.Node.ResetVM:output_type -> bbraft.node.v1.VM
+	61,  // 141: bbraft.node.v1.Node.OpenPort:output_type -> bbraft.node.v1.PortFrame
+	64,  // 142: bbraft.node.v1.Node.GuestCalls:output_type -> bbraft.node.v1.GuestCall
+	67,  // 143: bbraft.node.v1.Node.PublishPort:output_type -> bbraft.node.v1.PublishedPort
+	69,  // 144: bbraft.node.v1.Node.UnpublishPort:output_type -> bbraft.node.v1.UnpublishPortResponse
+	71,  // 145: bbraft.node.v1.Node.EnsureDesktop:output_type -> bbraft.node.v1.Desktop
+	74,  // 146: bbraft.node.v1.Node.CollectOutput:output_type -> bbraft.node.v1.OutputEvent
+	80,  // 147: bbraft.node.v1.Node.ReadCommandOutput:output_type -> bbraft.node.v1.ReadCommandOutputResponse
+	83,  // 148: bbraft.node.v1.Node.ApplyEnvironment:output_type -> bbraft.node.v1.ApplyEnvironmentResponse
+	86,  // 149: bbraft.node.v1.Node.ListProcesses:output_type -> bbraft.node.v1.ProcessList
+	89,  // 150: bbraft.node.v1.Node.SandboxStats:output_type -> bbraft.node.v1.SandboxStatsResponse
+	92,  // 151: bbraft.node.v1.Node.EraseSandbox:output_type -> bbraft.node.v1.EraseSandboxResponse
+	94,  // 152: bbraft.node.v1.Node.DropChunks:output_type -> bbraft.node.v1.DropChunksResponse
+	18,  // 153: bbraft.node.v1.Node.SuspendVM:output_type -> bbraft.node.v1.VM
+	99,  // 154: bbraft.node.v1.Node.DropMemory:output_type -> bbraft.node.v1.DropMemoryResponse
+	18,  // 155: bbraft.node.v1.Node.AssignVM:output_type -> bbraft.node.v1.VM
+	102, // 156: bbraft.node.v1.Node.OpenInspector:output_type -> bbraft.node.v1.Inspector
+	104, // 157: bbraft.node.v1.Node.CloseInspector:output_type -> bbraft.node.v1.CloseInspectorResponse
+	108, // 158: bbraft.node.v1.Node.InspectTree:output_type -> bbraft.node.v1.InspectTreeResponse
+	111, // 159: bbraft.node.v1.Node.InspectRead:output_type -> bbraft.node.v1.InspectReadResponse
+	114, // 160: bbraft.node.v1.Node.SearchFiles:output_type -> bbraft.node.v1.SearchFilesResponse
+	117, // 161: bbraft.node.v1.Node.FindInFiles:output_type -> bbraft.node.v1.FindInFilesResponse
+	120, // 162: bbraft.node.v1.Node.ReplaceInFiles:output_type -> bbraft.node.v1.ReplaceInFilesResponse
+	122, // 163: bbraft.node.v1.Node.RemoveSSHKeys:output_type -> bbraft.node.v1.RemoveSSHKeysResponse
+	18,  // 164: bbraft.node.v1.Node.SetSSHIngress:output_type -> bbraft.node.v1.VM
+	116, // [116:165] is the sub-list for method output_type
+	67,  // [67:116] is the sub-list for method input_type
+	67,  // [67:67] is the sub-list for extension type_name
+	67,  // [67:67] is the sub-list for extension extendee
+	0,   // [0:67] is the sub-list for field type_name
 }
 
 func init() { file_bbraft_node_v1_node_proto_init() }
@@ -10146,14 +10342,14 @@ func file_bbraft_node_v1_node_proto_init() {
 		(*InspectReadResponse_Header)(nil),
 		(*InspectReadResponse_Data)(nil),
 	}
-	file_bbraft_node_v1_node_proto_msgTypes[113].OneofWrappers = []any{}
+	file_bbraft_node_v1_node_proto_msgTypes[114].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_bbraft_node_v1_node_proto_rawDesc), len(file_bbraft_node_v1_node_proto_rawDesc)),
-			NumEnums:      12,
-			NumMessages:   120,
+			NumEnums:      13,
+			NumMessages:   121,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

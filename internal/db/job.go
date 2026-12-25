@@ -53,6 +53,12 @@ const (
 	// key row is already gone when the job is queued: the file is unreadable
 	// either way, and this only gives its disk space back.
 	JobMemoryDrop JobKind = "sandbox.memory_drop"
+
+	// JobAccess makes who can get into a running sandbox what it should be now:
+	// it removes the SSH keys of people who may not use it any more, and takes
+	// back or gives again its raw ports when its account is suspended or not. It
+	// has no payload: the rows say what is due.
+	JobAccess JobKind = "sandbox.access"
 )
 
 // JobState is the queue lifecycle of one job.

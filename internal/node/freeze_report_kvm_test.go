@@ -1,7 +1,9 @@
 package node
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/nathabonfim59/bamboo-raft/internal/ids"
 	"github.com/nathabonfim59/bamboo-raft/internal/node/qemu"
+	"github.com/nathabonfim59/bamboo-raft/internal/node/qmp"
 	"github.com/nathabonfim59/bamboo-raft/internal/nodetest"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/guestv1"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
@@ -52,6 +55,8 @@ type kvmFreezeReporter struct {
 	// cidOf, when set, finds a VM's CID instead of m: the jailed acceptance
 	// has no Manager in its process (jail_kvm_freeze_test.go).
 	cidOf func(id string) (uint32, error)
+	// trace, when set, is what the node says of its snapshots.
+	trace *kvmSnapshotTrace
 
 	binOnce sync.Once
 	bin     string
@@ -115,8 +120,11 @@ func (r *kvmFreezeReporter) Ask(ctx context.Context, id, command string) (string
 
 // Ensure starts the helper in the guest when it does not answer: copied to
 // freezeReportGuestDir and run as a transient unit with memory locked. It
-// happens before the snapshot, while the disk still works.
+// happens before the snapshot, while the disk still works. It is bounded, for a
+// guest that is silent already.
 func (r *kvmFreezeReporter) Ensure(ctx context.Context, id string) error {
+	ctx, done := context.WithTimeout(ctx, 2*time.Minute)
+	defer done()
 	pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	out, err := r.Ask(pctx, id, "ping")
 	cancel()
@@ -174,20 +182,179 @@ const freezeReportGuestDir = "/dev/shm/freezereport"
 
 // freezeReportStartScript is the guest command that installs and starts the
 // helper. The binary arrives in the working directory (PutFile) and is moved
-// by root into freezeReportGuestDir; its unit has memory locking unlimited.
+// by root into freezeReportGuestDir; its unit has memory locking unlimited. The
+// guest's kernel then takes every SysRq from the keyboard, for SysRq below.
 func freezeReportStartScript() string {
-	return `src="$PWD/freezereport.bin"; sudo -n sh -c 'umask 077 && mkdir -p ` + freezeReportGuestDir + ` && ` +
+	return `src="$PWD/freezereport.bin"; sudo -n sh -c 'umask 077 && { echo 1 > /proc/sys/kernel/sysrq || :; } && mkdir -p ` + freezeReportGuestDir + ` && ` +
 		`install -m 0700 "$1" ` + freezeReportGuestDir + `/freezereport && ` +
 		`systemd-run --quiet --unit=bbraft-freezereport -p LimitMEMLOCK=infinity ` +
 		fmt.Sprintf(`%s/freezereport -port %d' sh "$src"; rc=$?; rm -f "$src"; exit $rc`, freezeReportGuestDir, freezeReportPort)
 }
 
-// Context is the end of the guest's console and QEMU's run state. A guest
-// whose vCPUs never ran again shows "paused" or "prelaunch", a hung kernel or
-// agent shows "running".
+// Context is the end of the guest's console, QEMU's run state and the node's
+// WARN lines, which name the step the snapshot failed at. A guest whose vCPUs
+// never ran again shows "paused" or "prelaunch", a hung kernel or agent shows
+// "running".
 func (r *kvmFreezeReporter) Context(ctx context.Context, id string) string {
 	return freezeReportConsoleEnd(filepath.Join(r.m.store.VMDir(id), qemu.SerialFilename)) +
-		"== qemu run state: " + r.qemuStatus(ctx, id) + "\n"
+		"== qemu run state: " + r.qemuStatus(ctx, id) + "\n" +
+		"== node warnings\n" + silenceFilter(r.trace.Warns())
+}
+
+// process returns the QEMU of VM id and the QMP connection the node uses.
+func (r *kvmFreezeReporter) process(id string) (VMProcess, *qmp.Client, error) {
+	if r.m == nil {
+		return nil, nil, errors.New("the node is not in this process")
+	}
+	v, err := r.m.lookup(id)
+	if err != nil {
+		return nil, nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.process == nil {
+		return nil, nil, fmt.Errorf("sandbox %s has no QEMU", id)
+	}
+	q := cmp.Or(v.snapshotClient, qmpOf(v.process))
+	if q == nil {
+		return nil, nil, fmt.Errorf("sandbox %s has no QMP connection", id)
+	}
+	return v.process, q, nil
+}
+
+// Silent says whether the guest of VM id leaves pings unanswered while its
+// QEMU runs. It needs the node in this process: the jailed acceptance, which
+// cannot tell a paused VM from a silent one, never reports a silence.
+func (r *kvmFreezeReporter) Silent(ctx context.Context, id string) bool {
+	_, q, err := r.process(id)
+	if err != nil {
+		return false
+	}
+	return silentGuest(ctx, silenceTries, func(ctx context.Context) bool {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		var st struct {
+			Running bool `json:"running"`
+		}
+		// A QEMU that does not answer either is no paused VM.
+		return q.Execute(ctx, "query-status", nil, &st) == nil && !st.Running
+	}, func(ctx context.Context) error {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, err := r.Ask(ctx, id, "ping")
+		return err
+	})
+}
+
+// Host is the record of VM id, taken without its guest: whether FIFREEZE had
+// returned, QEMU's view of the vCPUs and of vhost-vsock, QEMU's threads and
+// their kernel stacks, its stderr, the host's load, pressure, memory and kernel
+// log, and the end of the console.
+func (r *kvmFreezeReporter) Host(ctx context.Context, id string, began time.Time) string {
+	proc, q, err := r.process(id)
+	if err != nil {
+		return fmt.Sprintf("no record: %v\n", err)
+	}
+	var b strings.Builder
+	part := func(name, text string) {
+		fmt.Fprintf(&b, "== %s\n%s", name, text)
+		if !strings.HasSuffix(text, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	part("the first Freeze", r.trace.Freeze(began))
+	mem := fmt.Sprintf("/proc/%d/mem", proc.PID())
+	text, vcpus := silenceQMP(ctx, q, func(ctx context.Context, addr uint64) (uint16, error) {
+		return silencePeekMem(ctx, true, mem, addr)
+	})
+	part("QMP", text)
+	part("QEMU's threads (CPU time in clock ticks, and what one second added)",
+		silenceThreads("/proc", proc.PID(), vcpus, func() { time.Sleep(time.Second) }))
+	part("kernel stacks of QEMU's threads", silenceStacks(ctx, proc.PID()))
+	if text, err = silenceQEMUStderr(proc); err != nil {
+		text = err.Error()
+	}
+	part("QEMU's stderr", text)
+	part("host", silenceHost("/proc"))
+	part("host kernel log", silenceKernelLog(ctx))
+	if text, err = freezeReportTail(filepath.Join(r.m.store.VMDir(id), qemu.SerialFilename), silenceConsoleMax); err != nil {
+		text += err.Error()
+	}
+	part("end of the console ("+qemu.SerialFilename+")", text)
+	return silenceFilter(b.String())
+}
+
+// SysRq presses Alt+SysRq and 8 (log everything), l (every CPU's stack) and w
+// (the blocked tasks) on the guest's PS/2 keyboard. The answers go to the
+// console. The log level stays: lowering it could cut answers that are still
+// being written.
+func (r *kvmFreezeReporter) SysRq(ctx context.Context, id string) error {
+	return r.pressSysRq(ctx, id, "8", "l", "w")
+}
+
+// Tasks presses Alt+SysRq and t (every task with its stack, then the busy
+// workqueues) and returns the answer from the console. It waits until the
+// console was quiet for a second after the last part began, at most
+// silenceTasksWait. The first line says how much came and how long it took.
+func (r *kvmFreezeReporter) Tasks(ctx context.Context, id string) (string, error) {
+	began := time.Now()
+	if err := r.pressSysRq(ctx, id, "8", "t"); err != nil {
+		return "", err
+	}
+	wait := silenceTasksWait
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline))
+	}
+	size, grew := 0, began
+	console, err := freezeReportWaitConsole(filepath.Join(r.m.store.VMDir(id), qemu.SerialFilename), silenceTasksMax, wait, func(s string) bool {
+		if len(s) != size {
+			size, grew = len(s), time.Now()
+		}
+		_, done := silenceTasksCut(s)
+		return done && time.Since(grew) >= time.Second
+	})
+	text, done := silenceTasksCut(console)
+	if err == nil && !done {
+		err = fmt.Errorf("its end did not come within %v", wait.Round(time.Second))
+	}
+	return silenceFilter(fmt.Sprintf("SysRq t: %d lines, %d bytes, %.1fs from the keys to the last of them\n%s\n",
+		strings.Count(text, "\n"), len(text), grew.Sub(began).Seconds(), strings.TrimSuffix(text, "\n"))), err
+}
+
+// Uptime is how long the QEMU of VM id has run.
+func (r *kvmFreezeReporter) Uptime(id string) (time.Duration, error) {
+	proc, _, err := r.process(id)
+	if err != nil {
+		return 0, err
+	}
+	return silenceUptime("/proc", proc.PID())
+}
+
+// pressSysRq presses Alt+SysRq with each key in turn. QEMU sends the SysRq key
+// for "print" while Alt is down.
+func (r *kvmFreezeReporter) pressSysRq(ctx context.Context, id string, sysrqs ...string) error {
+	_, q, err := r.process(id)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for _, key := range sysrqs {
+		var keys []map[string]string
+		for _, code := range []string{"alt", "print", key} {
+			keys = append(keys, map[string]string{"type": "qcode", "data": code})
+		}
+		if err := q.Execute(ctx, "send-key", map[string]any{"keys": keys}, nil); err != nil {
+			return fmt.Errorf("send-key %s: %w", key, err)
+		}
+		// The keys go up 100 ms later; the next ones must not mix with them.
+		select {
+		case <-time.After(500 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
 }
 
 // freezeReportConsoleEnd is the console part of a report: the last
@@ -202,7 +369,7 @@ func freezeReportConsoleEnd(serial string) string {
 			tail = rest
 		}
 	}
-	text := fmt.Sprintf("== end of the console (%s, error: %v)\n%s", qemu.SerialFilename, err, tail)
+	text := fmt.Sprintf("== end of the console (%s, error: %v)\n%s", filepath.Base(serial), err, tail)
 	if !strings.HasSuffix(text, "\n") {
 		text += "\n"
 	}
@@ -329,6 +496,48 @@ func TestKVMFreezeReport(t *testing.T) {
 		}
 		t.Logf("Thaw gave up after %v", time.Since(start).Round(time.Millisecond))
 
+		// The record of a silent guest, on this one: its agent is stopped and
+		// its root frozen, but its kernel and the helper answer. The virtio
+		// queries, root for the stacks and the SysRq keys depend on the machine
+		// and the guest's kernel: one that does not work is logged and does not
+		// fail, because a record without it is still worth having.
+		if rep.Silent(ctx, id) {
+			t.Error("a guest whose helper answers counts as silent")
+		}
+		host := rep.Host(ctx, id, time.Now())
+		t.Logf("host record (%d bytes):\n%s", len(host), host)
+		for _, want := range []string{"query-status: running (running=true)", "query-cpus-fast: cpu 0 thread ", " vCPU 0 (", " vCPU 1 (",
+			"/proc/loadavg: ", "/proc/pressure/cpu: ", "/proc/pressure/io: ", "/proc/pressure/memory: ", "/proc/meminfo: MemAvailable: ",
+			"== kernel stacks of QEMU's threads\n", "== host kernel log\n", "== end of the console (serial.log)\n"} {
+			if !strings.Contains(host, want) {
+				t.Errorf("the host record lacks %q", want)
+			}
+		}
+		part := func(name string) string {
+			_, text, _ := strings.Cut(host, "== "+name+"\n")
+			text, _, _ = strings.Cut(text, "\n== ")
+			return text
+		}
+		virtio := part("QMP")
+		for _, want := range []string{"vhost-vsock: vhost-started=true", "vhost-vsock queue 0 (rx): ", "vhost-vsock queue 1 (tx): ",
+			"vhost-vsock: event-idx=true", "\nring 0 (rx): avail.idx=", "\nring 1 (tx): avail.idx=",
+			"\nring 0 (rx): used_event=", "\nring 1 (tx): used_event="} {
+			if !strings.Contains(virtio, want) {
+				t.Logf("KVM-SILENCE unproven x-query-virtio: no %q in %q", want, virtio)
+			}
+		}
+		if strings.Contains(virtio, "=absent") {
+			t.Logf("KVM-SILENCE unproven x-query-virtio: a field QEMU does not have in %q", virtio)
+		}
+		// A frame of /proc/<pid>/stack begins with [<0>].
+		if stacks := part("kernel stacks of QEMU's threads"); !strings.Contains(stacks, "[<") {
+			t.Logf("KVM-SILENCE unproven sudo: no kernel stack in %.300q", stacks)
+		}
+		if log := part("host kernel log"); strings.HasPrefix(log, "refused: ") {
+			t.Logf("KVM-SILENCE unproven sudo: no host kernel log: %.300q", log)
+		}
+		kvmFreezeReportSysRq(t, ctx, rep, id, serial)
+
 		// What the wrapper does when a snapshot fails: the kernel part is
 		// asked at once here, the goroutines after it.
 		closed := make(chan string)
@@ -363,7 +572,57 @@ func TestKVMFreezeReport(t *testing.T) {
 		if missing := freezeReportCheck(console).Missing(); len(missing) > 0 {
 			t.Errorf("the console lacks: %s", strings.Join(missing, "; "))
 		}
+
+		// The record's last part, here at the end: it floods the console the
+		// checks above read. The log gets its start and its end only.
+		tasks, err := rep.Tasks(ctx, id)
+		if err != nil {
+			t.Logf("KVM-SILENCE unproven SysRq t: %v", err)
+		}
+		t.Logf("the tasks of a healthy guest:\n%s", freezeReportCut(tasks, 16<<10))
+		up, err := rep.Uptime(id)
+		if err != nil || up <= 0 || up > 10*time.Minute {
+			t.Errorf("the VM's uptime = %v, %v", up, err)
+		}
 	})
+}
+
+// kvmFreezeReportSysRq presses the SysRqs and looks for their answers in the
+// console file at serial, after what it held before. Without the keyboard, its
+// driver or kernel.sysrq in the guest nothing comes, which it logs.
+func kvmFreezeReportSysRq(t *testing.T, ctx context.Context, rep *kvmFreezeReporter, id, serial string) {
+	t.Helper()
+	const whole = 64 << 20
+	before, err := freezeReportTail(serial, whole)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rep.SysRq(ctx, id); err != nil {
+		t.Logf("KVM-SILENCE unproven SysRq: %v", err)
+	}
+	// The writer blocked on the frozen root is a blocked task with a stack.
+	missing := func(console string) string {
+		rest := strings.TrimPrefix(console, before)
+		for _, want := range []string{"Changing Loglevel", "Show backtrace of all active CPUs", "Show Blocked State", "Call Trace"} {
+			var ok bool
+			if _, rest, ok = strings.Cut(rest, want); !ok {
+				return want
+			}
+		}
+		return ""
+	}
+	console, err := freezeReportWaitConsole(serial, whole, 15*time.Second, func(s string) bool { return missing(s) == "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := missing(console); want != "" {
+		added := strings.TrimPrefix(console, before)
+		t.Logf("KVM-SILENCE unproven SysRq: no %q on the console within 15s; %d new bytes, the last: %q", want, len(added), added[max(0, len(added)-300):])
+	}
+	// Quiet again: a kernel line inside a framed part would break it.
+	if err := rep.pressSysRq(ctx, id, "4"); err != nil {
+		t.Logf("KVM-SILENCE unproven SysRq: 4: %v", err)
+	}
 }
 
 // TestKVMFreezeReportTiming prints the time of SaveSnapshot without and with

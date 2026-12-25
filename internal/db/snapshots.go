@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -80,7 +81,9 @@ func ValidSnapshotArtifactID(id string) bool { return snapshotArtifactPattern.Ma
 // a stopped sandbox without a local node, and the completed row records no
 // node.
 type AcceptSnapshotSaveParams struct {
-	Owner            uuid.UUID
+	Owner uuid.UUID
+	// CreatedBy is the person who saves; nil is Owner, a personal wallet.
+	CreatedBy        uuid.UUID
 	SandboxID        string
 	Name             string
 	ArtifactID       string
@@ -93,12 +96,16 @@ type AcceptSnapshotSaveParams struct {
 // saving, refuses a source that is not an own live ready/idle/running sandbox
 // (or whose stored data expired), and enqueues the leased save job. A
 // generation-backed save also takes a stopped (archived) source that has a
-// completed generation to pin. The
+// completed generation to pin. A name another member of the org holds is
+// [ErrNameTaken]: a save never replaces a snapshot its caller cannot see. The
 // previous ready generation stays untouched (non-current but ready) until the
 // new one completes.
 func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSaveParams) (SavedSnapshot, error) {
 	if p.Owner == uuid.Nil() || p.SandboxID == "" {
 		return SavedSnapshot{}, errors.New("db: accept snapshot save requires owner and sandbox id")
+	}
+	if p.CreatedBy == uuid.Nil() {
+		p.CreatedBy = p.Owner
 	}
 	if !ValidSnapshotName(p.Name) {
 		return SavedSnapshot{}, ErrInvalidSnapshotName
@@ -123,11 +130,20 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 		if err != nil {
 			return err
 		}
+		// Only a member saves into an org's wallet, and an org being deleted
+		// takes no new snapshot.
+		member, err := lockMemberCapTx(ctx, tx, p.Owner, p.CreatedBy)
+		if err != nil {
+			return err
+		}
+		if err := member.requireMember(); err != nil {
+			return err
+		}
 		// Zero data retention keeps no saved snapshot. A plain read: a save
 		// that races the enabling is ordered before it, and its snapshot is
 		// deleted by the pass that follows the enabling (or the sweep, once the
-		// save has completed).
-		if r, err := readRetentionTx(ctx, tx, p.Owner); err != nil {
+		// save has completed). The setting is the saver's, who made the source.
+		if r, err := readRetentionTx(ctx, tx, p.CreatedBy); err != nil {
 			return err
 		} else if r.ZDR() {
 			return ErrZeroDataRetention
@@ -201,6 +217,9 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 			return err
 		}
 		current := currentSnapshot(rows)
+		if current != nil && current.CreatedBy != p.CreatedBy {
+			return ErrNameTaken
+		}
 		if current != nil && current.Status == SnapshotSaving {
 			return ErrSnapshotSaveInProgress
 		}
@@ -229,18 +248,21 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 		row := tx.QueryRow(ctx, `
 			INSERT INTO saved_snapshots
 				(id, owner_id, name, sandbox_id, status, artifact_id, generation,
-				 machine_type, disk_gib, node_id, is_current, read_order)
+				 machine_type, disk_gib, node_id, is_current, read_order, created_by)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, true,
 				-- re-saving a name keeps its learned prefetch list
-				(SELECT read_order FROM saved_snapshots WHERE id = $11::uuid AND owner_id = $2))
+				(SELECT read_order FROM saved_snapshots WHERE id = $11::uuid AND owner_id = $2), $12)
 			RETURNING `+snapshotCols,
 			uuid.NewV7(), p.Owner, p.Name, p.SandboxID, SnapshotSaving,
-			p.ArtifactID, generation, machineType, diskGiB, storedNode, previousID)
+			p.ArtifactID, generation, machineType, diskGiB, storedNode, previousID, p.CreatedBy)
 		out, err = scanSnapshot(row)
 		if err != nil {
 			return fmtError("insert snapshot generation", err)
 		}
 		if err := saveDiskTx(ctx, tx, p.SandboxID, out.ID, false); err != nil {
+			return err
+		}
+		if err := saveSSHKeysTx(ctx, tx, p.SandboxID, out.ID); err != nil {
 			return err
 		}
 
@@ -276,6 +298,9 @@ func (s *Store) AcceptSnapshotSave(ctx context.Context, p AcceptSnapshotSavePara
 type AcceptSnapshotDeleteParams struct {
 	Owner uuid.UUID
 	Name  string
+	// CreatedBy, when set, deletes only a snapshot this person saved: another
+	// member's is [ErrNotFound]. Nil deletes the name whoever saved it.
+	CreatedBy uuid.UUID
 }
 
 // AcceptSnapshotDelete removes every live generation of a name. The accepted
@@ -288,6 +313,69 @@ func (s *Store) AcceptSnapshotDelete(ctx context.Context, p AcceptSnapshotDelete
 	}
 	var out SavedSnapshot
 	err := s.runTx(ctx, "accept snapshot delete", func(ctx context.Context, tx pgx.Tx) error {
+		var err error
+		out, err = s.acceptSnapshotDeleteTx(ctx, tx, p, nil)
+		return err
+	})
+	if err != nil {
+		return SavedSnapshot{}, err
+	}
+	return out, nil
+}
+
+// DeleteFormerMemberSnapshot deletes a saved snapshot of the org whose saver is
+// not a member any more, on behalf of actor, an owner or an admin: what
+// [Store.FormerMemberSnapshots] lists, deleted as [Store.AcceptSnapshotDelete]
+// deletes. The actor's role and whether the saver left are read inside the
+// delete, under the org's lock that a change of members takes, so a saver who
+// comes back or an actor who is demoted meanwhile is seen: [ErrNotFound] for a
+// name that is not a former member's, [ErrOrgRole] for an actor who does not
+// manage the org, [ErrNotOrgMember] for one who is not in it.
+func (s *Store) DeleteFormerMemberSnapshot(ctx context.Context, actor, org uuid.UUID, name string) (SavedSnapshot, error) {
+	if org == uuid.Nil() || name == "" {
+		return SavedSnapshot{}, ErrNotFound
+	}
+	var out SavedSnapshot
+	err := s.runTx(ctx, "delete a former member's snapshot", func(ctx context.Context, tx pgx.Tx) error {
+		// The org first, as a change of members and ReassignSandbox take it.
+		role, err := lockOrgChangeTx(ctx, tx, actor, org, "FOR NO KEY UPDATE")
+		if err != nil {
+			return err
+		}
+		if !role.Manages() {
+			return ErrOrgRole
+		}
+		out, err = s.acceptSnapshotDeleteTx(ctx, tx, AcceptSnapshotDeleteParams{Owner: org, Name: name},
+			func(current SavedSnapshot, rows []SavedSnapshot) error {
+				listed := slices.ContainsFunc(rows, func(row SavedSnapshot) bool {
+					return row.DeletedAt == nil && row.RetiredAt == nil && row.CreatedBy == current.CreatedBy &&
+						(row.Status == SnapshotSaving || row.Status == SnapshotReady)
+				})
+				if !listed {
+					return ErrNotFound
+				}
+				switch _, err := memberRoleTx(ctx, tx, org, current.CreatedBy); {
+				case err == nil:
+					return ErrNotFound
+				case !errors.Is(err, ErrNotFound):
+					return err
+				}
+				return nil
+			})
+		return err
+	})
+	if err != nil {
+		return SavedSnapshot{}, err
+	}
+	return out, nil
+}
+
+// acceptSnapshotDeleteTx is the delete of [Store.AcceptSnapshotDelete] in tx.
+// check, when set, may refuse the name's current row once it is locked.
+func (s *Store) acceptSnapshotDeleteTx(ctx context.Context, tx pgx.Tx, p AcceptSnapshotDeleteParams,
+	check func(current SavedSnapshot, rows []SavedSnapshot) error) (SavedSnapshot, error) {
+	var out SavedSnapshot
+	err := func() error {
 		if err := lockSnapshotNameTx(ctx, tx, p.Owner, p.Name); err != nil {
 			return err
 		}
@@ -296,8 +384,13 @@ func (s *Store) AcceptSnapshotDelete(ctx context.Context, p AcceptSnapshotDelete
 			return err
 		}
 		current := currentSnapshot(rows)
-		if current == nil {
+		if current == nil || p.CreatedBy != uuid.Nil() && current.CreatedBy != p.CreatedBy {
 			return ErrNotFound
+		}
+		if check != nil {
+			if err := check(*current, rows); err != nil {
+				return err
+			}
 		}
 		if current.Status == SnapshotSaving {
 			return ErrSnapshotSaveInProgress
@@ -358,7 +451,7 @@ func (s *Store) AcceptSnapshotDelete(ctx context.Context, p AcceptSnapshotDelete
 			}
 		}
 		return nil
-	})
+	}()
 	if err != nil {
 		return SavedSnapshot{}, err
 	}
@@ -610,6 +703,10 @@ func (s *Store) CompleteSnapshotSave(ctx context.Context, p CompleteSnapshotSave
 			if err := saveDiskTx(ctx, tx, row.SandboxID, row.ID, true); err != nil {
 				return err
 			}
+		}
+		// Keys that were added since the save was accepted can be on it too.
+		if err := saveSSHKeysTx(ctx, tx, row.SandboxID, row.ID); err != nil {
+			return err
 		}
 		current := currentSnapshot(rows)
 		switch {
@@ -1184,6 +1281,9 @@ func (s *Store) MarkSnapshotPurged(ctx context.Context, owner uuid.UUID, snapsho
 		out, err = scanSnapshot(updated)
 		if err != nil {
 			return fmtError("mark snapshot purged", err)
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM saved_snapshot_ssh_keys WHERE saved_snapshot_id = $1`, snapshotID); err != nil {
+			return fmtError("delete a purged snapshot's ssh keys", err)
 		}
 		return nil
 	})

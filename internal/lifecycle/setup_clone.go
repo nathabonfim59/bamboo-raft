@@ -115,7 +115,7 @@ type setupStore interface {
 	FinishSetupScript(ctx context.Context, owner uuid.UUID, sandboxID string, script db.SetupScript, r db.ScriptResult) error
 	ObserveCommand(ctx context.Context, owner uuid.UUID, sandboxID string, processID uint32, obs db.CommandObservation) (db.CommandRecord, error)
 	NodeHasFeature(ctx context.Context, nodeID, feature string) (bool, error)
-	RepositoriesPresent(ctx context.Context, owner uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]db.Repository, error)
+	SandboxRepositories(ctx context.Context, owner uuid.UUID, sandboxID string, ids []uuid.UUID) (map[uuid.UUID]db.Repository, error)
 }
 
 // setupRun is the setup of one attempt of a start.

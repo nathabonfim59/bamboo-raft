@@ -163,6 +163,12 @@ bbraft_server_disk_low_percent: 10
 # stopped disks on one node and is placed again. Renders -lifecycle.rebalance
 # only when true; the binary ignores it without an object store.
 bbraft_server_lifecycle_rebalance: false
+# Opt in to GET /snapshots/{id}/download, which answers signed URLs of the
+# object store. They show whoever may read a snapshot the store's endpoint host,
+# bucket, access key id and object keys, and only work when tenants can reach that
+# endpoint. Renders -api.snapshot-download only when true; false answers
+# 409 download_unavailable.
+bbraft_server_api_snapshot_download: false
 # How long one setup script of an environment may run (-lifecycle.setup-timeout-seconds,
 # 1 to 7200; config.DefaultSetupTimeoutSeconds, MaxSetupTimeoutSeconds). The
 # logs role's sweeps wait at least this long for a script's command record.
@@ -196,6 +202,9 @@ bbraft_server_logs_command_retention_days: 90
 # Days a sandbox has no new agent event before its tool results over 1 KB are
 # deleted from the server's events (-logs.agent-result-retention-days, at least 1).
 bbraft_server_logs_agent_result_retention_days: 7
+# Days a closed stretch of a sandbox's machine time is kept
+# (-logs.usage-retention-days, at least 31).
+bbraft_server_logs_usage_retention_days: 365
 # Hours a finished record of a setup script is kept (-logs.process-retention-hours, at least 1).
 bbraft_server_logs_process_retention_hours: 72
 

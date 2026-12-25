@@ -51,8 +51,13 @@ const (
 	// QMPFilename is the QMP socket inside Config.WorkDir.
 	QMPFilename = "qmp.sock"
 
-	// SerialFilename is the serial console log inside Config.WorkDir.
+	// SerialFilename is the serial console log inside Config.WorkDir. The node
+	// writes it from what SerialSocketFilename gives it.
 	SerialFilename = "serial.log"
+
+	// SerialSocketFilename is the serial console's socket inside
+	// Config.WorkDir. QEMU serves it and the node drains it.
+	SerialSocketFilename = "tty.sock"
 
 	// KVMDevice and VsockDevice are the host devices a node must be able to
 	// open. CheckHost verifies access without launching QEMU.
@@ -261,8 +266,8 @@ type Config struct {
 	Binary string
 	// SandboxID is the nodev1 sandbox id, e.g. bx_f7k2q9hd.
 	SandboxID string
-	// WorkDir holds this VM's qmp.sock and serial.log. It must be absolute,
-	// clean, exist and contain no pre-existing QMP socket.
+	// WorkDir holds this VM's qmp.sock, tty.sock and serial.log. It must be
+	// absolute, clean, exist and contain no pre-existing QMP or console socket.
 	WorkDir string
 	// ImageDir holds the verified kernel and initrd (fixed filenames).
 	ImageDir string
@@ -483,6 +488,9 @@ func (c Config) QMPPath() string { return filepath.Join(c.WorkDir, QMPFilename) 
 // SerialPath returns the serial console log path inside WorkDir.
 func (c Config) SerialPath() string { return filepath.Join(c.WorkDir, SerialFilename) }
 
+// SerialSocketPath returns the serial console's socket path inside WorkDir.
+func (c Config) SerialSocketPath() string { return filepath.Join(c.WorkDir, SerialSocketFilename) }
+
 // CPU resolves the fixed model and nested policy against HostCPU. Args uses
 // it, and nodecli/image must use it (or DetectHostCPU+ResolveCPU) rather than
 // inventing their own policy.
@@ -522,9 +530,9 @@ func (c Config) nestedOrDefault() NestedMode {
 	return mode
 }
 
-// checkFiles validates this VM's files and owns no pre-existing QMP socket.
-// The socket check uses os.Root so the names stay inside WorkDir even if a
-// component is a symlink.
+// checkFiles validates this VM's files and owns no pre-existing QMP or console
+// socket. The socket checks use os.Root so the names stay inside WorkDir even
+// if a component is a symlink.
 func (c Config) checkFiles() error {
 	info, err := os.Stat(c.WorkDir)
 	if err != nil {
@@ -555,14 +563,19 @@ func (c Config) checkFiles() error {
 		return fmt.Errorf("qemu: open work dir: %w", err)
 	}
 	defer root.Close()
-	// Linux sun_path is 108 bytes including the terminating NUL.
-	if len(c.QMPPath()) > 107 {
-		return fmt.Errorf("qemu: QMP socket path %q is too long", c.QMPPath())
-	}
-	if _, err := root.Lstat(QMPFilename); err == nil {
-		return fmt.Errorf("qemu: %s already exists; refusing to reuse another process's socket", c.QMPPath())
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return fmt.Errorf("qemu: inspect %s: %w", c.QMPPath(), err)
+	for _, sock := range []struct{ what, name, path string }{
+		{"QMP", QMPFilename, c.QMPPath()},
+		{"console", SerialSocketFilename, c.SerialSocketPath()},
+	} {
+		// Linux sun_path is 108 bytes including the terminating NUL.
+		if len(sock.path) > 107 {
+			return fmt.Errorf("qemu: %s socket path %q is too long", sock.what, sock.path)
+		}
+		if _, err := root.Lstat(sock.name); err == nil {
+			return fmt.Errorf("qemu: %s already exists; refusing to reuse another process's socket", sock.path)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("qemu: inspect %s: %w", sock.path, err)
+		}
 	}
 	return nil
 }

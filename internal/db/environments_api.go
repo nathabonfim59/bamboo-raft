@@ -25,6 +25,20 @@ func (s *Store) HasGitCredential(ctx context.Context, owner uuid.UUID) (bool, er
 // error: an environment keeps the id of a repository in its sealed contents, and
 // a view of it skips what no longer exists (see repositories.go).
 func (s *Store) RepositoriesPresent(ctx context.Context, owner uuid.UUID, ids []uuid.UUID) (map[uuid.UUID]Repository, error) {
+	return s.repositoriesByID(ctx, ids, `owner_id = $2`, owner)
+}
+
+// SandboxRepositories is [Store.RepositoriesPresent] for the repositories a start
+// of the sandbox cloned: those of its wallet and those of its creator, whose
+// environment it may be pinned to. ids come from the sandbox's own rows.
+func (s *Store) SandboxRepositories(ctx context.Context, owner uuid.UUID, sandboxID string, ids []uuid.UUID) (map[uuid.UUID]Repository, error) {
+	return s.repositoriesByID(ctx, ids, `EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = $3 AND s.owner_id = $2
+		AND repositories.owner_id IN (s.owner_id, s.created_by))`, owner, sandboxID)
+}
+
+// repositoriesByID reads the repositories among ids ($1) that where, with its
+// arguments from $2 on, admits.
+func (s *Store) repositoriesByID(ctx context.Context, ids []uuid.UUID, where string, args ...any) (map[uuid.UUID]Repository, error) {
 	out := make(map[uuid.UUID]Repository, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -34,7 +48,7 @@ func (s *Store) RepositoriesPresent(ctx context.Context, owner uuid.UUID, ids []
 		want[i] = id.String()
 	}
 	rows, err := s.pool.Query(ctx, `SELECT `+repositoryColumns+` FROM repositories
-		WHERE owner_id = $1 AND id::text = ANY($2::text[])`, owner, want)
+		WHERE id::text = ANY($1::text[]) AND `+where, append([]any{want}, args...)...)
 	if err != nil {
 		return nil, fmtError("read repositories", err)
 	}

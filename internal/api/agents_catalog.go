@@ -301,7 +301,7 @@ func (h *AgentHandlers) activity(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	values, apiErr := coreParseQuery(r)
+	values, apiErr := listQuery(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
@@ -310,7 +310,13 @@ func (h *AgentHandlers) activity(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, coreInvalidQuery(slices.Sorted(maps.Keys(values))[0], "unsupported query parameter"))
 		return
 	}
-	a, err := h.store.AgentActivityOf(r.Context(), owner, h.now())
+	// The answer shows the text of prompts: a conversation is its creator's.
+	scope, apiErr := listScope(r, true)
+	if apiErr != nil {
+		apierr.WriteError(w, r, apiErr)
+		return
+	}
+	a, err := h.store.AgentActivityOf(r.Context(), owner, scope, h.now())
 	if err != nil {
 		h.agentFail(w, r, "read agent activity", err)
 		return

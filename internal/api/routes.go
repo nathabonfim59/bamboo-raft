@@ -17,6 +17,8 @@ const (
 	PathSandboxResume     = "/api/v1/sandboxes/{sandboxId}/resume"
 	PathSandboxRecover    = "/api/v1/sandboxes/{sandboxId}/recover"
 	PathSandboxFork       = "/api/v1/sandboxes/{sandboxId}/fork"
+	PathSandboxShare      = "/api/v1/sandboxes/{sandboxId}/share"
+	PathSandboxUnshare    = "/api/v1/sandboxes/{sandboxId}/unshare"
 	PathDeletionOperation = "/api/v1/deletion-operations/{operationId}"
 )
 
@@ -25,6 +27,10 @@ const (
 	PathSandboxSuspend = "/api/bbraft/sandboxes/{sandboxId}/suspend"
 	PathSandboxMemory  = "/api/bbraft/sandboxes/{sandboxId}/memory"
 )
+
+// PathSandboxShareOptions is the share with the options that the v1 one has no
+// place for, described by api/bbraft-ext.yaml.
+const PathSandboxShareOptions = "/api/bbraft/sandboxes/{sandboxId}/share"
 
 // Snapshot listing route patterns.
 const (
@@ -64,6 +70,12 @@ type Handlers struct {
 	ResumeSandbox        http.HandlerFunc
 	RecoverSandbox       http.HandlerFunc
 	ForkSandbox          http.HandlerFunc
+	GetSandboxUsage      http.HandlerFunc
+
+	// Who may use a sandbox. NewShareHandlers sets exactly these three.
+	ShareSandbox        http.HandlerFunc
+	ShareSandboxOptions http.HandlerFunc
+	UnshareSandbox      http.HandlerFunc
 
 	// Memory snapshot extensions under /api/bbraft. NewLifecycleHandlers
 	// sets exactly these three.
@@ -97,6 +109,10 @@ func Register(mux authz.Mux, h Handlers) {
 	handle("POST "+PathSandboxResume, h.ResumeSandbox)
 	handle("POST "+PathSandboxRecover, h.RecoverSandbox)
 	handle("POST "+PathSandboxFork, h.ForkSandbox)
+	handle("GET "+PathSandboxUsage, h.GetSandboxUsage)
+	handle("POST "+PathSandboxShare, h.ShareSandbox)
+	handle("POST "+PathSandboxShareOptions, h.ShareSandboxOptions)
+	handle("POST "+PathSandboxUnshare, h.UnshareSandbox)
 	handle("POST "+PathSandboxSuspend, h.SuspendSandbox)
 	handle("GET "+PathSandboxMemory, h.GetSandboxMemory)
 	handle("DELETE "+PathSandboxMemory, h.DeleteSandboxMemory)

@@ -381,7 +381,7 @@ func TestMemoryEraseSelectors(t *testing.T) {
 	}{
 		{"sandbox", func(f *memoryFixture) db.MemorySelector { return db.MemoryOfSandbox(f.ownerA, f.sbx["a"]) }, []string{"a"}},
 		{"sandbox of another owner", func(f *memoryFixture) db.MemorySelector { return db.MemoryOfSandbox(f.ownerB, f.sbx["a"]) }, nil},
-		{"owner", func(f *memoryFixture) db.MemorySelector { return db.MemoryOfOwner(f.ownerA) }, []string{"a", "b"}},
+		{"creator", func(f *memoryFixture) db.MemorySelector { return db.MemoryOfCreator(f.ownerA) }, []string{"a", "b"}},
 		{"environment", func(f *memoryFixture) db.MemorySelector { return db.MemoryOfEnvironment(f.env) }, []string{"a"}},
 		{"owner with git access", func(f *memoryFixture) db.MemorySelector { return db.MemoryOfOwnerWithGitAccess(f.ownerA) }, []string{"a"}},
 		{"other owner with git access", func(f *memoryFixture) db.MemorySelector { return db.MemoryOfOwnerWithGitAccess(f.ownerB) }, []string{"c"}},

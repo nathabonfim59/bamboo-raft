@@ -161,6 +161,12 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 	b.WriteString("\t\t# connections; otherwise an established SSH flow could enter through\n")
 	b.WriteString("\t\t# it and bypass the ingress interface binding below.\n")
 	fmt.Fprintf(b, "\t\toifname \"%s\" iifname != \"%s\" ct state established,related ct status and dnat != dnat accept\n", cfg.Bridge, cfg.Bridge)
+	if cfg.IngressAddr.IsValid() {
+		b.WriteString("\t\t# A new SSH ingress flow starts with a SYN: one whose conntrack\n")
+		b.WriteString("\t\t# entry was deleted at an open cannot go on mid-stream.\n")
+		fmt.Fprintf(b, "\t\toifname \"%s\" %s ip daddr @vm_addrs tcp dport 22 ct status dnat ct state new "+
+			"tcp flags & (fin|syn|rst|ack) != syn reject with tcp reset\n", cfg.Bridge, ingressMatch(cfg))
+	}
 	for _, a := range allocs {
 		if !a.sshOpen() {
 			continue
@@ -168,6 +174,17 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 		fmt.Fprintf(b, "\t\toifname \"%s\" %s ip daddr %s tcp dport 22 ct status dnat "+
 			"ct original ip daddr %s ct original proto-dst %d accept\n",
 			cfg.Bridge, ingressMatch(cfg), a.GuestIP, cfg.IngressAddr, a.SSHPort)
+	}
+	for _, a := range allocs {
+		if !a.sshClosed() {
+			continue
+		}
+		// A closed ingress refuses a new connection and resets every
+		// packet of an old one; ingressMatch is left out so no interface
+		// keeps an old flow alive.
+		fmt.Fprintf(b, "\t\toifname \"%s\" ip daddr %s tcp dport 22 ct status dnat "+
+			"ct original ip daddr %s ct original proto-dst %d reject with tcp reset\n",
+			cfg.Bridge, a.GuestIP, cfg.IngressAddr, a.SSHPort)
 	}
 	for _, a := range allocs {
 		for _, p := range a.Published {
@@ -201,6 +218,16 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 			replyMatch, a.GuestIP, cfg.IngressAddr, a.SSHPort)
 	}
 	for _, a := range allocs {
+		if !a.sshClosed() {
+			continue
+		}
+		// The guest's side of an old flow of a closed ingress: its sshd
+		// gets the reset.
+		fmt.Fprintf(b, "\t\tiifname \"%s\" ip saddr %s tcp sport 22 ct status dnat "+
+			"ct original ip daddr %s ct original proto-dst %d reject with tcp reset\n",
+			cfg.Bridge, a.GuestIP, cfg.IngressAddr, a.SSHPort)
+	}
+	for _, a := range allocs {
 		for _, p := range a.Published {
 			fmt.Fprintf(b, "\t\t%s ip saddr %s %s sport %d ct state established ct status dnat "+
 				"ct original ip daddr %s ct original proto-dst %d accept\n",
@@ -227,7 +254,7 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 		b.WriteString("\t\t# When an ingress interface is configured, only frames arriving on\n")
 		b.WriteString("\t\t# it are DNATed, even if their destination address matches.\n")
 		for _, a := range allocs {
-			if !a.sshOpen() {
+			if !a.sshDNAT() {
 				continue
 			}
 			fmt.Fprintf(b, "\t\t%s ip daddr %s tcp dport %d dnat ip to %s:22\n",
@@ -250,8 +277,17 @@ func writeInetTable(b *strings.Builder, cfg Config, allocs []Allocation) {
 }
 
 // sshOpen reports whether the ruleset carries the three SSH ingress rules of
-// a: it has an SSH port and its ingress is not held.
-func (a Allocation) sshOpen() bool { return a.SSHPort != 0 && !a.IngressHeld }
+// a: it has an SSH port and its ingress is neither held nor closed.
+func (a Allocation) sshOpen() bool { return a.SSHPort != 0 && !a.IngressHeld && !a.IngressClosed }
+
+// sshClosed reports whether the ruleset carries the two reset rules of a's
+// closed SSH ingress, held or not: a closed ingress refuses, a held one is
+// simply absent.
+func (a Allocation) sshClosed() bool { return a.SSHPort != 0 && a.IngressClosed }
+
+// sshDNAT reports whether the ruleset forwards a's SSH port to the guest: an
+// open ingress, or a closed one, whose reset rules then answer.
+func (a Allocation) sshDNAT() bool { return a.sshOpen() || a.sshClosed() }
 
 // ingressMatch is the source-interface selector for SSH ingress DNAT and its
 // exact forward accept. A configured IngressIface restricts ingress to that

@@ -325,3 +325,8 @@ func (b *boundClient) ReplaceInFiles(ctx context.Context, in *nodev1.ReplaceInFi
 func (b *boundClient) RemoveSSHKeys(ctx context.Context, in *nodev1.RemoveSSHKeysRequest, opts ...grpc.CallOption) (*nodev1.RemoveSSHKeysResponse, error) {
 	return b.inner.RemoveSSHKeys(b.bind(ctx), in, opts...)
 }
+
+// SetSSHIngress forwards through the gateway with this client's binding.
+func (b *boundClient) SetSSHIngress(ctx context.Context, in *nodev1.SetSSHIngressRequest, opts ...grpc.CallOption) (*nodev1.VM, error) {
+	return b.inner.SetSSHIngress(b.bind(ctx), in, opts...)
+}

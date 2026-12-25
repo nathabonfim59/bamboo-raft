@@ -270,6 +270,9 @@ func (s *Store) MoveLostSandbox(ctx context.Context, p NodeLossParams, m NodeLos
 		if err != nil {
 			return fmtError("move lost sandbox transition", err)
 		}
+		if err := capLostUsageTx(ctx, tx, out, p.LostNode); err != nil {
+			return err
+		}
 		if err := insertEvictionTx(ctx, tx, p.LostNode, sbx.ID, EvictionReasonNodeLost); err != nil {
 			return err
 		}
@@ -329,7 +332,7 @@ func (s *Store) FailLostSandbox(ctx context.Context, p NodeLossParams) (Sandbox,
 	var out Sandbox
 	err := s.runTx(ctx, "fail lost sandbox", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 
@@ -370,6 +373,9 @@ func (s *Store) FailLostSandbox(ctx context.Context, p NodeLossParams) (Sandbox,
 		if err != nil {
 			return fmtError("archive lost sandbox", err)
 		}
+		if err := capLostUsageTx(ctx, tx, out, p.LostNode); err != nil {
+			return err
+		}
 		if err := insertEventTx(ctx, tx, out, EventInput{
 			Type: "stop.completed",
 			Data: mustJSON(stopCompletedData(op, false, NodeLostReason)),
@@ -409,7 +415,7 @@ func (s *Store) EvictLostDisk(ctx context.Context, p NodeLossParams) (Sandbox, e
 	var out Sandbox
 	err := s.runTx(ctx, "evict lost disk", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 
@@ -475,7 +481,7 @@ func (s *Store) FinishLostStop(ctx context.Context, p NodeLossParams) (Sandbox, 
 	)
 	err := s.runTx(ctx, "finish lost stop", func(ctx context.Context, tx pgx.Tx) error {
 		// The account's retention row first: see lockRetentionTx.
-		if err := holdRetentionTx(ctx, tx, p.Owner); err != nil {
+		if err := holdRetentionTx(ctx, tx, p.Owner, p.SandboxID); err != nil {
 			return err
 		}
 
@@ -504,6 +510,9 @@ func (s *Store) FinishLostStop(ctx context.Context, p NodeLossParams) (Sandbox, 
 		}
 		out, err = detachLostTx(ctx, tx, sbx, p.LostNode)
 		if err != nil {
+			return err
+		}
+		if err := capLostUsageTx(ctx, tx, out, p.LostNode); err != nil {
 			return err
 		}
 		op, err = completeStopTx(ctx, tx, p.Owner, p.SandboxID, op.ID)

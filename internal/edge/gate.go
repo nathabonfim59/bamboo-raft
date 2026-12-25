@@ -32,25 +32,25 @@ const (
 // requests, which do not carry it. Every other client is admitted as it asks:
 // a script such as curl would need a cookie jar to follow the redirect, a
 // redirected POST loses its body, and WebSocket clients follow no redirects.
-func (s *Server) admit(w http.ResponseWriter, r *http.Request, subdomain string, route db.EdgeRoute) bool {
+func (s *Server) admit(w http.ResponseWriter, r *http.Request, host hostTarget, route db.EdgeRoute) (bool, watchSpec) {
 	if route.Public {
-		return true
+		return true, s.publicWatch(kindPort, host.subdomain, host.port)
 	}
 	valid := func(token string) bool { return tokenMatches(token, route.TokenSHA256) }
 	rest, fromQuery := splitQueryToken(r.URL.RawQuery)
 	if i := slices.IndexFunc(fromQuery, valid); i >= 0 {
 		if browserNavigation(r) {
 			redirectWithCookie(w, r, rest, fromQuery[i])
-			return false
+			return false, watchSpec{}
 		}
-		return s.admitOrigin(w, r, subdomain)
+		return s.admitOrigin(w, r, host.subdomain), s.portWatch(host.subdomain, host.port, fromQuery[i])
 	}
 	_, fromCookie := splitCookieToken(r.Header.Values("Cookie"))
-	if slices.ContainsFunc(fromCookie, valid) {
-		return s.admitOrigin(w, r, subdomain)
+	if i := slices.IndexFunc(fromCookie, valid); i >= 0 {
+		return s.admitOrigin(w, r, host.subdomain), s.portWatch(host.subdomain, host.port, fromCookie[i])
 	}
 	writePage(w, http.StatusUnauthorized, pagePrivate)
-	return false
+	return false, watchSpec{}
 }
 
 // browserNavigation reports whether r is a browser loading an address as a

@@ -1,31 +1,51 @@
-# Upgrade checklist: 0.3.1 to 0.5.0
+# Upgrade checklist: to 0.6.0
 
-For one control host with its node, installed from 0.3.1 with the Ansible roles.
-[Upgrading from 0.3.1](deploy.md#upgrading-from-the-previous-release) explains the steps; this page is the list to
+For one control host with its node, installed with the Ansible roles from 0.2.0, 0.3.0, 0.3.1,
+0.5.0 or 0.5.1. You can go straight to 0.6.0 from any of them. The steps are written for 0.3.1;
+[What this version adds](#what-this-version-adds) says what is different when you come from 0.5.0 or 0.5.1.
+[The deploy guide](deploy.md#upgrading-from-the-previous-release) explains the steps; this page is the list to
 work through. Steps 2 to 10 say what you must see to go on (**GO**). If you see anything else, stop,
 and do what the step says after **STOP**.
 
-**The numbers.** 0.3.1's database is at migration **13**; 0.5.0's is at **70** (the files from 54 to
-69 do not exist, on purpose). The rehearsal takes `--from 13 --to 70`. An install from 0.1.0 (migration
-6) follows the same steps with `--from 6`; where a step below says 0.3.1, read 0.1.0, and read
+**The numbers.** Each release leaves the database at one migration, which the rehearsal needs:
+
+| release | migration |
+|---|---|
+| 0.1.0 | 6 |
+| 0.2.0, 0.3.0, 0.3.1 | 13 |
+| 0.5.0, 0.5.1 | 70 (the files from 54 to 69 do not exist, on purpose) |
+| 0.6.0 | 78 |
+
+An install at 13 takes `--from 13 --to 78`, whichever of the three releases it runs, and one at 70
+`--from 70 --to 78`: where a step below says 0.3.1 and 13, read yours. An install from 0.1.0 follows the same steps with `--from 6`; read
 [Upgrading from the first release](deploy.md#upgrading-from-the-first-release) for what 0.1.0 lacks.
 
-**What is new for an upgrading install**, before you start:
+**What is new for an install that comes from 0.3.1 or older**, before you start:
 
-- **PostgreSQL needs room for more connections.** Set `postgres_max_connections: 300` or more
-  (the role's default is 200, which is not enough on large hosts that run every role), and apply it
+- **PostgreSQL needs room for more connections**, 300 or more. That is the `postgres` role's default
+  now (it was 200). If your inventory sets a lower `postgres_max_connections`, raise it. Apply it
   with `ansible-playbook site.yml --tags postgres`: it restarts PostgreSQL. A PostgreSQL left at its
   own 100 is refused by the new `bbraft_server` role: it counts the connections of the roles it
   enables and **fails the play before it installs anything** when PostgreSQL allows fewer. Step 6
   does it. The check reads `max_connections` with `psql` on the control host, so `psql` must be
   installed there ([connections](deploy.md#connections-to-postgresql)).
-- **A new guest image**, `ubuntu-24.04-v6`: build it, add it to `bbraft_node_images` next to the old
+- **A new guest image**, `ubuntu-24.04-v7`: build it, add it to `bbraft_node_images` next to the old
   one and name the default in `bbraft_node_default_image` ([the deploy guide](deploy.md#upgrading-from-the-previous-release)).
 - **Every other new variable has a default and needs no change**, and the new parts (TLS on the node
   link, the edge, raw ports, the credentials proxy, memory snapshots, the warm pool, the log sink)
   stay off until you set them. [The list](deploy.md#new-settings-since-the-previous-release) says what each one is.
 - **The `bbraft_server_roles` default `all` now also runs the command-output collector (`logs`)**
   in the same process. It needs nothing of you, and it adds connections: they are in the count above.
+- **With an object store, the node now fences itself.** The node role turns the
+  [self-fence](node.md#self-fence) on when the node has an object store: a node that does not hear from
+  the server for 60 seconds kills its running virtual machines, so that the server can start them on
+  another node without two copies running. A server that is down for longer counts too, so from step 10
+  on a slow server restart ends the processes in every sandbox. Decide before step 10:
+  - **One node:** set `bbraft_node_self_fence_seconds: 0`. Nothing can be moved, so the fence only costs you
+    the running processes.
+  - **Several nodes:** keep the 60 seconds and keep server restarts shorter. With `0` a node that is only
+    cut off from the server keeps its virtual machines running while the server may start the same
+    sandboxes elsewhere: two copies, each with its own disk from then on.
 - **Encrypted swap is a role default** (`swap_encrypt: true`), but the `swap` role is part of the
   host baseline, which the tagged runs below do not touch. Nothing changes on the host until you
   run it ([Encrypted swap](../infra/README.md#encrypted-swap)).
@@ -40,7 +60,8 @@ The commands use the roles' names: database and user `bbraft`, service `bbraft-s
 migrate that copy, and compares all old data before and after. It only reads the live database,
 which can stay in use.
 
-1. **Build** the new binaries and the guest image, and copy the new server and the script to the
+1. **Get** the new binaries and build the guest image ([Getting the
+   programs](deploy.md#getting-the-programs)), and copy the new server and the script to the
    host, next to the running ones:
 
    ```sh
@@ -49,10 +70,10 @@ which can stay in use.
    ```
 
 2. **Rehearse.** `--from` is the number the live database is at (`13` on 0.3.1), `--to` the highest
-   number in `internal/db/migrations/` of the version you built (`70`):
+   number in `internal/db/migrations/` of the version you go to (`78`):
 
    ```sh
-   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 70
+   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 78
    ```
 
    **GO** when the last line starts with `PASS`. Note how many seconds it took in all: step 8 does the
@@ -63,7 +84,8 @@ which can stay in use.
 3. **Preview the roles:**
    `ansible-playbook site.yml --tags postgres,bbraft_server,bbraft_node --check --diff`.
    **GO** when the only changes are the ones you expect: the PostgreSQL drop-in, the new unit
-   flags, the new image. The edge, raw ports, memory snapshots, the warm pool and the log sink
+   flags, the new image. Check mode installs no binary; for the node it
+   prints `would be replaced` with both sha256 sums. The edge, raw ports, memory snapshots, the warm pool and the log sink
    stay off.
 
 ## Right before
@@ -93,7 +115,7 @@ which can stay in use.
 ## The server
 
 6. **Stop the server, and raise PostgreSQL's limit.** The outage begins. Virtual machines keep
-   running. Put `postgres_max_connections: 300` (or more) into the inventory, then:
+   running. The inventory must not set `postgres_max_connections` below 300; then:
 
    ```sh
    systemctl stop bbraft-server
@@ -122,7 +144,7 @@ which can stay in use.
    took:
 
    ```sh
-   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 70 \
+   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 78 \
      --dump /root/bbraft-before-upgrade.dump --time-limit 600
    ```
 
@@ -136,7 +158,7 @@ which can stay in use.
    sudo -u postgres psql -At -d bbraft -c "SELECT max(version_id) FROM goose_db_version WHERE is_applied"
    ```
 
-   **GO** when they answer `active` and `70`. **STOP** otherwise: take the [way back](#the-way-back).
+   **GO** when they answer `active` and `78`. **STOP** otherwise: take the [way back](#the-way-back).
 
 **This is the last point to go back.** The next step changes the node.
 
@@ -217,3 +239,42 @@ something could not be removed, the script names it. Ending the script can take 
 **What the rehearsal does not show:** it starts only the `edge` role, because every other role would
 act on the sandboxes the copy lists. What those do with your data after the upgrade, and whether the new
 node takes over virtual machines of a 0.3.1 node, is not rehearsed.
+
+## What this version adds
+
+An install at 0.5.0 or 0.5.1 takes the same steps, read with its number where they say 0.3.1, and `--from 70`.
+The rest of this list holds for every install:
+
+- **Machine time** is measured from migration 77 on, for the sandboxes that are up when it runs; time before
+  it is not counted.
+- **The rehearsal of 0.5.0 and 0.5.1 was wrong about itself:** their `rehearse-upgrade.sh` ended every run
+  with "not every migration is recorded exactly once" and "do not upgrade", because it did not know that the
+  numbers 54 to 69 are not used. Nothing was wrong with the data. Use the script of 0.6.0.
+- **Desktop and browser-view links stop working** once migration 76 has run: a ticket now names the
+  person it was issued to, and an older one names nobody. An open view is closed at its next check.
+  Request a new link (`bbraft desktop ID`, `bbraft browser ID`). Hosted-port URLs keep working.
+- **PostgreSQL.** The `postgres` role's default `postgres_max_connections` is now **300**, and the
+  `bbraft_server` role's check counts every connection the roles hold (153 on 8 CPUs). An install
+  that already allows 300 or more changes nothing; step 6 still shows the limit.
+- **The server, node and guest programs are in the release**, not only the CLI
+  ([Getting the programs](deploy.md#getting-the-programs)).
+- **Check mode names the node binary**: step 3 prints `would be replaced` with both sha256 sums.
+- **The desktop without a domain:** `bbraft desktop ID --forward` opens it through SSH
+  ([Without an edge domain](edge.md#without-an-edge-domain)). It needs a server and a CLI of 0.6.0.
+- **A new guest image**, `ubuntu-24.04-v7`: build it and name it as in step 1. Only an image from
+  v7 on can be used to inspect snapshots (`bbraft_node_inspectors_max`, 4 by default).
+- **New node variables with defaults:** `bbraft_node_console_log_max` (2 MiB) and
+  `bbraft_node_inspectors_max` (4). They need no change.
+- **A new server variable with a default:** `bbraft_server_logs_usage_retention_days` (365, at least
+  31): how long a closed stretch of machine time is kept. It needs no change.
+- **After step 12, read the node's connect line in the server log:** `node: host kernel` has the
+  node's `host_kernel`, `vsock_kick_fix` and its ring fill counters. Before Linux 7.4 a guest can
+  fall silent when its virtual machine is paused for a snapshot. From 0.6.0 on the node wakes
+  it, and the server adds a WARN (`... the lasting fix is a host kernel with bb52825eddec`) for a node
+  whose `vsock_kick_fix` is `absent` or `unknown`. The lasting fix is a host kernel with commit
+  `bb52825eddec`: plan that update
+  ([A guest that falls silent](node.md#a-guest-that-falls-silent-after-a-pause)). It needs a reboot,
+  so it is not part of this upgrade. A distribution kernel that has the commit as a backport shows as
+  `unknown`: say so with `bbraft_node_vsock_kick_fix: present` and the line stops warning.
+- **A new node variable with a default:** `bbraft_node_vsock_kick_fix` (`auto`; `present` or `absent`
+  is your word for the host's kernel). It needs no change.

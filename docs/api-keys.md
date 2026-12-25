@@ -128,12 +128,44 @@ sandboxes and environments. `error.details.scope` names the dimension
 create (the same rule). A key that is not the account's is `404 not_found`,
 never `403`.
 
-> **Limits on sandboxes and environments.** A key's sandbox and environment
-> limits are stored and the subset rule keeps them, and they decide what a key
-> sees in the list. The sandbox and environment routes do not yet check them: a
-> key limited to one sandbox still reaches the others until the access levels
-> of the route table are enforced (a later package of the same phase). Use the
-> **actions** to bound a key today.
+## What a limited key reaches
+
+The limits are checked on every route that acts on a sandbox or an environment,
+after the check of what the key's person may do: a limit only narrows. A request
+outside them is `403 api_key_sandbox_forbidden`; `error.details.scope` is
+`sandboxes` or `environments`.
+
+- **`sandboxIds`** alone decides which sandboxes the key reaches, when it is
+  set.
+- **`environmentIds`** decides which environments the key reaches. Without
+  `sandboxIds` it also limits the key to the sandboxes that run in one of those
+  environments; a sandbox without an environment is in none. With both,
+  `environmentIds` does not narrow the sandboxes further.
+
+What a route without an id does:
+
+| Route | With a limited key |
+|---|---|
+| The lists of sandboxes, snapshots, saved snapshots, AI usage, retention operations and agent activity | Show or count only what belongs to sandboxes the key reaches |
+| A saved snapshot, its share codes and `from` with its name | Follow the sandbox it was saved from, also after that sandbox is deleted |
+| `from` with a share code | Open: the code is its own permission |
+| A deletion operation | Follows the sandbox it deletes, or whose snapshot it deletes |
+| `POST /sandboxes` | `sandboxIds` does not stop a create, but the key does not reach the new sandbox. `environmentIds` does: see below |
+| `GET /environments` | Lists only the environments the key reaches |
+| `POST /environments` | Refused for a key with `environmentIds` |
+| `/secrets` and `/repos` | Act on the default environment, so `environmentIds` must include it |
+
+A key with `environmentIds` creates only in those environments. Without
+`environment` in the body the server uses the default environment when the key
+reaches it, else the only environment the key has; with several it answers
+`400 environment_required` and lists their names in
+`error.details.environments`. `noEnv: true` is refused, also on a resume and a
+fork, because the sandbox would leave the key's environments.
+
+The limits do not cover the settings of the account (webhooks, telemetry, data
+retention, git credentials, credential profiles, the AI proxy): a limited key
+that holds `account.admin` still changes them. Leave that action out of a key
+you limit.
 
 ## List
 
@@ -155,9 +187,13 @@ are `"*"` or the ids.
 `lastUsedAt` and the request counts are written in batches every 10 seconds by
 each api process, so they can be a few seconds behind.
 
-`?include=running,cost` is accepted. Until usage periods exist, a requested
-`running` is `0` and a requested `cost` is `{since, seconds: 0, dollars: 0}`.
-Any other value, and any other query parameter, is `400 invalid_query`.
+`?include=running,cost` adds to each key `running`, how many sandboxes it
+created are up now, and `cost`, `{since, seconds, dollars}`: their
+[machine time](api.md#machine-time) of this calendar month (UTC), in every
+wallet, deleted sandboxes included. Time of a sandbox that an organization gave
+to another member counts for the key only while the key's person was its creator.
+Any other value, and any other query parameter, is `400 invalid_query`. The usage
+of one key takes the same `include`.
 
 ## Usage
 
@@ -194,16 +230,34 @@ same transaction. A key limited to two sandboxes, or to none, stays.
 
 ## Organization keys
 
-A key made for an organization is bound to it. Such a key is refused (`403
-api_key_org_forbidden`) on the routes that administer the account: webhooks,
-telemetry, data retention, git credentials, repositories and these key routes.
-It stays welcome on the routes that read the account (`/me`, `/limits`) and on
-sandboxes. A request that resolves to another wallet than the key's
-organization is `403 api_key_org_mismatch`.
+A key made for an organization is bound to it. A request that resolves to
+another wallet than the key's organization (another organization, or the
+personal account) is `403 api_key_org_mismatch`.
 
-Organizations arrive in a later milestone of the phase: **an organization key
-cannot be created yet**, and `api_key_org_mismatch` is answered once the server
-resolves wallets.
+An organization key acts for its person, inside the organization only. It
+creates, lists and forks in the organization's wallet without naming it. On a
+sandbox of the organization it may do what its person may
+([Who may do what](orgs.md#who-may-do-what-with-a-sandbox)). A sandbox outside
+the organization, the person's own included, is `404 not_found`, the same answer
+as for one that does not exist.
+
+On the routes of the account itself the rule is **deny by default**: an
+organization key is refused (`403 api_key_org_forbidden`) on every route that
+acts on the account, unless the route is opened to organization keys. Opened
+today: `GET /me`, `GET /limits`, `GET /api/bbraft/info`, `GET /caller-address`,
+`GET /orgs` (which lists only the key's own organization), the create and the
+list of sandboxes, the lists of snapshots and agent activity, the saved
+snapshots with their share codes, the two reads of a deletion operation, and the
+organization's environments (a person's own `/secrets` and repository routes
+are not among them). Everything else of the account is refused, whatever
+actions the key holds: webhooks, telemetry, data retention, git credentials,
+repositories, secrets, AI credentials and usage, agent settings, the model
+catalog, these key routes, the active wallet and an organization's settings.
+See [Organizations](orgs.md).
+
+**An organization key cannot be created yet** (organizations arrive in a later
+milestone of the phase), so these answers are tested but not reachable from the
+API.
 
 ## Differences from the v1 API
 

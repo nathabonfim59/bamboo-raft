@@ -52,8 +52,14 @@ const (
 )
 
 func TestMain(m *testing.M) {
+	if mode := os.Getenv(jailerThreadProbeEnv); mode != "" {
+		os.Exit(jailerThreadProbe(mode))
+	}
 	if os.Getenv(jailerRlimitProbeEnv) == "1" {
 		os.Exit(jailerRlimitProbe())
+	}
+	if name := os.Getenv(jailerLogLimitProbeEnv); name != "" {
+		os.Exit(jailerLogLimitProbe(name))
 	}
 	if len(os.Args) > 1 && os.Args[1] == HelperArg && os.Getenv(jailerFakeModeEnv) != "" {
 		os.Exit(jailerFakeHelper())
@@ -615,7 +621,7 @@ func jailerArgs(spec LaunchSpec, qcow []bool) []string {
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path=/serial.log,append=on",
+		"-chardev", "socket,id=serial0,path=/control/tty.sock,server=on,wait=off",
 		"-serial", "chardev:serial0",
 		"-qmp", "unix:/control/qmp.sock,server=on,wait=off",
 		"-display", "none",

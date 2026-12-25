@@ -5,15 +5,13 @@ package node
 // BBRAFT_TEST_KVM=1 and BBRAFT_TEST_IMAGE_DIR (requireKVM) and skip without.
 //
 // Expected bytes come from the test's own generator (outkPattern), never from
-// the node. TestKVMOutputNodeProcess and TestKVMJailOutput run the suite's
-// Output group; to run only that group, select it:
+// the node. TestKVMOutputNodeProcess runs the suite's Output group; to run only
+// that group, select it:
 //
 //	go test ./internal/node -run '^TestKVMOutputNodeProcess$/^Output$'
-//	go test ./internal/node -run '^TestKVMJailOutput$/^Output$'   (root, as TestKVMJailRestart)
 
 import (
 	"bytes"
-	"context"
 	"fmt"
 	"math/rand/v2"
 	"os"
@@ -491,8 +489,8 @@ func TestKVMOutputOverhead(t *testing.T) {
 // synced position and gives the node another boot id (a private mount
 // namespace of the node alone). Where the host refuses the namespace,
 // CrashHost fails with BBRAFT_TEST_REQUIRE_ALL=1 and otherwise skips with the
-// reason. The jailed runs (TestKVMJailAcceptance, TestKVMJailOutput) crash
-// the whole unit instead (jailKVMAttempt.crash).
+// reason. The jailed run (TestKVMJailAcceptance) crashes the whole unit
+// instead (jailKVMAttempt.crash).
 func TestKVMOutputNodeProcess(t *testing.T) {
 	imageDir := requireKVM(t)
 	n := newOutkNode(t, imageDir)
@@ -507,49 +505,5 @@ func TestKVMOutputNodeProcess(t *testing.T) {
 		Phase4:      nodetest.Phase4{Output: true},
 		RestartNode: n.restart,
 		CrashHost:   n.crashHost,
-	})
-}
-
-// TestKVMJailOutput runs the suite's Output group against the production unit
-// of the jail acceptance: RestartNode is SIGKILL of the unit's main process;
-// the unit comes up again, as a new invocation with a new link. CrashHost
-// kills the whole unit with its QEMUs, cuts the journals and starts it with
-// another boot id (jailKVMAttempt.crash). The round runs the Output group in
-// TestKVMJailAcceptance; this test is the Output group alone, for a quick look.
-// It needs the setup of TestKVMJailRestart (jail_kvm_test.go) and reuses its
-// "restart" attempt.
-func TestKVMJailOutput(t *testing.T) {
-	env := jailKVMRequire(t)
-	tp := kvmNetNewTopology(t, "jo")
-	tp.createNamespaces(t, true)
-	a := env.attempt(t, "restart", tp)
-	a.stage(t)
-	hub := a.startHub(t)
-	a.install(t, nil)
-	inv := a.start(t)
-	a.assertStartupLog(t, inv)
-	link := a.waitLink(t, hub)
-	client := &outkFollow{hub: hub.hub, nodeID: hub.nodeID}
-	again := func(down func(*testing.T, func()) (string, string)) nodetest.RestartFunc {
-		return func(_ context.Context, t *testing.T, _ nodev1.NodeClient) error {
-			t.Helper()
-			_, next := down(t, nil)
-			newLink := a.waitLink(t, hub)
-			if err := jailKVMCheckNewLink(link.Done, inv, next); err != nil {
-				t.Fatal(err)
-			}
-			link, inv = newLink, next
-			return nil
-		}
-	}
-	nodetest.Run(t, client, nodetest.Options{
-		Resources:   &nodev1.Resources{Vcpus: 1, MemoryMib: 2048, DiskGib: 10},
-		BootTimeout: 3 * time.Minute,
-		FenceWatch:  3 * time.Minute,
-		Phase1:      nodetest.Phase1{Stop: true},
-		Phase2:      nodetest.Phase2{Reset: true},
-		Phase4:      nodetest.Phase4{Output: true},
-		RestartNode: again(a.killMain),
-		CrashHost:   again(a.crash),
 	})
 }

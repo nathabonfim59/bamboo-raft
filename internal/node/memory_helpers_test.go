@@ -324,6 +324,10 @@ type memGuestState struct {
 	// resumedHang makes Resumed never answer; resumedCalls counts those calls.
 	resumedHang  bool
 	resumedCalls int
+	// onResumed, if set, runs first in Resumed and fails it with its error.
+	onResumed func(context.Context) error
+	// pingErr fails Ping.
+	pingErr error
 }
 
 func (s *memGuestState) wrap(real guestv1.GuestServer) guestv1.GuestServer {
@@ -352,7 +356,25 @@ func (g *memTestGuest) PrepareSuspend(_ context.Context, req *guestv1.PrepareSus
 	return &guestv1.PrepareSuspendResponse{LeaseToken: "memtest-token", KvmInUse: g.st.kvm, LeaseRemainingMs: uint64(req.GetLeaseMs())}, nil
 }
 
+func (g *memTestGuest) Ping(ctx context.Context, req *guestv1.PingRequest) (*guestv1.PingResponse, error) {
+	g.st.mu.Lock()
+	err := g.st.pingErr
+	g.st.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return g.GuestServer.Ping(ctx, req)
+}
+
 func (g *memTestGuest) Resumed(ctx context.Context, req *guestv1.ResumedRequest) (*guestv1.ResumedResponse, error) {
+	g.st.mu.Lock()
+	onResumed := g.st.onResumed
+	g.st.mu.Unlock()
+	if onResumed != nil {
+		if err := onResumed(ctx); err != nil {
+			return nil, err
+		}
+	}
 	g.st.mu.Lock()
 	defer g.st.mu.Unlock()
 	if g.st.resumedHang {

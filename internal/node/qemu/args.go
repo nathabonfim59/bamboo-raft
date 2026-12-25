@@ -82,8 +82,8 @@ func (c Config) Args() ([]string, error) {
 		"-device", "virtio-rng-pci,rng=rng0",
 		"-device", "virtio-balloon-pci,free-page-reporting=on",
 		"-device", "vmgenid",
-		"-chardev", "file,id=serial0,path="+c.SerialPath()+",append=on",
-		"-serial", "chardev:serial0",
+		"-chardev", serialSocketArg(c.SerialSocketPath()),
+		"-serial", "chardev:"+SerialID,
 		"-qmp", "unix:"+c.QMPPath()+",server=on,wait=off",
 		"-display", "none",
 		"-sandbox", sandboxPolicy,
@@ -104,6 +104,28 @@ func (c Config) networkArgs() (netdev, device string, err error) {
 	}
 	return fmt.Sprintf("tap,id=net0,fd=%d,vhost=on,vhostfd=%d", TapFD, VhostFD),
 		"virtio-net-pci,netdev=net0,mac=" + hw.String(), nil
+}
+
+// SerialID is the id (and QMP label) of the guest's serial console chardev.
+const SerialID = "serial0"
+
+const (
+	// SerialSocketPrefix starts the -chardev value of every guest launch: the
+	// console is a socket QEMU serves and the node drains.
+	SerialSocketPrefix = "socket,id=" + SerialID + ","
+	// SerialFilePrefix starts the -chardev value of a guest an older node
+	// launched: QEMU appends the console to a file itself, without a bound.
+	SerialFilePrefix = "file,id=" + SerialID + ","
+	// serialNullArg is the -chardev value of a maintenance launch, whose guest
+	// never runs.
+	serialNullArg = "null,id=" + SerialID
+)
+
+// serialSocketArg is a guest launch's -chardev value. wait=off: QEMU starts
+// without a peer, and without one it drops the console's output instead of
+// stalling the guest.
+func serialSocketArg(path string) string {
+	return SerialSocketPrefix + "path=" + path + ",server=on,wait=off"
 }
 
 // sandboxPolicy enables QEMU's seccomp mode 2 filter and denies obsolete

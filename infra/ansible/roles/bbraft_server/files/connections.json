@@ -1,0 +1,47 @@
+{
+  "_about": "The most PostgreSQL connections each role of bbraft-server can hold at once. A role's pools are each the default size P (the larger of pool_min and the number of CPUs, written \"P\") or a fixed size; a pool_max_conns in the database URL replaces every one. Dedicated connections are outside the pools. The bbraft_server role counts with this file, and internal/server/connbudget_test.go holds it to the server's code and to docs/server.md.",
+  "pool_min": 4,
+  "roles": {
+    "api": {
+      "pools": ["P", 8],
+      "dedicated": {
+        "node change LISTEN": 1,
+        "event stream LISTEN": 1
+      }
+    },
+    "lifecycle": {
+      "pools": ["P", 18],
+      "dedicated": {
+        "job LISTEN": 2,
+        "agent command LISTEN": 1,
+        "sandbox guards": 48
+      }
+    },
+    "nodehub": {
+      "pools": ["P"],
+      "dedicated": {}
+    },
+    "edge": {
+      "pools": ["P"],
+      "dedicated": {
+        "route LISTEN": 1
+      },
+      "acme": {
+        "certificate LISTEN": 1,
+        "certificate renewal lock": 1
+      }
+    },
+    "webhooks": {
+      "pools": ["P"],
+      "dedicated": {
+        "sandbox event LISTEN": 2
+      }
+    },
+    "logs": {
+      "pools": [32, 4],
+      "dedicated": {
+        "job locks": 4
+      }
+    }
+  }
+}

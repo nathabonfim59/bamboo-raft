@@ -76,15 +76,47 @@ type NewAPIKey struct {
 
 // CreateAPIKey creates a scoped-v1 key of owner and returns it with its
 // secret. Only the secret's SHA-256 is stored; the secret is not returned
-// again by any method. A nil Actions is stored as no action.
+// again by any method. A nil Actions is stored as no action. An org key is made
+// only while owner is a member of the org ([ErrNotOrgMember]), under a lock on
+// the membership, so that no key outlives a removal.
 func (s *Store) CreateAPIKey(ctx context.Context, owner uuid.UUID, p NewAPIKey) (APIKey, string, error) {
+	if p.OrgID == nil {
+		return insertAPIKey(ctx, s.pool, owner, p)
+	}
+	var (
+		key    APIKey
+		secret string
+	)
+	err := s.runTx(ctx, "create org api key", func(ctx context.Context, tx pgx.Tx) error {
+		if err := lockOrgForUseTx(ctx, tx, *p.OrgID); err != nil {
+			return err
+		}
+		tag, err := tx.Exec(ctx,
+			`SELECT 1 FROM org_members WHERE org_id = $1 AND account_id = $2 FOR KEY SHARE`, *p.OrgID, owner)
+		if err != nil {
+			return fmtError("lock membership for an org key", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrNotOrgMember
+		}
+		key, secret, err = insertAPIKey(ctx, tx, owner, p)
+		return err
+	})
+	if err != nil {
+		return APIKey{}, "", err
+	}
+	return key, secret, nil
+}
+
+// insertAPIKey writes one scoped-v1 key.
+func insertAPIKey(ctx context.Context, q rowQuerier, owner uuid.UUID, p NewAPIKey) (APIKey, string, error) {
 	id := uuid.NewV7()
 	secret, digest := newAPIKeySecret(p.Prefix)
 	actions := p.Actions
 	if actions == nil {
 		actions = []string{}
 	}
-	row := s.pool.QueryRow(ctx, `
+	row := q.QueryRow(ctx, `
 		INSERT INTO api_keys (id, account_id, name, prefix, key_sha256, created_at,
 			public_id, credential_lane, key_last_four, expires_at, actions, sandbox_ids,
 			environment_ids, org_id, parent_key_id, grandfathered)
@@ -106,8 +138,8 @@ func (s *Store) CreateAPIKey(ctx context.Context, owner uuid.UUID, p NewAPIKey) 
 // itself. It is not owner-scoped, because the digest is what names the
 // owner. An unknown digest is ErrNotFound.
 func (s *Store) APIKeyByDigest(ctx context.Context, keySHA256 [32]byte) (APIKey, error) {
-	row := s.pool.QueryRow(ctx, `SELECT `+apiKeyCols+` FROM api_keys WHERE key_sha256 = $1`, keySHA256[:])
-	k, err := scanAPIKey(row)
+	k, err := authKey(s.pool.QueryRow(ctx,
+		`SELECT `+apiKeyCols+`, `+apiKeySuspended+` FROM api_keys WHERE key_sha256 = $1`, keySHA256[:]))
 	if err != nil {
 		return APIKey{}, errNoRows("select api key by digest", err)
 	}
@@ -118,8 +150,8 @@ func (s *Store) APIKeyByDigest(ctx context.Context, keySHA256 [32]byte) (APIKey,
 // re-check of a key that already authenticated a long-lived request, so it
 // is not owner-scoped either. A missing key is ErrNotFound.
 func (s *Store) APIKeyByID(ctx context.Context, id uuid.UUID) (APIKey, error) {
-	row := s.pool.QueryRow(ctx, `SELECT `+apiKeyCols+` FROM api_keys WHERE id = $1`, id)
-	k, err := scanAPIKey(row)
+	k, err := authKey(s.pool.QueryRow(ctx,
+		`SELECT `+apiKeyCols+`, `+apiKeySuspended+` FROM api_keys WHERE id = $1`, id))
 	if err != nil {
 		return APIKey{}, errNoRows("select api key by id", err)
 	}
@@ -242,6 +274,22 @@ func (s *Store) RotateAPIKey(ctx context.Context, owner uuid.UUID, publicID, pre
 		return APIKey{}, "", err
 	}
 	return key, secret, nil
+}
+
+// apiKeySuspended is true when the key's account or its org is suspended.
+const apiKeySuspended = `EXISTS (SELECT 1 FROM accounts a
+	WHERE a.id IN (api_keys.account_id, api_keys.org_id) AND a.suspended_at IS NOT NULL)`
+
+// authKey scans the row of an authentication lookup: a key and
+// [apiKeySuspended].
+func authKey(row scanner) (APIKey, error) {
+	var suspended bool
+	k, err := scanAPIKey(appendScan{row: row, extra: &suspended})
+	if err != nil {
+		return APIKey{}, err
+	}
+	k.Suspended = suspended
+	return k, nil
 }
 
 // appendScan scans one more column after the ones its caller asks for.

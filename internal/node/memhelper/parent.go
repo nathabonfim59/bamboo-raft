@@ -20,6 +20,9 @@ import (
 // after it was killed.
 const waitDelay = 5 * time.Second
 
+// maxHelperFatalLine bounds the helper's reported fatal line.
+const maxHelperFatalLine = 200
+
 // Run starts one helper, hands it spec and waits for its status. It returns
 // a *HelperError for a failure the helper reports (or a helper that died
 // without a status: CodeInternal), the context's error when ctx ended first
@@ -111,6 +114,8 @@ func run(ctx context.Context, spec Spec) (st status, raw []byte, err error) {
 		exe = "/proc/self/exe"
 	}
 	cmd := exec.CommandContext(ctx, exe, HelperArg, strconv.Itoa(ppid))
+	stderr := new(helperStderr)
+	cmd.Stderr = stderr
 	// The node's environment holds object-store and node credentials: the
 	// helper gets none of it. An empty non-nil Env means no variable at all.
 	cmd.Env = []string{}
@@ -152,6 +157,9 @@ func run(ctx context.Context, spec Spec) (st status, raw []byte, err error) {
 		return status{}, nil, &HelperError{Code: CodeInternal, Message: "the status is too large"}
 	case len(bytes.TrimSpace(raw)) == 0:
 		msg := errNoStatus.Error()
+		if fatal := stderr.fatalLine(); fatal != "" {
+			msg += ": " + fatal
+		}
 		if waitErr != nil {
 			msg += ": " + waitErr.Error()
 		} else if werr != nil {
@@ -169,6 +177,78 @@ func run(ctx context.Context, spec Spec) (st status, raw []byte, err error) {
 		st.Message = waitErr.Error()
 	}
 	return st, raw, nil
+}
+
+// helperStderr selects at most one fatal line from the helper's stderr. It
+// retains only the first maxHelperFatalLine bytes of the current line and the
+// selected line. Write always consumes the whole input immediately, past the
+// cap too, so neither the child nor exec's copy goroutine can block on it.
+type helperStderr struct {
+	line  [maxHelperFatalLine]byte
+	n     int
+	fatal string
+}
+
+// Write implements io.Writer. It consumes all of p and never blocks or fails.
+func (w *helperStderr) Write(p []byte) (int, error) {
+	if w.fatal != "" {
+		return len(p), nil
+	}
+	for _, c := range p {
+		if c == '\n' {
+			w.endLine()
+			if w.fatal != "" {
+				return len(p), nil
+			}
+			w.n = 0
+			continue
+		}
+		if w.n < len(w.line) {
+			w.line[w.n] = c
+			w.n++
+		}
+	}
+	return len(p), nil
+}
+
+// fatalLine returns the selected line, including one still open at EOF.
+func (w *helperStderr) fatalLine() string {
+	w.endLine()
+	return w.fatal
+}
+
+// endLine selects and sanitizes the current line when it has a fatal prefix.
+func (w *helperStderr) endLine() {
+	line := w.line[:w.n]
+	if w.fatal != "" || !helperFatalPrefix(line) {
+		return
+	}
+	for i, c := range line {
+		if c < 0x20 || c > 0x7e {
+			line[i] = '?'
+		}
+	}
+	w.fatal = string(line)
+}
+
+// helperFatalPrefix admits only runtime-generated Go failures and sanitizer
+// errors. A panic is admitted only with the runtime's own "runtime error"
+// value: any other panic value could contain request data.
+func helperFatalPrefix(line []byte) bool {
+	if bytes.HasPrefix(line, []byte("fatal error: ")) ||
+		bytes.HasPrefix(line, []byte("runtime: ")) ||
+		bytes.HasPrefix(line, []byte("panic: runtime error: ")) {
+		return true
+	}
+	rest, ok := bytes.CutPrefix(line, []byte("=="))
+	if !ok {
+		return false
+	}
+	i := 0
+	for i < len(rest) && rest[i] >= '0' && rest[i] <= '9' {
+		i++
+	}
+	return i > 0 && bytes.HasPrefix(rest[i:], []byte("==ERROR: "))
 }
 
 func closeFiles(files ...*os.File) {

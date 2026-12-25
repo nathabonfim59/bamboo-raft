@@ -102,6 +102,7 @@
           - "'-logs.command-retention-days \"90\" \\\\' in unit_lines"
           - "'-logs.process-retention-hours \"72\" \\\\' in unit_lines"
           - "'-logs.agent-result-retention-days \"7\" \\\\' in unit_lines"
+          - "'-logs.usage-retention-days \"365\" \\\\' in unit_lines"
           - "'-telemetry.allow-private-targets \\\\' not in unit_lines"
           - "'-telemetry.ca-file' not in unit"
         quiet: true
@@ -117,6 +118,7 @@
           - "'-logs.command-retention-days \"30\" \\\\' in unit_lines"
           - "'-logs.process-retention-hours \"24\" \\\\' in unit_lines"
           - "'-logs.agent-result-retention-days \"3\" \\\\' in unit_lines"
+          - "'-logs.usage-retention-days \"31\" \\\\' in unit_lines"
           - "'-telemetry.allow-private-targets \\\\' in unit_lines"
         quiet: true
       when: bbraft_server_expect_flags | int == 1

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,8 +26,11 @@ const (
 // ready, then they are retired and cleaned up. Rows are never hard-deleted;
 // purged_at records that the node artifact is gone.
 type SavedSnapshot struct {
-	ID           uuid.UUID
-	OwnerID      uuid.UUID
+	ID      uuid.UUID
+	OwnerID uuid.UUID
+	// CreatedBy is the person who saved it: OwnerID in a personal wallet. In an
+	// org's wallet nobody else sees the snapshot or may replace its name.
+	CreatedBy    uuid.UUID
 	Name         string
 	SandboxID    string
 	Status       SnapshotStatus
@@ -90,7 +94,7 @@ func (s SnapshotSource) GenerationBacked() bool { return s.GenerationID != nil }
 
 const snapshotCols = `id, owner_id, name, sandbox_id, status, artifact_id, generation,
 	machine_type, disk_gib, size_bytes, error_reason, node_id, is_current, pins, cleanup_error,
-	created_at, updated_at, ready_at, retired_at, purged_at, deleted_at, generation_id`
+	created_at, updated_at, ready_at, retired_at, purged_at, deleted_at, generation_id, created_by`
 
 func scanSnapshot(row scanner) (SavedSnapshot, error) {
 	var s SavedSnapshot
@@ -98,7 +102,7 @@ func scanSnapshot(row scanner) (SavedSnapshot, error) {
 		&s.Generation, &s.MachineType, &s.DiskGiB, &s.SizeBytes, &s.ErrorReason, &s.NodeID,
 		&s.IsCurrent, &s.Pins, &s.CleanupError,
 		&s.CreatedAt, &s.UpdatedAt, &s.ReadyAt, &s.RetiredAt, &s.PurgedAt, &s.DeletedAt,
-		&s.GenerationID)
+		&s.GenerationID, &s.CreatedBy)
 	return s, err
 }
 
@@ -136,7 +140,10 @@ func (s *Store) SavedSnapshotByName(ctx context.Context, owner uuid.UUID, name s
 // current generation of each live name; IncludeAllGenerations exposes
 // historical rows for tests and maintenance. NamePrefix is a literal prefix.
 type SnapshotListQuery struct {
-	Owner                 uuid.UUID
+	Owner uuid.UUID
+	// Scope limits the listing to the snapshots saved from the sandboxes the
+	// caller may see them of, a deleted source included.
+	Scope                 SandboxScope
 	Status                *SnapshotStatus
 	Name                  string
 	NamePrefix            string
@@ -157,6 +164,13 @@ func (s *Store) ListSavedSnapshots(ctx context.Context, q SnapshotListQuery) ([]
 	}
 	if !q.IncludeAllGenerations {
 		where = append(where, "is_current")
+	}
+	if scope := q.Scope.conditions("s.", func(arg any) string {
+		args = append(args, arg)
+		return "$" + strconv.Itoa(len(args))
+	}); len(scope) > 0 {
+		where = append(where, `sandbox_id IN (SELECT s.id FROM sandboxes s
+			WHERE s.owner_id = $1 AND `+strings.Join(scope, " AND ")+`)`)
 	}
 	if q.Status != nil {
 		add(`status = $n`, string(*q.Status))
@@ -218,6 +232,7 @@ func (s *Store) AllSavedSnapshots(ctx context.Context, q SnapshotListQuery) ([]S
 	for {
 		page, next, err := s.ListSavedSnapshots(ctx, SnapshotListQuery{
 			Owner:                 q.Owner,
+			Scope:                 q.Scope,
 			Status:                q.Status,
 			Name:                  q.Name,
 			NamePrefix:            q.NamePrefix,

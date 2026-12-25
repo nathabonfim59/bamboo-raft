@@ -242,6 +242,67 @@ func TestCoreMe(t *testing.T) {
 	})
 }
 
+// coreMePeople is a PersonReader that knows one account, or fails.
+type coreMePeople struct {
+	id   uuid.UUID
+	name string
+	err  error
+}
+
+func (p coreMePeople) Person(_ context.Context, id uuid.UUID) (db.Person, error) {
+	if p.err != nil {
+		return db.Person{}, p.err
+	}
+	if id != p.id {
+		return db.Person{}, db.ErrNotFound
+	}
+	return db.Person{ID: id, Name: p.name}, nil
+}
+
+// TestCoreMeAccountName proves GET /me names the account: login and
+// displayName are its name, and a failed read leaves them out (as the data
+// retention members are) instead of failing the call.
+func TestCoreMeAccountName(t *testing.T) {
+	serve := func(t *testing.T, people PersonReader) MeUser {
+		t.Helper()
+		handlers, err := NewCoreHandlers(CoreOptions{
+			Store: &coreFakeStore{}, Admission: &coreFakeAdmission{}, People: people,
+			Now: func() time.Time { return coreFixedNow },
+		})
+		if err != nil {
+			t.Fatalf("NewCoreHandlers: %v", err)
+		}
+		recorder := coreServe(handlers.Me, coreTestRequest(http.MethodGet, PathMe, nil, coreTestOwner))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200", recorder.Code)
+		}
+		var response MeResponse
+		if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+			t.Fatal(err)
+		}
+		return response.User
+	}
+
+	t.Run("the account's name", func(t *testing.T) {
+		user := serve(t, coreMePeople{id: coreTestOwner, name: "alice"})
+		if user.ID != coreTestOwner.String() || user.Login != "alice" || user.DisplayName != "alice" {
+			t.Fatalf("user = %+v, want login and displayName alice", user)
+		}
+	})
+	t.Run("a failed read leaves the name out", func(t *testing.T) {
+		user := serve(t, coreMePeople{err: errors.New("storage down")})
+		if user.ID != coreTestOwner.String() || user.Login != "" || user.DisplayName != "" {
+			t.Fatalf("user = %+v, want the id only", user)
+		}
+	})
+	t.Run("an unknown account leaves the name out", func(t *testing.T) {
+		user := serve(t, coreMePeople{id: uuid.NewV7(), name: "someone else"})
+		if user.Login != "" || user.DisplayName != "" {
+			t.Fatalf("user = %+v, want no name", user)
+		}
+	})
+}
+
 func TestCoreCreateValidDefaults(t *testing.T) {
 	store := &coreFakeStore{}
 	admission := &coreFakeAdmission{}
@@ -449,11 +510,15 @@ func TestCoreCreateValidation(t *testing.T) {
 		{name: "count over maximum", body: `{"count":1001,"from":"base"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
 		{name: "count with failFast", body: `{"count":2,"from":"base","failFast":true}`, status: http.StatusBadRequest, code: apierr.CodeCountWithFailFast},
 		{name: "setup script", body: `{"setupScript":1}`, status: http.StatusBadRequest, code: apierr.CodeInvalidSetupScript},
-		{name: "visibility", body: `{"visibility":"private"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		{name: "visibility unknown", body: `{"visibility":"team"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		{name: "visibility null", body: `{"visibility":null}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		{name: "shared in a personal wallet", body: `{"visibility":"shared"}`, status: http.StatusBadRequest, code: apierr.CodeNotOrgSandbox},
 		{name: "hosted ports without an edge domain", body: `{"hostedPorts":[{"port":8080}]}`, status: http.StatusConflict, code: apierr.CodeHostingDisabled},
 		{name: "files", body: `{"files":[{"path":"/etc/a","content":"x"}]}`, status: http.StatusBadRequest, code: apierr.CodeInvalidFiles},
-		{name: "org", body: `{"org":"personal"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
-		{name: "teamId", body: `{"teamId":"team"}`, status: http.StatusBadRequest, code: apierr.CodeInvalidJSON},
+		// The access step resolves the wallet a create names. A handler reached
+		// without it fails instead of using another wallet.
+		{name: "org without the access step", body: `{"org":"personal"}`, status: http.StatusInternalServerError, code: apierr.CodeInternal},
+		{name: "teamId without the access step", body: `{"teamId":"team"}`, status: http.StatusInternalServerError, code: apierr.CodeInternal},
 		{name: "unknown query", body: `{}`, query: "?org=personal", status: http.StatusBadRequest, code: apierr.CodeInvalidQuery},
 		{name: "malformed percent query", body: `{}`, query: "?a=%zz", status: http.StatusBadRequest, code: apierr.CodeInvalidQuery},
 		{name: "malformed semicolon query", body: `{}`, query: "?a;b", status: http.StatusBadRequest, code: apierr.CodeInvalidQuery},

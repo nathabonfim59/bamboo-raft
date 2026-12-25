@@ -5,10 +5,13 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"io/fs"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"uuid"
 )
 
 // MigrateFSForTest applies the migrations at the root of migrations instead
@@ -25,6 +28,21 @@ func SetSlugRandForTest(s *Store, r io.Reader) {
 		return
 	}
 	s.slugRand.Store(&r)
+}
+
+// WithMemberCapLockForTest runs held in a transaction that has called
+// lockMemberCapTx for member of org, and nothing else. It waits at most wait
+// for the lock.
+func (s *Store) WithMemberCapLockForTest(ctx context.Context, org, member uuid.UUID, wait time.Duration, held func() error) error {
+	return s.runTx(ctx, "member cap lock", func(ctx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", wait.Milliseconds())); err != nil {
+			return fmtError("set lock timeout", err)
+		}
+		if _, err := lockMemberCapTx(ctx, tx, org, member); err != nil {
+			return err
+		}
+		return held()
+	})
 }
 
 // InsertMemory is [Store.insertMemoryTx] in a transaction of its own, for the

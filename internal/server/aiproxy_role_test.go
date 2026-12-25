@@ -40,15 +40,15 @@ func TestAIProxyUsageSink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	owner, profile := uuid.NewV7(), uuid.NewV7()
+	owner, payer, profile := uuid.NewV7(), uuid.NewV7(), uuid.NewV7()
 	sink := aiUsageSink{buffer: buffer}
 	sink.Record(aiproxy.Usage{
-		SandboxID: "bx_aaaaaaaa", Owner: owner, Profile: profile,
+		SandboxID: "bx_aaaaaaaa", Owner: owner, Profile: profile, ProfileOwner: payer,
 		Credential: "anthropic-api-key", Model: "m",
 		Input: new(int64(3)), Output: new(int64(5)), CacheRead: new(int64(7)), CacheWrite: new(int64(11)),
 	})
 	sink.Record(aiproxy.Usage{
-		SandboxID: "bx_aaaaaaaa", Owner: owner, Profile: profile,
+		SandboxID: "bx_aaaaaaaa", Owner: owner, Profile: profile, ProfileOwner: payer,
 		Credential: "anthropic-api-key", Model: "m", Error: true,
 	})
 	if err := buffer.Flush(t.Context()); err != nil {
@@ -59,7 +59,7 @@ func TestAIProxyUsageSink(t *testing.T) {
 	}
 	got := store.adds[0]
 	wantKey := db.AIUsageKey{
-		Day: got.Day, SandboxID: "bx_aaaaaaaa", Owner: owner, WalletOwner: owner,
+		Day: got.Day, SandboxID: "bx_aaaaaaaa", Owner: owner, WalletOwner: payer,
 		Profile: profile, Credential: "anthropic-api-key", Model: "m",
 	}
 	if got.AIUsageKey != wantKey {

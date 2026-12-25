@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"uuid"
+
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/edge"
 	"github.com/nathabonfim59/bamboo-raft/internal/server/config"
@@ -43,6 +45,10 @@ func (edgeTestRoutes) EdgeBrowserRoute(context.Context, string) (db.EdgeRoute, e
 
 func (edgeTestRoutes) EdgeOpenTicket(context.Context, string, []byte) (db.OpenTicket, error) {
 	return db.OpenTicket{}, db.ErrNotFound
+}
+
+func (edgeTestRoutes) EdgeViewAccess(context.Context, string, uuid.UUID, db.ViewKind, uint) (bool, error) {
+	return false, nil
 }
 
 // edgeTestDialer sends every sandbox connection to one local address.

@@ -60,8 +60,7 @@
 #                main; the host crashed: the whole unit killed, journals cut,
 #                another boot id), every Output and Environment case,
 #                Processes and Erase must pass. It runs the jailed Output
-#                group with NodeRestart and HostCrash, so TestKVMJailOutput
-#                has no stage of its own
+#                group with NodeRestart and HostCrash
 #   network      TestKVMNetworkAcceptance (Direct and Link on a real tap
 #                network, the suite's Phase 1, Phase 3 and Phase 4 groups with
 #                SSH dialled through the real ingress), TestKVMPortThroughput
@@ -194,6 +193,7 @@ allowed_skips=(
 	'^TestKVMConformanceLink/Output/HostCrash$ :: the in-process node cannot lose its host; TestKVMOutputNodeProcess covers it'
 	'^TestKVMNetworkAcceptance/(Direct|Link)/AllPhase1/Output/(NodeRestart|HostCrash)$ :: the network acceptance has no restart or crash of its node helper; the jail stage (TestKVMJailAcceptance, the jailed unit) and the nodeproc stage prove both'
 	'^TestKVMNetworkAcceptance/(Direct|Link)/AllPhase1/GuestCalls$ :: the network acceptance has no guest-call hook in its node helper (never had, since Phase 3); the jail stage (TestKVMJailAcceptance) proves GuestCalls on Link and Direct'
+	'^TestKVMNetworkAcceptance/(Direct|Link)/AllPhase1/Phase6/DesktopView/OldNode$ :: the real node honours desktop_views; OldNode is for a node that does not (nodefake with OldDesktopViews, internal/nodefake tests)'
 )
 
 # The cases of the suite's Output group (internal/nodetest/phase4_output.go).

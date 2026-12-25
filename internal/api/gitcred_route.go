@@ -207,7 +207,9 @@ func (rt *GitCredentialRoute) serve(w http.ResponseWriter, r *http.Request) {
 		gitcredRefuse(w, r)
 		return
 	}
-	cred, token, err := rt.store.GitCredentialForHost(ctx, owner, host)
+	// The credential is the environment's owner's: in an organization that can be
+	// the person who made the sandbox.
+	cred, token, err := rt.store.GitCredentialForHost(ctx, pin.Pinned.OwnerID, host)
 	if err != nil {
 		rt.failed(ctx, "credential", err)
 		gitcredRefuse(w, r)

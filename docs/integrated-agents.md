@@ -149,7 +149,7 @@ without quotes); anything else is left out.
 | Codex | `~/.codex/config.toml` | `openai_base_url` when `OPENAI_BASE_URL` is set. `OPENAI_API_KEY` itself is read by Codex. When that key is a proxy placeholder (`bbraft_ai_...`), Codex goes over plain HTTPS instead: a custom provider `bbraft-openai` (`model_provider`, `base_url`, `env_key = "OPENAI_API_KEY"`, `wire_api = "responses"`, `supports_websockets = false`) and `responses_websockets = false` in `[features]`, because the built-in provider speaks the Responses WebSocket, which the AI proxy refuses, and Codex shows that refusal as the turn's error instead of falling back to `POST /responses`. A `model_provider` of your own wins and nothing is written; your own `[features]` table is kept whole. Codex uses only an OpenAI key: Codex 0.178 has no chat wire API (it refuses `wire_api = "chat"`: "no longer supported; set responses") and DeepSeek offers chat completions only, so DeepSeek reaches Claude Code through `ANTHROPIC_BASE_URL` and the multi-vendor harnesses (pi, OpenCode, Prime Agent) instead. |
 | pi | `~/.pi/agent/models.json` | For each provider whose `<PREFIX>_BASE_URL` is set: `providers.<id>.baseUrl` and `providers.<id>.apiKey` = `$<PREFIX>_API_KEY`. pi reads only `$NAME` and `${NAME}` as variables, at each request; a bare name would be sent as the key itself. A key without a base URL needs nothing: pi reads it. |
 | Prime Agent | `~/.prime/agent/models.json` | The same entries as pi, but `apiKey` = `<PREFIX>_API_KEY`, the bare name: Prime Agent looks a bare value up as a variable and has no `$` form. |
-| OpenCode | `~/.config/opencode/opencode.json` | For each provider whose base URL is set: `provider.<id>.options.baseURL` = `{env:<PREFIX>_BASE_URL}` and `options.apiKey` = `{env:<PREFIX>_API_KEY}`. No value is written at all. |
+| OpenCode | `~/.config/opencode/opencode.json` | For each provider whose base URL is set: `provider.<id>.options.baseURL` = `{env:<PREFIX>_BASE_URL}` and `options.apiKey` = `{env:<PREFIX>_API_KEY}`. No value is written at all. OpenCode 2.6.0 reads only `provider.<id>.options`: a `settings` block is ignored, and `ANTHROPIC_BASE_URL` alone in the environment is too. |
 | Kimi Code | `~/.kimi-code/config.toml` | With `MOONSHOT_API_KEY`: a provider `bbraft-moonshot` with `api_key_env = "MOONSHOT_API_KEY"` and `base_url` (`MOONSHOT_BASE_URL`, else the vendor's), its model, and `default_model`. Kimi reads no key variable by itself, and never `api_key`: this field is the only form that names a variable. |
 | Mistral Vibe | `~/.vibe/config.toml` | With `MISTRAL_BASE_URL` (a proxy) and `MISTRAL_API_KEY`: a provider `bbraft-mistral` with `api_base` and `api_key_env_var = "MISTRAL_API_KEY"`, its model and `active_model`. Without a base URL Vibe reads the key itself. |
 
@@ -175,10 +175,26 @@ sandbox*. It is true when any of these holds, and only names and presence are
 read, never a value (nothing of a key reaches the hello or a log):
 
 - the harness's login file exists: Claude Code `~/.claude/.credentials.json`,
-  Codex `~/.codex/auth.json`, OpenCode `~/.local/share/opencode/auth.json`, pi
-  and Prime Agent `~/.pi/agent/auth.json` and `~/.prime/agent/auth.json`.
+  Codex `~/.codex/auth.json`, OpenCode 1.x `~/.local/share/opencode/auth.json`,
+  pi and Prime Agent `~/.pi/agent/auth.json` and `~/.prime/agent/auth.json`.
   Kimi Code and Mistral Vibe have no recorded login file, so none counts for
   them;
+- OpenCode 2.x keeps its logins in a database (`opencode.db` in its data
+  directory, `~/.local/share/opencode` or under `XDG_DATA_HOME`; another release
+  channel `opencode-<channel>.db`, or the file `OPENCODE_DB` names), not in
+  `auth.json` (it imports a 1.x `auth.json` into the database at its first
+  start and keeps the file, so that file alone still counts, and a 2.x login can
+  exist with no file). The agent server does not read the database: when one
+  exists it runs `opencode auth list --standalone` (without the flag the program
+  starts its background service and leaves it running) and counts a **stored**
+  row in its text, whose columns are separated by two or more spaces (a key
+  variable of the environment, an `environment` row, is not a login). The program runs in
+  its own process group, at most ten seconds, with an environment of the search
+  path, the locale, the data-directory variables and the no-update variable, and
+  never a credential; its output is not logged. The answer is kept until the
+  program or a database file (or its write-ahead file) changes in size or time. A
+  program that fails, takes too long or prints something else counts as not
+  signed in;
 - its own config names a key variable that is **set and not empty** in the
   environment the harness starts with: Codex `env_key`, Kimi `api_key_env`,
   Vibe `api_key_env_var`, OpenCode `{env:VAR}` in `options.apiKey`, pi

@@ -92,8 +92,9 @@ type DesktopStore interface {
 	HostDesktop(ctx context.Context, owner uuid.UUID, sandboxID string, spec db.DesktopSpec) (db.DesktopRoute, error)
 	// HostBrowser sets the browser-view gate of a sandbox and returns it.
 	HostBrowser(ctx context.Context, owner uuid.UUID, sandboxID string, public bool) (db.BrowserRoute, error)
-	// IssueOpenTicket stores the hash of a new open ticket of one view.
-	IssueOpenTicket(ctx context.Context, owner uuid.UUID, sandboxID string, kind db.ViewKind, ticketSHA256 []byte) error
+	// IssueOpenTicket stores the hash of a new open ticket of one view, issued
+	// to person.
+	IssueOpenTicket(ctx context.Context, owner, person uuid.UUID, sandboxID string, kind db.ViewKind, ticketSHA256 []byte) error
 }
 
 var _ DesktopStore = (*db.Store)(nil)
@@ -482,8 +483,9 @@ func newOpenTicket() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
-// openTicket mints and stores the ticket of a protected view. A public view
-// has none: the answer is "".
+// openTicket mints and stores the ticket of a protected view, issued to the
+// person of ctx: the edge admits it only while they may use the sandbox. A
+// public view has none: the answer is "".
 func (d *Desktop) openTicket(ctx context.Context, owner uuid.UUID, sandboxID string, kind db.ViewKind, public bool) (string, *apierr.Error) {
 	if public {
 		return "", nil
@@ -491,7 +493,7 @@ func (d *Desktop) openTicket(ctx context.Context, owner uuid.UUID, sandboxID str
 	ticket, err := newOpenTicket()
 	if err == nil {
 		sum := sha256.Sum256([]byte(ticket))
-		err = d.store.IssueOpenTicket(ctx, owner, sandboxID, kind, sum[:])
+		err = d.store.IssueOpenTicket(ctx, owner, requestPerson(ctx, owner), sandboxID, kind, sum[:])
 	}
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {

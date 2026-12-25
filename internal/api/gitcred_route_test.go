@@ -33,7 +33,10 @@ var gcrForeign = uuid.MustParse("018f4b1c-7e2d-7a3b-9c4d-0000000000ff")
 
 // gcrPin is pinned to a version that passes git, and so does the latest.
 func gcrPin() db.GitPin {
-	return db.GitPin{Pinned: db.EnvironmentVersion{Number: 1, PassGithub: true}, Latest: db.EnvironmentVersion{Number: 2, PassGithub: true}}
+	return db.GitPin{
+		Pinned: db.EnvironmentVersion{OwnerID: coreTestOwner, Number: 1, PassGithub: true},
+		Latest: db.EnvironmentVersion{OwnerID: coreTestOwner, Number: 2, PassGithub: true},
+	}
 }
 
 // gcrPins is the fake of GitCredentialPins.
@@ -188,6 +191,21 @@ func TestGitCredentialRouteAnswer(t *testing.T) {
 	}
 	if audits != 5 {
 		t.Fatalf("%d audit lines for 5 handed out credentials", audits)
+	}
+}
+
+// TestGitCredentialRouteEnvironmentOwner: the credential is the one of the
+// environment's owner, not of the sandbox's wallet, which has one for the same
+// host.
+func TestGitCredentialRouteEnvironmentOwner(t *testing.T) {
+	h := newGCRHarness(t)
+	h.pins.pins[gcrForeign.String()+"/"+gcrOther] = gcrPin()
+	rec := h.call(gcrOther, GuestCallKeyID, gcrForeign, gcrGood)
+	var got struct {
+		Username string `json:"username"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || rec.Code != 200 || got.Username != "x-access-token" {
+		t.Fatalf("%d with the credential of %q, %v; want the environment's owner's", rec.Code, got.Username, err)
 	}
 }
 

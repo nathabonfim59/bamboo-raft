@@ -62,6 +62,15 @@ func TestConformanceOldDesktopViews(t *testing.T) {
 	}))
 }
 
+// TestConformanceOldSSHIngress runs the suite against a fake that behaves as
+// a Phase 7 node predating SetSSHIngress: the SSHIngress group skips and the
+// old-node row checks UNIMPLEMENTED.
+func TestConformanceOldSSHIngress(t *testing.T) {
+	fake := nodefake.New("fake-old-ingress", t.TempDir())
+	fake.DisableSSHIngress = true
+	nodetest.Run(t, serveFake(t, fake), nodetest.FakeHooks(fake, nodetest.Options{}))
+}
+
 // TestDesktopViewInfo checks what Info says about views in both modes.
 func TestDesktopViewInfo(t *testing.T) {
 	for _, old := range []bool{false, true} {

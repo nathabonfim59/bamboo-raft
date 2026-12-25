@@ -4,8 +4,9 @@ package api
 // environment (this file), its single-item changes (environments_items.go), and
 // /secrets and POST /repos, which work on the default environment
 // (environments_secrets.go). The contents of an environment (variables, secret
-// files, setup scripts) are secrets that the owner reads back in plain text:
-// every answer of these routes, errors included, carries Cache-Control:
+// files, setup scripts) are secrets that whoever may write them reads back in
+// plain text (a member of an org who may only use an environment reads them
+// empty, environments_access.go): every answer of these routes, errors included, carries Cache-Control:
 // no-store, and nothing here puts a content in a log line, an error or an audit
 // record. An audit record names the environment, the version number and the kind
 // of change, and for a variable its name.
@@ -16,6 +17,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"time"
 
 	"uuid"
@@ -93,11 +95,13 @@ var errEnvironmentItemNotFound = errors.New("api: environment item not found")
 type EnvironmentStore interface {
 	ListEnvironments(ctx context.Context, owner uuid.UUID) ([]db.Environment, error)
 	DefaultEnvironment(ctx context.Context, owner uuid.UUID) (db.Environment, error)
-	CreateEnvironment(ctx context.Context, owner uuid.UUID, name string) (db.Environment, error)
-	DeleteEnvironment(ctx context.Context, owner, id uuid.UUID) (db.Environment, error)
-	EditEnvironment(ctx context.Context, owner, id uuid.UUID, edit db.EnvironmentEdit) (db.EnvironmentEditResult, error)
+	// The writes name who makes them: the store checks an organization member's
+	// role again in the transaction that writes.
+	CreateEnvironmentAs(ctx context.Context, actor, owner uuid.UUID, name string, access *db.ResourceAccessUpdate) (db.Environment, error)
+	DeleteEnvironmentAs(ctx context.Context, actor, owner, id uuid.UUID) (db.Environment, error)
+	EditEnvironmentAs(ctx context.Context, actor, owner, id uuid.UUID, edit db.EnvironmentEdit) (db.EnvironmentEditResult, error)
 	EditDefaultEnvironment(ctx context.Context, owner uuid.UUID, edit db.EnvironmentEdit) (db.EnvironmentEditResult, error)
-	ChangeEnvironment(ctx context.Context, owner, id uuid.UUID, fn func(*environments.Config) error) (db.EnvironmentVersion, error)
+	ChangeEnvironmentAs(ctx context.Context, actor, owner, id uuid.UUID, fn func(*environments.Config) error) (db.EnvironmentVersion, error)
 	EnvironmentVersions(ctx context.Context, owner, environment uuid.UUID, limit int) ([]db.EnvironmentVersion, error)
 	EnvironmentVersionConfig(ctx context.Context, owner, versionID uuid.UUID) (db.EnvironmentVersion, environments.Config, error)
 	Repository(ctx context.Context, owner, id uuid.UUID) (db.Repository, error)
@@ -263,9 +267,11 @@ type EnvironmentVersionSummary struct {
 }
 
 // SandboxEnvironment is one environment on the wire: its latest version's
-// flags and contents (secrets, in plain text for the owner). credentialProfileId
-// is the id of the profile it names, null for the owner's default; access does
-// not exist yet and is left out.
+// flags and contents (secrets, in plain text for whoever may write it: the
+// owner of a personal one, the owner and admins of an org's). A member of an org
+// gets envContents and the contents of the secret files empty, with the paths.
+// credentialProfileId is the id of the profile it names, null for the owner's
+// default.
 type SandboxEnvironment struct {
 	ID                     string                      `json:"id"`
 	Name                   string                      `json:"name"`
@@ -284,6 +290,7 @@ type SandboxEnvironment struct {
 	SecretFiles            []SecretFile                `json:"secretFiles"`
 	SelectedRepositories   []SelectedRepository        `json:"selectedRepositories"`
 	Versions               []EnvironmentVersionSummary `json:"versions"`
+	Access                 ResourceAccess              `json:"access"`
 }
 
 // EnvironmentResponse answers an update or a delete of one environment.
@@ -336,8 +343,10 @@ func (h *EnvironmentHandlers) selectedRepositories(ctx context.Context, owner uu
 
 // environmentWire opens one version of an environment and builds its wire form.
 // The version is given, never "the latest again", so that the flags, the number
-// and the contents of one entry belong together.
-func (h *EnvironmentHandlers) environmentWire(ctx context.Context, owner uuid.UUID, e db.Environment, versionID uuid.UUID) (SandboxEnvironment, error) {
+// and the contents of one entry belong together. With hide, the variables and
+// the contents of the secret files are left empty: what a member of an org who
+// may only use the environment reads.
+func (h *EnvironmentHandlers) environmentWire(ctx context.Context, owner uuid.UUID, e db.Environment, versionID uuid.UUID, hide bool) (SandboxEnvironment, error) {
 	v, cfg, err := h.store.EnvironmentVersionConfig(ctx, owner, versionID)
 	if err != nil {
 		return SandboxEnvironment{}, err
@@ -372,6 +381,17 @@ func (h *EnvironmentHandlers) environmentWire(ctx context.Context, owner uuid.UU
 		SecretFiles:            wireSecretFiles(cfg.SecretFiles),
 		SelectedRepositories:   selected,
 		Versions:               make([]EnvironmentVersionSummary, len(versions)),
+		Access:                 wireResourceAccess(e.Access),
+	}
+	if hide {
+		out.EnvContents = ""
+		for i := range out.SecretFiles {
+			out.SecretFiles[i].Contents = ""
+		}
+		// A setup script may carry a secret too.
+		for i := range out.SelectedRepositories {
+			out.SelectedRepositories[i].SetupScript = ""
+		}
 	}
 	if e.SafetyAnsweredAt != nil {
 		out.SafetyAnsweredAt = new(e.SafetyAnsweredAt.UTC())
@@ -413,7 +433,11 @@ func (h *EnvironmentHandlers) list(w http.ResponseWriter, r *http.Request) {
 		h.fail(w, r, "list environments", err)
 		return
 	}
-	h.writeList(w, r, owner, envs)
+	// A member of an org does not see what its access list leaves them out of.
+	if user := requestEnvUser(r); user != nil {
+		envs = slices.DeleteFunc(envs, func(e db.Environment) bool { return !user.allows(e) })
+	}
+	h.writeList(w, r, owner, keyEnvironments(r, envs))
 }
 
 // writeList answers with the environments, opening and encoding one at a time:
@@ -423,8 +447,9 @@ func (h *EnvironmentHandlers) list(w http.ResponseWriter, r *http.Request) {
 // the connection, so that the client never takes a short answer for a whole one.
 func (h *EnvironmentHandlers) writeList(w http.ResponseWriter, r *http.Request, owner uuid.UUID, envs []db.Environment) {
 	ctx := r.Context()
+	hide := !requestEnvUser(r).manages()
 	encode := func(e db.Environment) ([]byte, error) {
-		wire, err := h.environmentWire(ctx, owner, e, e.LatestVersionID)
+		wire, err := h.environmentWire(ctx, owner, e, e.LatestVersionID, hide)
 		if err != nil {
 			return nil, err
 		}
@@ -478,12 +503,12 @@ func (h *EnvironmentHandlers) create(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	name, apiErr := parseEnvironmentCreate(r)
+	name, access, apiErr := parseEnvironmentCreate(r)
 	if apiErr != nil {
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
-	env, err := h.store.CreateEnvironment(r.Context(), owner, name)
+	env, err := h.store.CreateEnvironmentAs(r.Context(), environmentWriter(r, owner), owner, name, access)
 	if errors.Is(err, db.ErrNameTaken) {
 		apierr.WriteError(w, r, apierr.New(http.StatusConflict, apierr.CodeConflict, "an environment with this name already exists"))
 		return
@@ -533,7 +558,9 @@ func (h *EnvironmentHandlers) update(w http.ResponseWriter, r *http.Request) {
 	if update.profileGiven && update.profileRef != nil {
 		var found db.CredentialProfileView
 		var err error
-		if h.profiles != nil {
+		// An org has no credential profiles, so none can be named; asking the
+		// store would make it the org's default profile.
+		if h.profiles != nil && requestEnvUser(r) == nil {
 			found, err = h.profiles.CredentialProfileByRef(ctx, owner, *update.profileRef)
 		} else {
 			err = db.ErrNotFound
@@ -553,6 +580,7 @@ func (h *EnvironmentHandlers) update(w http.ResponseWriter, r *http.Request) {
 		MakeDefault:        update.makeDefault,
 		RefuseUnsetDefault: update.refuseUnsetDefault,
 		AnswerSafety:       update.answerSafety,
+		Access:             update.access,
 	}
 	if update.hasConfig() {
 		edit.Config = func(c *environments.Config) error {
@@ -560,7 +588,7 @@ func (h *EnvironmentHandlers) update(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 	}
-	res, err := h.store.EditEnvironment(ctx, owner, id, edit)
+	res, err := h.store.EditEnvironmentAs(ctx, environmentWriter(r, owner), owner, id, edit)
 	switch {
 	case errors.Is(err, db.ErrNameTaken):
 		apierr.WriteError(w, r, apierr.New(http.StatusBadRequest, apierr.CodeInvalidName, "name: another environment already has this name"))
@@ -578,7 +606,7 @@ func (h *EnvironmentHandlers) update(w http.ResponseWriter, r *http.Request) {
 	}
 	// The change is committed: its record comes before anything that can fail.
 	h.audit(ctx, owner, id, res.Version.Number, updateKind(update, res), "")
-	wire, err := h.environmentWire(ctx, owner, res.Environment, res.Version.ID)
+	wire, err := h.environmentWire(ctx, owner, res.Environment, res.Version.ID, !requestEnvUser(r).manages())
 	if err != nil {
 		h.fail(w, r, "update environment", err)
 		return
@@ -601,6 +629,9 @@ func updateKind(u environmentUpdate, res db.EnvironmentEditResult) string {
 	if u.answerSafety {
 		kind += ".safety"
 	}
+	if u.access != nil {
+		kind += ".access"
+	}
 	return kind
 }
 
@@ -612,7 +643,7 @@ func (h *EnvironmentHandlers) delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
-	env, err := h.store.DeleteEnvironment(ctx, owner, id)
+	env, err := h.store.DeleteEnvironmentAs(ctx, environmentWriter(r, owner), owner, id)
 	switch {
 	case errors.Is(err, db.ErrEnvironmentIsDefault), errors.Is(err, db.ErrLastEnvironment):
 		apierr.WriteError(w, r, apierr.New(http.StatusConflict, apierr.CodeIsDefault,
@@ -624,7 +655,7 @@ func (h *EnvironmentHandlers) delete(w http.ResponseWriter, r *http.Request) {
 	}
 	// The change is committed: its record comes before anything that can fail.
 	h.audit(ctx, owner, id, env.LatestVersionNumber, "environment.delete", "")
-	wire, err := h.environmentWire(ctx, owner, env, env.LatestVersionID)
+	wire, err := h.environmentWire(ctx, owner, env, env.LatestVersionID, !requestEnvUser(r).manages())
 	if err != nil {
 		h.fail(w, r, "delete environment", err)
 		return
@@ -657,7 +688,17 @@ func (h *EnvironmentHandlers) fail(w http.ResponseWriter, r *http.Request, opera
 	switch {
 	case errors.Is(err, db.ErrNotFound), errors.Is(err, errEnvironmentItemNotFound):
 		apiErr = coreNotFound()
+	case errors.Is(err, db.ErrNotOrgMember):
+		// The org was deleted, or the caller left it, while the request ran.
+		apiErr = notOrgMember()
+	case errors.Is(err, db.ErrOrgRole):
+		// The caller's role changed while the request ran.
+		apiErr = accessOrgRole()
 	default:
+		if ae, ok := errors.AsType[*db.AccessError](err); ok {
+			apiErr = invalidAccess("access: " + ae.Reason)
+			break
+		}
 		if ve, ok := errors.AsType[*environments.ValidationError](err); ok {
 			apiErr = environmentValidationError(ve)
 			break

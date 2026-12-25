@@ -42,7 +42,7 @@ func probeArgs(cpu string) []string {
 		"-nodefaults", "-no-user-config", "-no-reboot",
 		"-m", fmt.Sprintf("%dM", ProbeMemoryMiB),
 		"-smp", "1",
-		"-chardev", argChardev,
+		"-chardev", argNullChardev,
 		"-serial", argSerial,
 		"-qmp", argQMP,
 		"-display", argDisplay,

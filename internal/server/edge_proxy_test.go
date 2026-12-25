@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"uuid"
+
 	"google.golang.org/grpc"
 
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
@@ -163,6 +165,10 @@ func (edgeTestOneRoute) EdgeBrowserRoute(context.Context, string) (db.EdgeRoute,
 
 func (edgeTestOneRoute) EdgeOpenTicket(context.Context, string, []byte) (db.OpenTicket, error) {
 	return db.OpenTicket{}, db.ErrNotFound
+}
+
+func (edgeTestOneRoute) EdgeViewAccess(context.Context, string, uuid.UUID, db.ViewKind, uint) (bool, error) {
+	return false, nil
 }
 
 // TestServeEdgeProxiesThroughNodeLink is the data path of

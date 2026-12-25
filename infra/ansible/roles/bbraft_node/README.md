@@ -64,7 +64,7 @@ or the inventory example.
 | `/etc/bbraft-node-v1` | `0750` root:root | configuration |
 | `/etc/bbraft-node-v1/node.token` | `0600` root:root | raw node token |
 | `/etc/bbraft-node-v1/server-ca.pem` | `0644` root:root | copy of the controller CA bundle (only with TLS and a CA source) |
-| `/var/lib/bbraft-node-v1` | `0700` root:root | lock, jail state, VM disks, QMP sockets, serial logs |
+| `/var/lib/bbraft-node-v1` | `0700` root:root | lock, jail state, VM disks, QMP and console sockets, console logs |
 | `/var/lib/bbraft-node-v1/.bbraft-node-data-v1` | `0600` root:root | v1 data-root marker (`bbraft-node data root v1`) |
 | `/var/lib/bbraft-node-v1/images` | `0555` root:root | published image versions |
 | `/var/lib/bbraft-node-v1/images/<id>` | `0555` root:root | exactly the five files below, `0444` |
@@ -77,7 +77,8 @@ or the inventory example.
 | `/etc/bbraft-node-v1/s3-secret-access-key` | `0600` root:root | remote-mode secret (written by this role, `no_log`) |
 
 An image version directory contains exactly `kernel`, `initrd`, `root.qcow2`,
-`packages.json` and `manifest.json`. Each first install uses a unique hidden
+`packages.json` and `manifest.json`; from image v7 on also
+`inspector.cpio.zst`. Each first install uses a unique hidden
 `.staging-*` directory at the image root, outside the version directory; the
 node ignores invalid image ids. Staging and binary candidates are removed in
 an `always` block, and image publication uses `mv -nT` so a concurrent apply
@@ -290,6 +291,17 @@ The role creates and checks nothing for the journals: the node makes
 creates, so there is no new directory task. Leave room for the bound beside the
 chunk cache and the VM disks.
 
+## Console logs
+
+What a guest prints on its serial console is kept in a bounded log in the VM's
+directory. The bound is rendered always, with the binary's default:
+
+| Variable | Default | Flag | Bounds |
+|---|---|---|---|
+| `bbraft_node_console_log_max` | `2097152` (2 MiB) | `-node.console-log-max` | bytes for each VM: `65536` (64 KiB) to `1073741824` (1 GiB) |
+
+See [node.md](../../../../docs/node.md#the-serial-console).
+
 ## Unit and flags
 
 `ExecStart` contains only the exact typed flags from
@@ -348,6 +360,8 @@ chunk cache and the VM disks.
 | `-node.lazy-fetch-parallel` | `BBRAFT_NODE_LAZY_FETCH_PARALLEL` | `8` | background chunk fetch parallelism; `1..64` |
 | `-node.lazy-fetch-timeout` | `BBRAFT_NODE_LAZY_FETCH_TIMEOUT` | `2m` | bound a guest waits for one chunk; `10s..1h` |
 | `-node.lazy-reconnect-seconds` | `BBRAFT_NODE_LAZY_RECONNECT_SECONDS` | `60` | QEMU NBD reconnect delay; `1..3600` |
+| `-node.inspectors-max` | `BBRAFT_NODE_INSPECTORS_MAX` | `4` (`bbraft_node_inspectors_max`, always rendered) | inspector VMs open at once, `0..64`; `0` turns snapshot inspection off |
+| `-node.vsock-kick-fix` | `BBRAFT_NODE_VSOCK_KICK_FIX` | `auto` (`bbraft_node_vsock_kick_fix`, always rendered) | whether the host kernel has Linux commit bb52825eddec (vhost_vsock, first in Linux 7.4): `auto` reads it from the kernel release, `present` or `absent` is your word for a distribution kernel; only reported (the node's connect line in the server log), the ring fill covers a host without it |
 
 `bbraft_node_cpu_features` (default `[]`) renders `-node.cpu-features` as a
 comma-joined list of `+name`/`-name` QEMU feature toggles; `vmx`/`svm` are
@@ -444,10 +458,10 @@ verified after every apply. Check mode reads and changes nothing.
 
 `bbraft_node_images` lists controller directories. Before the first install the
 role verifies the manifest (`schemaVersion` 1, id equal to the directory
-basename, exactly the four artifacts, `qcow2`/`ext4` root metadata whose
-`diskGiB` and `virtualSizeBytes` agree) and every artifact's size and sha256.
-It copies into a unique hidden staging directory, re-hashes all five staged
-files and compares the staged manifest to the intended version, makes the
+basename, exactly the four artifacts or those and `inspector.cpio.zst`,
+`qcow2`/`ext4` root metadata whose `diskGiB` and `virtualSizeBytes` agree) and
+every artifact's size and sha256. It copies into a unique hidden staging
+directory, re-hashes every staged artifact and compares the staged manifest to the intended version, makes the
 files `0444` and the directory `0555`, and publishes with `mv -nT`. A failed
 check, copy, target re-hash or concurrent winner leaves an existing version
 intact.
@@ -458,15 +472,21 @@ its declared sha256 and size; same-size corruption stops the run without
 rewriting anything. A different manifest stops the run instead of replacing a
 version that VM disks may depend on. The role never deletes an image version.
 
+A `bbraft-node` from before image v7 skips an image with `inspector.cpio.zst`
+(it logs `image failed verification; skipping`), so deploy the node binary
+first or in the same run: the service restarts after both are in place. Going
+back to such a binary leaves the sandboxes made from a v7 image without it.
+
 ## Example (private inventory, never committed)
 
 ```yaml
-bbraft_node_binary_src: "{{ playbook_dir }}/../../bin/bbraft-node"
+# The role refuses a path with "..": realpath turns it into a clean one.
+bbraft_node_binary_src: "{{ (playbook_dir ~ '/../../bin/bbraft-node') | realpath }}"
 bbraft_node_binary_sha256: "<sha256 of bin/bbraft-node>"
 bbraft_node_token: "<token from the vault>"
 bbraft_node_server_addr: "127.0.0.1:7701"    # default; use a private address for a remote server
 bbraft_node_images:
-  - "{{ playbook_dir }}/../../images/out/ubuntu-24.04-v1"
+  - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v7') | realpath }}"
 # Required production networking; placeholders below, real values in the
 # private inventory:
 bbraft_node_network_prefix: 10.42.0.0/16

@@ -21,6 +21,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -43,6 +44,10 @@ const TypeSSHKeyConfigured = "ssh_key.configured"
 // pinned error model sends details.retryAfterSeconds there; clients retry
 // after a few seconds once the guest has generated its host key.
 const sshHostKeyRetrySeconds = 5
+
+// sshKeyAddTimeout bounds the node call that adds a key. It is well below the
+// time the store waits for such a call (db.Store.BeginSSHKey).
+const sshKeyAddTimeout = 30 * time.Second
 
 // SSHKeyRequest is the pinned request body of POST .../sshkey.
 type SSHKeyRequest struct {
@@ -70,8 +75,11 @@ type SSHKeyResponse struct {
 type SSHKeyStore interface {
 	// Sandbox returns one live sandbox owned by owner.
 	Sandbox(ctx context.Context, owner uuid.UUID, id string) (db.Sandbox, error)
+	// BeginSSHKey records who is about to add which key, before the node is
+	// asked. db.ErrSSHKeyRefused: that person may not have one there.
+	BeginSSHKey(ctx context.Context, add db.SSHKeyAdd) (db.SSHKeyClaim, error)
 	// SetSandboxSSHAccess persists the endpoint and host key of one exact
-	// boot, fenced by node and lifecycle generation.
+	// boot, fenced by node and lifecycle generation, and ends the claim.
 	SetSandboxSSHAccess(ctx context.Context, params db.SetSSHAccessParams) (db.Sandbox, error)
 }
 
@@ -169,6 +177,14 @@ func (h *sshKeyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer h.closeClient(closeClient)
 
+	// No key reaches a VM without a row that says whose it is.
+	claim, apiErr := h.begin(ctx, owner, sandboxID, request.Key)
+	if apiErr != nil {
+		if ctx.Err() == nil {
+			apierr.WriteError(w, r, apiErr)
+		}
+		return
+	}
 	access, apiErr := h.addKey(ctx, client, sandboxID, request.Key)
 	if apiErr != nil {
 		if ctx.Err() == nil {
@@ -180,7 +196,7 @@ func (h *sshKeyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	stored, apiErr := h.persist(ctx, owner, row, access)
+	stored, apiErr := h.persist(ctx, owner, row, access, claim)
 	if apiErr != nil {
 		if ctx.Err() == nil {
 			apierr.WriteError(w, r, apiErr)
@@ -304,10 +320,31 @@ func (h *sshKeyHandler) closeClient(closeClient func() error) {
 	}
 }
 
+// begin records that the person of the request is about to add key.
+func (h *sshKeyHandler) begin(ctx context.Context, owner uuid.UUID, sandboxID, key string) (*db.SSHKeyClaim, *apierr.Error) {
+	claim, err := h.store.BeginSSHKey(ctx, db.SSHKeyAdd{
+		Owner: owner, SandboxID: sandboxID, Person: requestPerson(ctx, owner), Fingerprint: sshKeyFingerprint(key),
+	})
+	switch {
+	case err == nil:
+		return &claim, nil
+	case ctx.Err() != nil:
+		return nil, sshKeyInternal() // not written: the request is gone
+	case errors.Is(err, db.ErrNotFound):
+		return nil, sshKeyNotFound()
+	case errors.Is(err, db.ErrSSHKeyRefused):
+		return nil, sshKeyRefused()
+	}
+	h.logger.ErrorContext(ctx, "api: ssh key record failed", "sandbox_id", sandboxID, "error", sshKeyErrorName(err))
+	return nil, sshKeyInternal()
+}
+
 // addKey installs the public key on the node and validates the returned
 // connection metadata. The node's error text and the key never reach a log.
 func (h *sshKeyHandler) addKey(ctx context.Context, client nodev1.NodeClient, sandboxID, key string) (sshKeyAccess, *apierr.Error) {
-	response, err := client.AddSSHKey(ctx, &nodev1.AddSSHKeyRequest{
+	callCtx, cancel := context.WithTimeout(ctx, sshKeyAddTimeout)
+	defer cancel()
+	response, err := client.AddSSHKey(callCtx, &nodev1.AddSSHKeyRequest{
 		SandboxId: sandboxID,
 		PublicKey: key,
 	})
@@ -322,8 +359,9 @@ func (h *sshKeyHandler) addKey(ctx context.Context, client nodev1.NodeClient, sa
 	return sshKeyAccessFromNode(response)
 }
 
-// persist writes the node-confirmed metadata for the boot captured by row.
-func (h *sshKeyHandler) persist(ctx context.Context, owner uuid.UUID, row db.Sandbox, access sshKeyAccess) (db.Sandbox, *apierr.Error) {
+// persist writes the node-confirmed metadata for the boot captured by row, and
+// ends the claim of the key.
+func (h *sshKeyHandler) persist(ctx context.Context, owner uuid.UUID, row db.Sandbox, access sshKeyAccess, claim *db.SSHKeyClaim) (db.Sandbox, *apierr.Error) {
 	stored, err := h.store.SetSandboxSSHAccess(ctx, db.SetSSHAccessParams{
 		Owner:      owner,
 		SandboxID:  row.ID,
@@ -331,12 +369,15 @@ func (h *sshKeyHandler) persist(ctx context.Context, owner uuid.UUID, row db.San
 		Generation: row.LifecycleGeneration,
 		Endpoint:   access.Endpoint,
 		HostKey:    access.HostKey,
+		Key:        claim,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
 			return db.Sandbox{}, nil
 		}
 		switch {
+		case errors.Is(err, db.ErrSSHKeyRefused):
+			return db.Sandbox{}, sshKeyRefused()
 		case errors.Is(err, db.ErrNotFound):
 			return db.Sandbox{}, sshKeyNotFound()
 		case errors.Is(err, db.ErrSSHAccessStale):
@@ -433,6 +474,12 @@ func sshKeyErrorName(err error) string {
 // sshKeyNotFound is the owner-scoped missing-sandbox answer.
 func sshKeyNotFound() *apierr.Error {
 	return apierr.New(http.StatusNotFound, apierr.CodeNotFound, "not found")
+}
+
+// sshKeyRefused is the answer to a person who lost the use of the sandbox after
+// the access step let the request in. It names nothing of the sandbox.
+func sshKeyRefused() *apierr.Error {
+	return apierr.New(http.StatusForbidden, apierr.CodeSandboxPrivate, "you may not use this sandbox any more")
 }
 
 // sshKeyMachineNotRunning is the pinned SSH state and stale-fence answer. The

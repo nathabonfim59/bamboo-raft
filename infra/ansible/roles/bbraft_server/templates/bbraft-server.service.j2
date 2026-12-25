@@ -165,6 +165,9 @@ ExecStart={{ bbraft_server_binary_path | bbraft_systemd_exec_quote }} \
 {% if bbraft_server_lifecycle_rebalance | bool %}
     -lifecycle.rebalance \
 {% endif %}
+{% if bbraft_server_api_snapshot_download | bool %}
+    -api.snapshot-download \
+{% endif %}
     -lifecycle.setup-timeout-seconds {{ bbraft_server_setup_timeout_seconds_int | string | bbraft_systemd_exec_quote }} \
 {% if bbraft_server_lifecycle_memory_snapshots | bool %}
     -lifecycle.memory-snapshots \
@@ -175,6 +178,7 @@ ExecStart={{ bbraft_server_binary_path | bbraft_systemd_exec_quote }} \
     -logs.command-retention-days {{ bbraft_server_logs_command_retention_days_int | string | bbraft_systemd_exec_quote }} \
     -logs.process-retention-hours {{ bbraft_server_logs_process_retention_hours_int | string | bbraft_systemd_exec_quote }} \
     -logs.agent-result-retention-days {{ bbraft_server_logs_agent_result_retention_days_int | string | bbraft_systemd_exec_quote }} \
+    -logs.usage-retention-days {{ bbraft_server_logs_usage_retention_days_int | string | bbraft_systemd_exec_quote }} \
 {% if bbraft_server_logs_loki_url | length > 0 %}
     -logs.loki-url {{ bbraft_server_logs_loki_url | bbraft_systemd_exec_quote }} \
 {% endif %}

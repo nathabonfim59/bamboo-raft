@@ -84,7 +84,9 @@ func (h *lifecycleHandlers) stop(w http.ResponseWriter, r *http.Request, suspend
 		err       error
 	)
 	if suspend {
-		operation, row, _, _, err = h.store.AcceptSandboxSuspend(r.Context(), owner, sandboxID, force, h.memory)
+		memory := h.memory
+		memory.Person = requestPerson(r.Context(), owner)
+		operation, row, _, _, err = h.store.AcceptSandboxSuspend(r.Context(), owner, sandboxID, force, memory)
 	} else {
 		operation, row, _, _, err = h.store.AcceptSandboxStop(r.Context(), owner, sandboxID, force)
 	}
@@ -157,6 +159,7 @@ func (h *lifecycleHandlers) resumeSandbox(w http.ResponseWriter, r *http.Request
 		apierr.WriteError(w, r, apiErr)
 		return
 	}
+	input.environment.ID = requestEnvironment(r)
 	row, err := h.store.Sandbox(r.Context(), owner, sandboxID)
 	if err != nil {
 		if apiErr := stopReadFailure(r.Context(), h.logger, err); apiErr != nil {
@@ -197,6 +200,7 @@ func (h *lifecycleHandlers) resumeSandbox(w http.ResponseWriter, r *http.Request
 		SupersedeStopID: supersede,
 		FailFast:        input.failFast,
 		Environment:     input.environment,
+		Person:          requestPerson(r.Context(), owner),
 	})
 	if err != nil {
 		current := row

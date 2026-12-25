@@ -16,6 +16,12 @@ if ! python3 "$here/test_filters_budget.py" >"$p4_log" 2>&1; then
 	exit 1
 fi
 echo 'ok: budget filter unit tests (memory formula above every measured point)'
+if ! python3 "$here/test_filters_budget_code.py" >"$p4_log" 2>&1; then
+	cat "$p4_log"
+	echo 'FAIL: connection budget unit tests' >&2
+	exit 1
+fi
+echo 'ok: connection budget unit tests (153 for the default roles at 8 CPUs)'
 
 p4_fail() {
 	echo "FAIL: $1" >&2
@@ -73,6 +79,7 @@ p4_ok 'logs, sync memory, setup timeout and telemetry flags with their values' r
 	-e bbraft_server_sync_memory_mib=512 -e bbraft_server_logs_hourly_budget_mib=-1 \
 	-e bbraft_server_logs_spool_max_mib=64 -e bbraft_server_logs_command_retention_days=30 \
 	-e bbraft_server_logs_process_retention_hours=24 -e bbraft_server_logs_agent_result_retention_days=3 -e bbraft_server_setup_timeout_seconds=600 \
+	-e bbraft_server_logs_usage_retention_days=31 \
 	-e bbraft_server_telemetry_allow_private_targets=true \
 	-e bbraft_server_expect_flags=1 -e bbraft_server_expect_gomemlimit=1472 -e bbraft_server_expect_memory_max=1856
 
@@ -89,6 +96,7 @@ p4_validate 'logs hourly budget below -1' 'bbraft_server_logs_hourly_budget_mib 
 p4_validate 'a spool below 8 MiB' 'bbraft_server_logs_spool_max_mib must be between 8' -e bbraft_server_logs_spool_max_mib=7
 p4_validate 'zero command retention' 'bbraft_server_logs_command_retention_days must be between 1' -e bbraft_server_logs_command_retention_days=0
 p4_validate 'zero agent result retention' 'bbraft_server_logs_agent_result_retention_days must be between 1' -e bbraft_server_logs_agent_result_retention_days=0
+p4_validate 'usage retention below a month' 'bbraft_server_logs_usage_retention_days must be between 31' -e bbraft_server_logs_usage_retention_days=30
 p4_validate 'zero process retention' 'bbraft_server_logs_process_retention_hours must be between 1' -e bbraft_server_logs_process_retention_hours=0
 p4_validate 'a setup timeout above 7200' 'bbraft_server_setup_timeout_seconds must be between 1 and 7200' -e bbraft_server_setup_timeout_seconds=7201
 p4_validate 'zero nodes' 'bbraft_server_nodes must be between 1' -e bbraft_server_nodes=0
@@ -185,13 +193,13 @@ p4_conn_reject() { # <what> <message> <fake out> <args...>
 	echo "ok: rejected $p4_what"
 }
 
-# Every role at 8 CPUs: api 9, nodehub 8, lifecycle 58, webhooks 10, logs 39 = 124.
-p4_conn_ok 'every default role fits 200 connections (124 needed)' '200|3'
-if ! grep -qF 'the roles can hold 124' "$p4_log"; then
+# Every role at 8 CPUs: api 18, nodehub 8, lifecycle 77, webhooks 10, logs 40 = 153.
+p4_conn_ok 'every default role fits 200 connections (153 needed)' '200|3'
+if ! grep -qF 'the roles can hold 153' "$p4_log"; then
 	cat "$p4_log"
-	p4_fail 'the check did not count 124 connections for the default roles at 8 CPUs'
+	p4_fail 'the check did not count 153 connections for the default roles at 8 CPUs'
 fi
-echo 'ok: the default roles count 124 connections at 8 CPUs'
+echo 'ok: the default roles count 153 connections at 8 CPUs'
 
 # psql got no secret: only service=bbraft in its arguments, the service file
 # private and holding the password, and the directory gone afterwards.
@@ -212,27 +220,27 @@ if grep -qF -e placeholder-password -e placeholder-gateway-token-not-real "$p4_l
 fi
 echo 'ok: the connection check printed no secret'
 
-p4_conn_ok 'the default roles fit exactly 127 connections minus 3 reserved' '127|3'
+p4_conn_ok 'the default roles fit exactly 156 connections minus 3 reserved' '156|3'
 p4_conn_reject 'the default roles with PostgreSQL'"'"'s default of 100' "PostgreSQL's max_connections is too small" '100|3'
-for needle in 'api: 9' 'lifecycle: 58' 'nodehub: 8' 'webhooks: 10' 'logs: 39' 'allows 97' 'pool_max_conns' 'postgres_max_connections'; do
+for needle in 'api: 18' 'lifecycle: 77' 'nodehub: 8' 'webhooks: 10' 'logs: 40' 'allows 97' 'pool_max_conns' 'postgres_max_connections'; do
 	if ! grep -qF -- "$needle" "$p4_log"; then
 		cat "$p4_log"
 		p4_fail "the refusal does not say: $needle"
 	fi
 done
 echo 'ok: the refusal names every role, the total, what is allowed and the ways out'
-p4_conn_reject 'one connection short (123 usable for 124)' "allows 123" '126|3'
+p4_conn_reject 'one connection short (152 usable for 153)' "allows 152" '155|3'
 p4_conn_reject 'other clients taking the room' 'other clients 80' '200|3' -e bbraft_server_connections_other=80
 p4_conn_ok 'other clients that still leave room' '200|3' -e bbraft_server_connections_other=70 -e bbraft_server_roles=api,nodehub
-p4_conn_ok 'the logs role alone (39) fits 42 minus 3 reserved' '42|3' -e bbraft_server_roles=logs
-p4_conn_reject 'the logs role alone one short' "allows 38" '41|3' -e bbraft_server_roles=logs
-p4_conn_ok 'a pool_max_conns in the URL shrinks every pool, logs too (80 needed)' '100|3' \
+p4_conn_ok 'the logs role alone (40) fits 43 minus 3 reserved' '43|3' -e bbraft_server_roles=logs
+p4_conn_reject 'the logs role alone one short' "allows 39" '42|3' -e bbraft_server_roles=logs
+p4_conn_ok 'a pool_max_conns in the URL shrinks every pool, logs too (91 needed)' '100|3' \
 	-e 'bbraft_server_database_url=postgresql://bbraft:placeholder-password@127.0.0.1:5432/bbraft?sslmode=disable&pool_max_conns=4' \
 	-e bbraft_server_pool_cpus=64
-p4_conn_ok 'the edge counts when a domain is set (133 at 8 CPUs, 135 with acme not set)' '200|3' -e bbraft_server_edge_domain=on.example.test -e bbraft_server_edge_tls_mode=off -e bbraft_server_edge_listen=127.0.0.1:8443
-if ! grep -qF 'the roles can hold 133' "$p4_log"; then
+p4_conn_ok 'the edge counts when a domain is set (162 at 8 CPUs; acme would make it 164)' '200|3' -e bbraft_server_edge_domain=on.example.test -e bbraft_server_edge_tls_mode=off -e bbraft_server_edge_listen=127.0.0.1:8443
+if ! grep -qF 'the roles can hold 162' "$p4_log"; then
 	cat "$p4_log"
-	p4_fail 'the check did not count 133 connections with the edge'
+	p4_fail 'the check did not count 162 connections with the edge'
 fi
 
 # psql that fails: one clear message, no output of psql, no secret.

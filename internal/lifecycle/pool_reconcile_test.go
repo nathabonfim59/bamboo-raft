@@ -47,6 +47,11 @@ func (s *poolReconcileStore) KeptMemoryOnNode(context.Context, string) ([]db.Mem
 	return nil, nil
 }
 
+// AccessDue: nobody lost the use of a sandbox here.
+func (s *poolReconcileStore) AccessDue(context.Context, string, bool, bool, []string) ([]db.Sandbox, error) {
+	return nil, nil
+}
+
 func (s *poolReconcileStore) SandboxesOnNode(context.Context, string) ([]db.Sandbox, error) {
 	return nil, nil
 }
