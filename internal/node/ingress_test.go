@@ -468,6 +468,8 @@ func TestSetSSHIngressRestart(t *testing.T) {
 						ingressTestRecord(t, dataDir, imageDir, id, true)
 					}
 				},
+				// No process: the real scan needs QEMU installed on the test's host.
+				findProcess: func(storage.VMMeta) (*pinnedProc, error) { return nil, nil },
 			})
 			events := net.eventLog()[before:]
 			if len(events) < len(tt.wantFirst) || !slices.Equal(events[:len(tt.wantFirst)], tt.wantFirst) {

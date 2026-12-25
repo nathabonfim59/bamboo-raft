@@ -274,7 +274,7 @@ prefer a stable network to a laptop-grade one.
 
 An install needs `bbraft-server`, `bbraft-node` and a guest image.
 
-- **From a release** (0.6.0 or later; the ones before have only the CLI). The files
+- **From a release** (0.6.1 or later; the ones before have only the CLI). The files
   `bbraft-server_<version>_linux_amd64`, `bbraft-node_<version>_linux_amd64` and
   `bbraft-guest_<version>_linux_amd64` are the programs themselves, and `checksums.txt` has their sha256.
   The node role downloads its own:
@@ -329,7 +329,7 @@ try them on a copy:
 [`infra/rehearse-upgrade.sh`](../infra/rehearse-upgrade.sh) does steps 1 to 3 in one
 go, compares the data before and after, and cleans up. Copy it and the new binary to
 the control host, and run it as root with the migration numbers you come from and go
-to (0.3.1 is at 13, 0.5.0 and 0.5.1 at 70, 0.6.0 at 78):
+to (0.3.1 is at 13, 0.5.0 and 0.5.1 at 70, 0.6.1 at 78):
 
 ```sh
 ./rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 78
@@ -448,7 +448,7 @@ operator resolves that record ([Operator cleanup](node.md#operator-cleanup)).
 
 ## Upgrading from the previous release
 
-This is the way to 0.6.0, whose database is at migration 78, from 0.2.0, 0.3.0 or 0.3.1 (all at 13)
+This is the way to 0.6.1, whose database is at migration 78, from 0.2.0, 0.3.0 or 0.3.1 (all at 13)
 and from 0.5.0 or 0.5.1 (both at 70). An inventory from any of them still works: every
 new role variable has a default, and the new parts stay off until you set them. Work through the
 [upgrade checklist](upgrade-checklist.md): it has these steps with what to see after each, and
@@ -458,7 +458,7 @@ when to stop. In short:
    ([Upgrading the server](#upgrading-the-server)).
 2. **Give PostgreSQL 300 connections or more.** That is the `postgres` role's default now; raise
    `postgres_max_connections` if your inventory sets less. Run
-   `ansible-playbook site.yml --tags postgres` (it restarts PostgreSQL). 0.6.0 holds more database
+   `ansible-playbook site.yml --tags postgres` (it restarts PostgreSQL). 0.6.1 holds more database
    connections than 0.3.1: the `bbraft_server` role adds up what its roles can open and
    **stops the play before installing** when PostgreSQL allows fewer (the old
    default of 200 is not enough on large hosts that run every role). `psql` must be installed on the control host
@@ -488,13 +488,13 @@ Nothing in the roles asks an upgrading install for a new required variable. Sand
 the upgrade keep their old image (no agent server, desktop or `bbraft prompt` in them): create new
 ones.
 
-What is different for an install at 0.5.0 or 0.5.1, and what 0.6.0 adds, is in
+What is different for an install at 0.5.0 or 0.5.1, and what 0.6.1 adds, is in
 [What this version adds](upgrade-checklist.md#what-this-version-adds).
 
 ### New settings since the previous release
 
 The table is for an install at 0.3.1. One at 0.5.0 or 0.5.1 has all of it already; the four settings
-0.6.0 added are in [What this version adds](upgrade-checklist.md#what-this-version-adds).
+0.6.1 added are in [What this version adds](upgrade-checklist.md#what-this-version-adds).
 
 Role variables are in the roles' `defaults/main.yml` and READMEs; each renders the flag next to it
 (every flag also reads `BBRAFT_*`: dots and dashes become underscores, upper-cased). **Must set** says

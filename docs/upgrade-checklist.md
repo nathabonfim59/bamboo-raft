@@ -1,7 +1,8 @@
-# Upgrade checklist: to 0.6.0
+# Upgrade checklist: to 0.6.1
 
 For one control host with its node, installed with the Ansible roles from 0.2.0, 0.3.0, 0.3.1,
-0.5.0 or 0.5.1. You can go straight to 0.6.0 from any of them. The steps are written for 0.3.1;
+0.5.0 or 0.5.1. You can go straight to 0.6.1 from any of them
+(0.6.0 is a tag with the same programs, but nothing to download). The steps are written for 0.3.1;
 [What this version adds](#what-this-version-adds) says what is different when you come from 0.5.0 or 0.5.1.
 [The deploy guide](deploy.md#upgrading-from-the-previous-release) explains the steps; this page is the list to
 work through. Steps 2 to 10 say what you must see to go on (**GO**). If you see anything else, stop,
@@ -14,7 +15,7 @@ and do what the step says after **STOP**.
 | 0.1.0 | 6 |
 | 0.2.0, 0.3.0, 0.3.1 | 13 |
 | 0.5.0, 0.5.1 | 70 (the files from 54 to 69 do not exist, on purpose) |
-| 0.6.0 | 78 |
+| 0.6.0, 0.6.1 | 78 |
 
 An install at 13 takes `--from 13 --to 78`, whichever of the three releases it runs, and one at 70
 `--from 70 --to 78`: where a step below says 0.3.1 and 13, read yours. An install from 0.1.0 follows the same steps with `--from 6`; read
@@ -249,7 +250,7 @@ The rest of this list holds for every install:
   it is not counted.
 - **The rehearsal of 0.5.0 and 0.5.1 was wrong about itself:** their `rehearse-upgrade.sh` ended every run
   with "not every migration is recorded exactly once" and "do not upgrade", because it did not know that the
-  numbers 54 to 69 are not used. Nothing was wrong with the data. Use the script of 0.6.0.
+  numbers 54 to 69 are not used. Nothing was wrong with the data. Use the script of 0.6.1.
 - **Desktop and browser-view links stop working** once migration 76 has run: a ticket now names the
   person it was issued to, and an older one names nobody. An open view is closed at its next check.
   Request a new link (`bbraft desktop ID`, `bbraft browser ID`). Hosted-port URLs keep working.
@@ -260,7 +261,7 @@ The rest of this list holds for every install:
   ([Getting the programs](deploy.md#getting-the-programs)).
 - **Check mode names the node binary**: step 3 prints `would be replaced` with both sha256 sums.
 - **The desktop without a domain:** `bbraft desktop ID --forward` opens it through SSH
-  ([Without an edge domain](edge.md#without-an-edge-domain)). It needs a server and a CLI of 0.6.0.
+  ([Without an edge domain](edge.md#without-an-edge-domain)). It needs a server and a CLI of 0.6.1.
 - **A new guest image**, `ubuntu-24.04-v7`: build it and name it as in step 1. Only an image from
   v7 on can be used to inspect snapshots (`bbraft_node_inspectors_max`, 4 by default).
 - **New node variables with defaults:** `bbraft_node_console_log_max` (2 MiB) and
@@ -269,7 +270,7 @@ The rest of this list holds for every install:
   31): how long a closed stretch of machine time is kept. It needs no change.
 - **After step 12, read the node's connect line in the server log:** `node: host kernel` has the
   node's `host_kernel`, `vsock_kick_fix` and its ring fill counters. Before Linux 7.4 a guest can
-  fall silent when its virtual machine is paused for a snapshot. From 0.6.0 on the node wakes
+  fall silent when its virtual machine is paused for a snapshot. From 0.6.1 on the node wakes
   it, and the server adds a WARN (`... the lasting fix is a host kernel with bb52825eddec`) for a node
   whose `vsock_kick_fix` is `absent` or `unknown`. The lasting fix is a host kernel with commit
   `bb52825eddec`: plan that update

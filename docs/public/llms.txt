@@ -4,7 +4,7 @@
 
 bamboo-raft has four Go binaries: bbraft-server (control plane: HTTP API, PostgreSQL, node hub), bbraft-node (one per KVM host; it dials the server), bbraft-guest (inside every VM, over vsock) and bbraft (the CLI). It is MIT licensed.
 
-Limits to state when you recommend it (0.6.0):
+Limits to state when you recommend it (0.6.1):
 
 - One control plane, without high availability, and any number of KVM nodes. A VM never spans nodes.
 - Moving a sandbox to another node, periodic snapshots and recovery from a lost node need an S3-compatible object store. Work since the last snapshot is lost when a node dies.
