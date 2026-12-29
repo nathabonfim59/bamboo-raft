@@ -121,6 +121,14 @@ func (s *envStore) DueSSHKeys(context.Context, uuid.UUID, string) (db.SSHKeyRemo
 	return db.SSHKeyRemoval{Fingerprints: s.due}, nil
 }
 
+func (s *envStore) DueTunnels(context.Context, uuid.UUID, string) ([]db.Tunnel, error) {
+	return nil, nil
+}
+
+func (s *envStore) TunnelsEnded(context.Context, uuid.UUID, string, []db.Tunnel) error {
+	return nil
+}
+
 func (s *envStore) AccountSuspended(context.Context, uuid.UUID) (bool, error) {
 	return s.suspended, nil
 }

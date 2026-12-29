@@ -38,6 +38,9 @@ const (
 // FeatureSSHForwarding is the name of port forwarding over SSH.
 const FeatureSSHForwarding = string(db.PolicySSHForwarding)
 
+// FeatureQuickTunnels is the name of Cloudflare quick tunnels.
+const FeatureQuickTunnels = string(db.PolicyQuickTunnels)
+
 // The values of a setting. Inherit is no setting: the next wider one decides.
 const (
 	PolicyAllow   = "allow"

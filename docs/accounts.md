@@ -154,9 +154,14 @@ a feature is allowed.
   person's key is then not kept (`403 forbidden`): make the sandbox from a newer
   image.
 
-It is a rule for how people connect, not a wall around the sandbox. Whoever has a
+**`quick_tunnels`** is opening [Cloudflare quick tunnels](cli.md#quick-tunnels),
+which give a port a public address. Denying it refuses new ones (`403 forbidden`)
+and ends those that run. A sandbox that is stopped and later resumed from its
+memory can have its tunnel back for a moment, until the server ends it.
+
+A policy is a rule for how people connect, not a wall around the sandbox. Whoever has a
 shell in a sandbox can carry data through it by other means, or edit
-`~/.ssh/authorized_keys`.
+`~/.ssh/authorized_keys`, or run a tunnel program of their own.
 
 ## Revoke a key
 

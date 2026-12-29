@@ -184,6 +184,9 @@ func AuthzRoutes() authz.Table {
 		"POST " + PathSandboxPorts:        {Action: authz.Host, Level: authz.SandboxUse},
 		"GET " + PathSandboxPorts:         {Action: authz.Host, Level: authz.SandboxUse},
 		"DELETE " + PathSandboxPort:       {Action: authz.Host, Level: authz.SandboxUse},
+		"POST " + PathSandboxTunnels:      {Action: authz.Host, Level: authz.SandboxUse},
+		"GET " + PathSandboxTunnels:       {Action: authz.Host, Level: authz.SandboxUse},
+		"DELETE " + PathSandboxTunnel:     {Action: authz.Host, Level: authz.SandboxUse},
 
 		// The v1 spelling of the hosted-port list and removal: the rules of
 		// the extension routes they alias.

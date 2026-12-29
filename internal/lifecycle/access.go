@@ -20,6 +20,13 @@ package lifecycle
 //
 // A session that is open already is not ended by any of this.
 //
+// # Quick tunnels
+//
+// A tunnel (package quicktunnel) of someone who may not have it is ended by the
+// job alone: it goes out of the sandbox, so holding the ingress would not stop it.
+// Only a sandbox that is resumed from its memory comes back with one, until
+// reconciliation has queued the job.
+//
 // # The SSH ingress of a suspended account
 //
 // A sandbox whose wallet (its owner: a person or an org) is suspended has its
@@ -44,6 +51,7 @@ import (
 
 	"github.com/nathabonfim59/bamboo-raft/internal/db"
 	"github.com/nathabonfim59/bamboo-raft/internal/proto/nodev1"
+	"github.com/nathabonfim59/bamboo-raft/internal/quicktunnel"
 )
 
 const (
@@ -63,6 +71,8 @@ const (
 type accessStore interface {
 	DueSSHKeys(ctx context.Context, owner uuid.UUID, sandboxID string) (db.SSHKeyRemoval, error)
 	SSHKeysRemoved(ctx context.Context, owner uuid.UUID, sandboxID string, r db.SSHKeyRemoval, all bool) error
+	DueTunnels(ctx context.Context, owner uuid.UUID, sandboxID string) ([]db.Tunnel, error)
+	TunnelsEnded(ctx context.Context, owner uuid.UUID, sandboxID string, ended []db.Tunnel) error
 	AccessDue(ctx context.Context, nodeID string, rawPorts, sshIngress bool, closed []string) ([]db.Sandbox, error)
 	AccountSuspended(ctx context.Context, id uuid.UUID) (bool, error)
 }
@@ -189,10 +199,28 @@ func (w *Worker) enforceAccess(ctx context.Context, job db.Job, lease *Lease) er
 	}
 	portsErr := w.enforceRawPorts(opCtx, client, sbx, suspended)
 	ingressErr := w.enforceSSHIngress(opCtx, client, sbx, suspended)
-	if err := cmp.Or(keysErr, portsErr, ingressErr); err != nil {
+	tunnelsErr := w.endDueTunnels(opCtx, client, sbx)
+	if err := cmp.Or(keysErr, portsErr, ingressErr, tunnelsErr); err != nil {
 		return retry(classify(err), w.backoff(job.Attempts))
 	}
 	return nil
+}
+
+// endDueTunnels ends the quick tunnels that a running sandbox may not have.
+func (w *Worker) endDueTunnels(ctx context.Context, client NodeClient, sbx db.Sandbox) error {
+	due, err := w.store.DueTunnels(ctx, sbx.OwnerID, sbx.ID)
+	if err != nil || len(due) == 0 {
+		return err
+	}
+	ports := make([]int, len(due))
+	for i, t := range due {
+		ports[i] = t.Port
+	}
+	if err := quicktunnel.Stop(ctx, client, sbx.ID, ports...); err != nil {
+		return err
+	}
+	w.log.Info("ended quick tunnels that are not allowed", "sandbox", sbx.ID, "tunnels", len(due))
+	return w.store.TunnelsEnded(ctx, sbx.OwnerID, sbx.ID, due)
 }
 
 // keysStay reports whether a running sandbox has to be stopped because a key

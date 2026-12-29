@@ -264,8 +264,8 @@ func (s *Store) RemoveMember(ctx context.Context, actor, org, target uuid.UUID) 
 			return fmtError("revoke a member's share codes", err)
 		}
 		// Their SSH keys leave the running sandboxes now, the others at their
-		// next start.
-		return enqueueAccessJobsTx(ctx, tx, `s.owner_id = $1 AND `+sshKeysDueSQL(), org)
+		// next start. Their quick tunnels end.
+		return enqueueAccessJobsTx(ctx, tx, `s.owner_id = $1 AND (`+sshKeysDueSQL()+` OR `+tunnelsDueSQL()+`)`, org)
 	})
 }
 

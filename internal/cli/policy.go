@@ -55,7 +55,8 @@ func newPolicyCommand(a *App) *cobra.Command {
 		Long: "Allow or deny a feature. Install admins only.\n\n" +
 			"A person's own setting wins over that of the organization whose sandbox it\n" +
 			"is, and that one over the install's. A feature without a setting is allowed.\n\n" +
-			"Features: ssh_forwarding (port forwarding over SSH).",
+			"Features: ssh_forwarding (port forwarding over SSH) and quick_tunnels\n" +
+			"(public addresses with bbraft tunnel).",
 		Example: "  bbraft policy set ssh_forwarding deny\n" +
 			"  bbraft policy set ssh_forwarding allow --account alice\n" +
 			"  bbraft policy list",
