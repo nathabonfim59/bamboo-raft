@@ -986,20 +986,49 @@ func (n *Node) AddSSHKey(_ context.Context, req *nodev1.AddSSHKeyRequest) (*node
 	n.mu.Lock() // serialize appends per node; the fake is not performance-bound
 	defer n.mu.Unlock()
 	have, _ := os.ReadFile(authPath)
+	deny := req.GetDenyPortForwarding()
+	access := n.sshAccess()
+	access.PortForwardingDenied = deny
 	f := strings.Fields(key)
-	for line := range strings.SplitSeq(string(have), "\n") {
-		if g := strings.Fields(line); len(g) >= 2 && g[0] == f[0] && g[1] == f[1] {
-			return n.sshAccess(), nil
+	var next []byte
+	present := false
+	for line := range strings.Lines(string(have)) {
+		// The type and the base64 of the key follow the options, if any.
+		g := strings.Fields(line)
+		if at := slices.Index(g, f[1]); at > 0 && g[at-1] == f[0] {
+			present = true
+			line = fakeKeyLine(strings.TrimSuffix(line, "\n"), deny) + "\n"
 		}
+		next = append(next, line...)
 	}
-	if len(have) > 0 && !bytes.HasSuffix(have, []byte("\n")) {
-		have = append(have, '\n')
+	if !present {
+		if len(next) > 0 && !bytes.HasSuffix(next, []byte("\n")) {
+			next = append(next, '\n')
+		}
+		next = append(next, fakeKeyLine(key, deny)+"\n"...)
 	}
-	have = append(have, key+"\n"...)
-	if err := os.WriteFile(authPath, have, 0o600); err != nil {
+	if bytes.Equal(next, have) {
+		return access, nil
+	}
+	if err := os.WriteFile(authPath, next, 0o600); err != nil {
 		return nil, status.Errorf(codes.Internal, "authorized_keys: %v", err)
 	}
-	return n.sshAccess(), nil
+	return access, nil
+}
+
+// fakeKeyLine puts the refusal of port forwarding on a line of authorized_keys, or
+// takes off the one that it put there. Unlike the guest it does not know a
+// refusal that a user wrote.
+func fakeKeyLine(line string, deny bool) string {
+	const option, mark = "no-port-forwarding ", " [fake: port forwarding denied]"
+	bare, marked := strings.CutSuffix(line, mark)
+	switch {
+	case deny && !marked:
+		return option + line + mark
+	case !deny && marked:
+		return strings.TrimPrefix(bare, option)
+	}
+	return line
 }
 
 func (n *Node) sshAccess() *nodev1.SSHAccess {

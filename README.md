@@ -237,6 +237,9 @@ built from the Markdown below, read in place:
   them roles, share a sandbox after it was made and take it back; sandboxes,
   snapshots and environments of an organization use its wallet
   ([docs/orgs.md](docs/orgs.md)).
+- **Policies**: an install admin allows or denies SSH port forwarding for the
+  whole install, an organization or a person
+  ([docs/accounts.md](docs/accounts.md#policies)).
 - **Machine time**: the server records how long each sandbox is up, by size.
   The API reports it per sandbox, per key and per organization member, and
   `bbraft usage` shows it; nothing is charged

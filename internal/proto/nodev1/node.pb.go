@@ -4272,11 +4272,12 @@ func (x *ChmodFileRequest) GetMode() uint32 {
 }
 
 type AddSSHKeyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	SandboxId     string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
-	PublicKey     string                 `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"` // one authorized_keys line: type, base64, optional comment
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	SandboxId          string                 `protobuf:"bytes,1,opt,name=sandbox_id,json=sandboxId,proto3" json:"sandbox_id,omitempty"`
+	PublicKey          string                 `protobuf:"bytes,2,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"` // one authorized_keys line: type, base64, optional comment
+	DenyPortForwarding bool                   `protobuf:"varint,3,opt,name=deny_port_forwarding,json=denyPortForwarding,proto3" json:"deny_port_forwarding,omitempty"`
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *AddSSHKeyRequest) Reset() {
@@ -4323,14 +4324,23 @@ func (x *AddSSHKeyRequest) GetPublicKey() string {
 	return ""
 }
 
+func (x *AddSSHKeyRequest) GetDenyPortForwarding() bool {
+	if x != nil {
+		return x.DenyPortForwarding
+	}
+	return false
+}
+
 type SSHAccess struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	User          string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"` // "user"
-	Host          string                 `protobuf:"bytes,2,opt,name=host,proto3" json:"host,omitempty"` // address to connect to
-	Port          uint32                 `protobuf:"varint,3,opt,name=port,proto3" json:"port,omitempty"`
-	HostKey       string                 `protobuf:"bytes,4,opt,name=host_key,json=hostKey,proto3" json:"host_key,omitempty"` // the guest's ed25519 host public key, OpenSSH format
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state   protoimpl.MessageState `protogen:"open.v1"`
+	User    string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"` // "user"
+	Host    string                 `protobuf:"bytes,2,opt,name=host,proto3" json:"host,omitempty"` // address to connect to
+	Port    uint32                 `protobuf:"varint,3,opt,name=port,proto3" json:"port,omitempty"`
+	HostKey string                 `protobuf:"bytes,4,opt,name=host_key,json=hostKey,proto3" json:"host_key,omitempty"` // the guest's ed25519 host public key, OpenSSH format
+	// deny_port_forwarding was asked for and holds.
+	PortForwardingDenied bool `protobuf:"varint,5,opt,name=port_forwarding_denied,json=portForwardingDenied,proto3" json:"port_forwarding_denied,omitempty"`
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *SSHAccess) Reset() {
@@ -4389,6 +4399,13 @@ func (x *SSHAccess) GetHostKey() string {
 		return x.HostKey
 	}
 	return ""
+}
+
+func (x *SSHAccess) GetPortForwardingDenied() bool {
+	if x != nil {
+		return x.PortForwardingDenied
+	}
+	return false
 }
 
 type SnapshotVMRequest struct {
@@ -9481,17 +9498,19 @@ const file_bbraft_node_v1_node_proto_rawDesc = "" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x12\n" +
 	"\x04path\x18\x02 \x01(\tR\x04path\x12\x12\n" +
-	"\x04mode\x18\x03 \x01(\rR\x04mode\"P\n" +
+	"\x04mode\x18\x03 \x01(\rR\x04mode\"\x82\x01\n" +
 	"\x10AddSSHKeyRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x1d\n" +
 	"\n" +
-	"public_key\x18\x02 \x01(\tR\tpublicKey\"b\n" +
+	"public_key\x18\x02 \x01(\tR\tpublicKey\x120\n" +
+	"\x14deny_port_forwarding\x18\x03 \x01(\bR\x12denyPortForwarding\"\x98\x01\n" +
 	"\tSSHAccess\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12\x12\n" +
 	"\x04host\x18\x02 \x01(\tR\x04host\x12\x12\n" +
 	"\x04port\x18\x03 \x01(\rR\x04port\x12\x19\n" +
-	"\bhost_key\x18\x04 \x01(\tR\ahostKey\"\x95\x01\n" +
+	"\bhost_key\x18\x04 \x01(\tR\ahostKey\x124\n" +
+	"\x16port_forwarding_denied\x18\x05 \x01(\bR\x14portForwardingDenied\"\x95\x01\n" +
 	"\x11SnapshotVMRequest\x12\x1d\n" +
 	"\n" +
 	"sandbox_id\x18\x01 \x01(\tR\tsandboxId\x12\x19\n" +

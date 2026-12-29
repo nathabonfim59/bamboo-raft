@@ -554,7 +554,9 @@ The image ships `openssh-server`, `openssh-client` (for `ssh-keygen` and
 - sshd forwarding for `bbraft forward`: `AllowTcpForwarding yes`,
   `GatewayPorts no`, `PermitListen 127.0.0.1:* localhost:*` (remote `-R`
   listens stay on guest loopback), `PermitOpen any`; agent, stream-local,
-  TUN and X11 forwarding stay off.
+  TUN and X11 forwarding stay off. A key that the server adds for somebody whom a
+  [policy](accounts.md#policies) denies forwarding has `no-port-forwarding` on its
+  line, and a comment that says so.
 - `manifest.json` gains an optional top-level `features` list; this image
   writes `"features": ["desktop"]`. The node decodes it into
   `storage.Image.Desktop`; unknown features are ignored and a manifest

@@ -20,6 +20,14 @@ package db
 // ends the wait when the call has answered, and asks for the removal itself when
 // the person lost the use of the sandbox meanwhile.
 //
+// # Port forwarding
+//
+// A row's forwarding says that the key's line may allow port forwarding. It is
+// true from before the call until the guest has said that the line refuses it,
+// and again when an older disk comes back. Such a key is due as well when its
+// person may not forward ports (policies.go), but not while its call may
+// still be on its way.
+//
 // # Copies
 //
 // A disk carries its keys. A restored disk opens the closed rows of its sandbox
@@ -50,6 +58,11 @@ const sshKeyAddWindow = 90 * time.Second
 // lost the use of it while the key was being added. The key does not stay.
 var ErrSSHKeyRefused = errors.New("db: the person may not use the sandbox")
 
+// ErrSSHForwardingNotDenied means that the person may not forward ports, and that
+// the key's line in the guest allows it: the guest is too old to refuse it, or
+// the policy changed while the key was on its way. The key does not stay.
+var ErrSSHForwardingNotDenied = errors.New("db: the ssh key would allow port forwarding, which is denied")
+
 // SSHKeyAdd names one key of one person in one sandbox. Owner is the sandbox's
 // wallet, Fingerprint the key's SHA256 as ssh-keygen -l prints it.
 type SSHKeyAdd struct {
@@ -66,6 +79,8 @@ type SSHKeyClaim struct {
 	// alone is false while an earlier call for the same key may be on its way
 	// too: then the deadline stays.
 	alone bool
+	// DenyForwarding says that the key's line has to refuse port forwarding.
+	DenyForwarding bool
 }
 
 // sshKeyAllowedSQL says, for a sandbox s and a key row, that the person who added
@@ -76,12 +91,14 @@ func sshKeyAllowedSQL(key string) string {
 }
 
 // sshKeyDueSQL says, for a sandbox s and a key row k, that the key must leave the
-// guest: its person may not have it, and nobody who may added the same key.
+// guest: its person may not have it, and nobody who may added the same key, or
+// its line may allow port forwarding, which its person may not use.
 func sshKeyDueSQL() string {
-	return `(k.removed_at IS NULL AND NOT ` + sshKeyAllowedSQL("k") + ` AND NOT EXISTS (
+	return `(k.removed_at IS NULL AND (NOT ` + sshKeyAllowedSQL("k") + ` AND NOT EXISTS (
 		SELECT 1 FROM sandbox_ssh_keys o
 		WHERE o.sandbox_id = k.sandbox_id AND o.fingerprint = k.fingerprint AND o.removed_at IS NULL
-		  AND ` + sshKeyAllowedSQL("o") + `))`
+		  AND ` + sshKeyAllowedSQL("o") + `)
+		OR k.forwarding AND k.add_deadline <= clock_timestamp() AND NOT ` + policyAllowedSQL(PolicySSHForwarding, "k.added_by") + `))`
 }
 
 // sshKeysDueSQL says that a sandbox s has a key that must leave it.
@@ -123,13 +140,21 @@ func (s *Store) BeginSSHKey(ctx context.Context, add SSHKeyAdd) (SSHKeyClaim, er
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return fmtError("read ssh key", err)
 		}
+		if err := tx.QueryRow(ctx, `SELECT NOT `+policyAllowedSQL(PolicySSHForwarding, "$2::uuid")+` FROM sandboxes s WHERE s.id = $1`,
+			add.SandboxID, add.Person).Scan(&claim.DenyForwarding); err != nil {
+			return fmtError("read ssh forwarding", err)
+		}
+		// A line that refuses forwarding already goes on refusing it when this
+		// call asks for the same.
 		if err := tx.QueryRow(ctx, `
-			INSERT INTO sandbox_ssh_keys (sandbox_id, owner_id, added_by, fingerprint, add_deadline)
+			INSERT INTO sandbox_ssh_keys AS k (sandbox_id, owner_id, added_by, fingerprint, add_deadline)
 			VALUES ($1, $2, $3, $4, clock_timestamp() + make_interval(secs => $5::float8))
 			ON CONFLICT (sandbox_id, added_by, fingerprint) DO UPDATE
-				SET removed_at = NULL, add_deadline = EXCLUDED.add_deadline
+				SET removed_at = NULL, add_deadline = EXCLUDED.add_deadline,
+					forwarding = k.forwarding OR k.removed_at IS NOT NULL OR NOT $6
 			RETURNING add_deadline`,
-			add.SandboxID, add.Owner, add.Person, add.Fingerprint, secondsOf(sshKeyAddWindow)).Scan(&claim.deadline); err != nil {
+			add.SandboxID, add.Owner, add.Person, add.Fingerprint, secondsOf(sshKeyAddWindow),
+			claim.DenyForwarding).Scan(&claim.deadline); err != nil {
 			return fmtError("record ssh key", err)
 		}
 		allowed, err := sshKeyAllowedTx(ctx, tx, add)
@@ -159,23 +184,40 @@ func sshKeyAllowedTx(ctx context.Context, tx pgx.Tx, add SSHKeyAdd) (bool, error
 	return allowed, nil
 }
 
-// endSSHKeyTx ends the wait for the call that added the key: it has answered. It
-// reports whether the person may still have the key; when not, the job that
-// removes it is queued. The caller has locked the sandbox sbx.
-func endSSHKeyTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, claim SSHKeyClaim) (bool, error) {
+// endSSHKeyTx ends the wait for the call that added the key: it has answered, and
+// forwardingDenied is what the guest said of the key's line. It returns nil when
+// the person may still have the key as it is there; otherwise the job that
+// removes it is queued and refused is [ErrSSHKeyRefused] or
+// [ErrSSHForwardingNotDenied]. The caller has locked the sandbox sbx.
+func endSSHKeyTx(ctx context.Context, tx pgx.Tx, sbx Sandbox, claim SSHKeyClaim, forwardingDenied bool) (refused, err error) {
 	if claim.alone {
 		if _, err := tx.Exec(ctx, `
 			UPDATE sandbox_ssh_keys SET add_deadline = LEAST(add_deadline, clock_timestamp())
 			WHERE sandbox_id = $1 AND added_by = $2 AND fingerprint = $3 AND add_deadline = $4 AND removed_at IS NULL`,
 			claim.SandboxID, claim.Person, claim.Fingerprint, claim.deadline); err != nil {
-			return false, fmtError("end adding an ssh key", err)
+			return nil, fmtError("end adding an ssh key", err)
 		}
 	}
-	allowed, err := sshKeyAllowedTx(ctx, tx, claim.SSHKeyAdd)
-	if err != nil || allowed {
-		return allowed, err
+	var mayForward bool
+	if err := tx.QueryRow(ctx, `
+		UPDATE sandbox_ssh_keys k SET forwarding = NOT $4 FROM sandboxes s
+		WHERE s.id = k.sandbox_id AND k.sandbox_id = $1 AND k.added_by = $2 AND k.fingerprint = $3
+		RETURNING `+policyAllowedSQL(PolicySSHForwarding, "k.added_by"),
+		claim.SandboxID, claim.Person, claim.Fingerprint, forwardingDenied).Scan(&mayForward); err != nil {
+		return nil, fmtError("record an ssh key's forwarding", err)
 	}
-	return false, enqueueAccessJobTx(ctx, tx, sbx.OwnerID, sbx.ID)
+	allowed, err := sshKeyAllowedTx(ctx, tx, claim.SSHKeyAdd)
+	switch {
+	case err != nil:
+		return nil, err
+	case !allowed:
+		refused = ErrSSHKeyRefused
+	case !mayForward && !forwardingDenied:
+		refused = ErrSSHForwardingNotDenied
+	default:
+		return nil, nil
+	}
+	return refused, enqueueAccessJobTx(ctx, tx, sbx.OwnerID, sbx.ID)
 }
 
 // SSHKeyRemoval is what must leave a sandbox's guest, as read at one moment.
@@ -211,10 +253,10 @@ func (s *Store) SSHKeysRemoved(ctx context.Context, owner uuid.UUID, sandboxID s
 }
 
 // reopenSSHKeysTx opens the closed key rows of a sandbox that gets an older disk
-// back: any of the keys can be on it.
+// back: any of the keys can be on it, with a line that allows forwarding.
 func reopenSSHKeysTx(ctx context.Context, tx pgx.Tx, sandboxID string) error {
 	if _, err := tx.Exec(ctx,
-		`UPDATE sandbox_ssh_keys SET removed_at = NULL WHERE sandbox_id = $1 AND removed_at IS NOT NULL`, sandboxID); err != nil {
+		`UPDATE sandbox_ssh_keys SET removed_at = NULL, forwarding = true WHERE sandbox_id = $1`, sandboxID); err != nil {
 		return fmtError("reopen ssh keys", err)
 	}
 	return nil

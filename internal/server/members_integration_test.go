@@ -300,8 +300,8 @@ func TestAdminRoutesNeedInstallAdmin(t *testing.T) {
 			admin = append(admin, pattern)
 		}
 	}
-	if len(admin) != 4 {
-		t.Fatalf("admin routes = %v, want four", admin)
+	if len(admin) != 7 {
+		t.Fatalf("admin routes = %v, want seven", admin)
 	}
 	personOrgKey := r.newKey(r.person.ID, db.NewAPIKey{OrgID: &r.org.ID})
 	limited := r.newKey(r.person.ID, db.NewAPIKey{SandboxIDs: []string{"bx_" + strings.Repeat("b", 20)}})

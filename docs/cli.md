@@ -161,6 +161,7 @@ invalid usage. Cancellation is transport-specific: a foreground `exec`
 | `webhook create\|list\|rotate\|remove` | Manage [webhooks](#webhooks). |
 | `api-key create\|list\|usage\|rotate\|revoke` | Manage scoped [API keys](#api-keys). |
 | `org list\|create\|delete\|transfer\|members\|set-member\|remove\|invite\|invites\|revoke-invite\|accept\|reassign\|snapshots\|delete-snapshot` | Manage [organizations](#organizations). |
+| `policy list` / `policy set FEATURE allow\|deny\|inherit [--account A]` | Allow or deny a feature for the install, an organization or a person; install admins only ([Policies](accounts.md#policies)). |
 | `env list\|show\|create\|rename\|default\|delete\|flags\|var\|secret-file\|repo\|upgrade` | Manage [environments](#environments-secrets-and-git-credentials). |
 | `secrets show\|set` | The default environment's variables and secret files, pushed to running sandboxes. |
 | `git credential add\|list\|rm` | The git tokens sandboxes use to clone and push. |
@@ -367,6 +368,11 @@ after 1, 2, 4, 8 and 16 seconds, and then the command fails with
 again. With `--json` it reports `forwarding` and `redial` events; the
 `forwarding` event has `event`, `id`, `reverse`, `listen` (such as
 `127.0.0.1:8080`), `localPort` and `remotePort`.
+
+An install admin can deny port forwarding for the install, an organization or a
+person ([policies](accounts.md#policies)). `forward`, `desktop --forward` and
+`browser --forward` then fail with `forwarding_denied`, which says whose setting it
+is.
 
 Without `--reverse`, a listen address that cannot be bound on this machine (in
 use, permission denied, cannot assign requested address) fails at once with

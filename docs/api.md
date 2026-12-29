@@ -619,8 +619,10 @@ read no body and answer `400 not_org_sandbox` for a personal sandbox,
 `503 sandbox_busy`. A share that wipes nothing says so in its `message`;
 `POST /api/bbraft/sandboxes/{sandboxId}/share` with `{"wipe": true}` is the same
 share with a wipe, and also answers `400 invalid_json`.
-`sshKey` answers `403 sandbox_private` also when the caller loses the use of the
-sandbox while the key is being added; the key is then removed again.
+`sshKey` answers `403 forbidden` when a [policy](accounts.md#policies) denies the
+caller port forwarding over SSH and the sandbox's guest is too old to refuse it
+for the key. It answers `403 sandbox_private` also when the caller loses the use
+of the sandbox while the key is being added. The key is removed again both times.
 `desktop` answers `400` with `invalid_json` or `invalid_query` (a `vnc`
 value other than `1`, an unknown `theme` or any other query parameter),
 `404 not_found`, `409` with `sandbox_not_ready` (every state but `ready`,

@@ -89,6 +89,7 @@ type APIClient interface {
 	DeleteWebhook(ctx context.Context, id string) (api.WebhookDeleteResponse, error)
 
 	OrgClient
+	PolicyClient
 
 	// API keys. The answers of CreateAPIKey and RotateAPIKey hold a secret: print
 	// it only where apikey.go says.

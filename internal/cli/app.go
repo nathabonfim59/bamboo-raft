@@ -226,7 +226,7 @@ func NewApp(opts Options) *App {
 	root.AddCommand(newDataRetentionCommand(a), newDeletionCommand(a))
 	root.AddCommand(newPromptCommand(a), newConversationsCommand(a), newSteerCommand(a), newInterruptCommand(a))
 	root.AddCommand(newModelsCommand(a), newAgentsCommand(a), newShellInitCommand(a), newAICommand(a))
-	root.AddCommand(newOrgCommand(a))
+	root.AddCommand(newOrgCommand(a), newPolicyCommand(a))
 	for _, factory := range opts.Commands {
 		if factory != nil {
 			root.AddCommand(factory(a))

@@ -37,6 +37,9 @@ const (
 // bound; no redial would change that.
 const codeForwardBind = "local_bind_failed"
 
+// codeForwardDenied is the error code of a forward that the policy denies.
+const codeForwardDenied = "forwarding_denied"
+
 // forwardDefaultBind is the listen address when --bind is not given.
 const forwardDefaultBind = "127.0.0.1"
 
@@ -394,6 +397,9 @@ func (a *App) runForward(ctx context.Context, sandboxID string, plan forwardPlan
 		}
 		return err
 	}
+	if err := a.forwardAllowed(ctx, client, sandboxID); err != nil {
+		return err
+	}
 	redials := 0
 	for first := true; ; first = false {
 		lost, lasted, err := a.forwardDial(ctx, client, sandboxID, plan, first, timing.now)
@@ -434,6 +440,26 @@ func (a *App) runForward(ctx context.Context, sandboxID string, plan forwardPlan
 			return err
 		}
 	}
+}
+
+// forwardAllowed refuses a forward that the install's policy denies. The sandbox's
+// SSH server refuses it anyway, connection by connection, so this is only here to
+// say why at once: without a clear answer, from an older server too, the dial goes
+// on.
+func (a *App) forwardAllowed(ctx context.Context, client APIClient, sandboxID string) error {
+	response, err := client.SandboxPolicies(ctx, sandboxID)
+	if err != nil {
+		return nil
+	}
+	for _, p := range response.Policies {
+		if p.Feature == api.FeatureSSHForwarding && !p.Allowed {
+			return &CLIError{
+				Code:    codeForwardDenied,
+				Message: "forward: SSH port forwarding is denied by the policy of the " + policySourceText(p.Source) + "; ask an install admin",
+			}
+		}
+	}
+	return nil
 }
 
 // forwardDial asks the API for the current endpoint and host key, then runs

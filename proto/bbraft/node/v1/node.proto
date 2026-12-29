@@ -297,6 +297,14 @@ service Node {
   // node forwards to the VM's port 22. INVALID_ARGUMENT for a key that is not
   // one valid public key line (no options, no newlines). UNAVAILABLE while the
   // guest's host key does not exist yet.
+  //
+  // With deny_port_forwarding every line of the key refuses port forwarding
+  // afterwards, one that was there before too, and
+  // SSHAccess.port_forwarding_denied is true. A node or guest agent that
+  // predates the field ignores it and leaves the answer false: the key is in,
+  // and may forward. Without deny_port_forwarding a refusal that an earlier
+  // call put on the key's line is taken off, and one that the user wrote
+  // stays. Neither ends a session that is open.
   rpc AddSSHKey(AddSSHKeyRequest) returns (SSHAccess);
 
   // --- Phase 2: snapshots in the object store, reset -------------------------
@@ -1762,6 +1770,7 @@ message ChmodFileRequest {
 message AddSSHKeyRequest {
   string sandbox_id = 1;
   string public_key = 2;  // one authorized_keys line: type, base64, optional comment
+  bool deny_port_forwarding = 3;
 }
 
 message SSHAccess {
@@ -1769,6 +1778,8 @@ message SSHAccess {
   string host = 2;      // address to connect to
   uint32 port = 3;
   string host_key = 4;  // the guest's ed25519 host public key, OpenSSH format
+  // deny_port_forwarding was asked for and holds.
+  bool port_forwarding_denied = 5;
 }
 
 // --- Phase 2 messages ---------------------------------------------------------

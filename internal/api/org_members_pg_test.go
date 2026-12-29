@@ -41,8 +41,13 @@ func membersAPINew(t *testing.T) membersAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
+	policies, err := api.NewPolicyHandlers(store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
 	mux := http.NewServeMux()
 	api.RegisterMembers(mux, members)
+	api.RegisterPolicies(mux, policies)
 	return membersAPI{
 		orgsPG: &orgsPG{t: t, store: store, mux: mux},
 		spec:   []*compat.Validator{compat.LoadFile(t, filepath.Join(compat.Root(t), "api", "bbraft-ext.yaml"))},
@@ -499,4 +504,30 @@ func TestAdminAccountRoutes(t *testing.T) {
 	}
 	h.refused(admin, "bbraftSuspendAccount", http.MethodPost, "/api/bbraft/admin/accounts/root/suspend", "",
 		http.StatusConflict, apierr.CodeConflict)
+}
+
+// TestAdminPolicyRoutes covers the answers of the policy routes against the
+// extension document.
+func TestAdminPolicyRoutes(t *testing.T) {
+	h := membersAPINew(t)
+	admin := h.person("root")
+	org := h.org("acme", admin, nil)
+	const path = "/api/bbraft/admin/policies"
+	h.call(admin, "bbraftSetPolicy", http.MethodPut, path+"/ssh_forwarding", `{"policy":"deny"}`, http.StatusOK)
+	h.call(admin, "bbraftSetAccountPolicy", http.MethodPut, path+"/ssh_forwarding/accounts/"+db.OrgWireID(org), `{"policy":"allow"}`, http.StatusOK)
+	list := h.call(admin, "bbraftListPolicies", http.MethodGet, path, "", http.StatusOK).Body.String()
+	for _, want := range []string{`"install":"deny"`, `"id":"` + db.OrgWireID(org) + `"`, `"policy":"allow"`} {
+		if !strings.Contains(list, want) {
+			t.Errorf("policies = %s, want %s in it", list, want)
+		}
+	}
+	updated := h.call(admin, "bbraftSetPolicy", http.MethodPut, path+"/ssh_forwarding", `{"policy":"inherit"}`, http.StatusOK)
+	if !strings.Contains(updated.Body.String(), `"install":"inherit"`) {
+		t.Errorf("after inherit: %s", updated.Body)
+	}
+	h.refused(admin, "bbraftSetPolicy", http.MethodPut, path+"/nothing", `{"policy":"deny"}`, http.StatusNotFound, apierr.CodeNotFound)
+	h.refused(admin, "bbraftSetPolicy", http.MethodPut, path+"/ssh_forwarding", `{"policy":""}`, http.StatusBadRequest, apierr.CodeInvalidRequest)
+	h.refused(admin, "bbraftSetPolicy", http.MethodPut, path+"/ssh_forwarding", `{}x`, http.StatusBadRequest, apierr.CodeInvalidJSON)
+	h.refused(admin, "bbraftSetAccountPolicy", http.MethodPut, path+"/ssh_forwarding/accounts/nobody", `{"policy":"deny"}`,
+		http.StatusNotFound, apierr.CodeNotFound)
 }

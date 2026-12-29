@@ -164,7 +164,11 @@ func TestSSHKeysMigration(t *testing.T) {
 		want       string
 	}{
 		{
-			"a key in a sandbox", func(t *testing.T) { shareDBAddKey(t, f, shared, f.mate, "mate") },
+			"a key in a sandbox", func(t *testing.T) {
+				// Not with the store, which is written for the newest schema.
+				genExec(t, f.s, `INSERT INTO sandbox_ssh_keys (sandbox_id, owner_id, added_by, fingerprint, add_deadline)
+					VALUES ($1, $2, $3, $4, now())`, shared, f.org, f.mate, shareDBFinger("mate"))
+			},
 			func(t *testing.T) { genExec(t, f.s, `DELETE FROM sandbox_ssh_keys`) }, "sandbox_ssh_keys has a row",
 		},
 		{

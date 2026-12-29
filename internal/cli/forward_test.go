@@ -30,6 +30,9 @@ type forwardTestAPI struct {
 	hostKey  string
 	// getStatus, when not zero, makes the sandbox read fail with that status.
 	getStatus int
+	// policies, when not nil, answers the read of the sandbox's policies; nil is
+	// a server without the route.
+	policies []api.SandboxPolicyInfo
 
 	requests atomic.Int32
 	installs atomic.Int32
@@ -46,9 +49,19 @@ func (f *forwardTestAPI) set(change func()) {
 }
 
 func (f *forwardTestAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	f.requests.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if r.Method == http.MethodGet && r.URL.Path == "/api/bbraft/sandboxes/"+sshTestSandboxID+"/policies" {
+		if f.policies == nil {
+			cliTestWriteJSON(f.t, w, http.StatusNotFound, cliTestErrorEnvelope(http.StatusNotFound, "not_found", "not found"))
+			return
+		}
+		cliTestWriteJSON(f.t, w, http.StatusOK, map[string]any{
+			"ok": true, "type": api.TypeSandboxPolicies, "policies": f.policies,
+		})
+		return
+	}
+	f.requests.Add(1)
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sandboxes/"+sshTestSandboxID:
 		if f.getStatus != 0 {
@@ -1071,5 +1084,31 @@ func TestForwardIsRegistered(t *testing.T) {
 	cmd, _, err := env.app.root.Find([]string{"forward"})
 	if err != nil || cmd.Name() != "forward" {
 		t.Fatalf("forward command not registered: %v", err)
+	}
+}
+
+// TestForwardDenied: a policy that denies forwarding ends the command before a key
+// is added or ssh runs, and one that allows it changes nothing.
+func TestForwardDenied(t *testing.T) {
+	for _, allowed := range []bool{false, true} {
+		env := forwardTestNew(t, false)
+		env.api.policies = []api.SandboxPolicyInfo{
+			{Feature: "another", Source: "install"},
+			{Feature: api.FeatureSSHForwarding, Allowed: allowed, Source: "organization"},
+		}
+		status := env.run(t, "forward", sshTestSandboxID, "--remote", "3000", "--json")
+		output := env.stdout.String() + env.stderr.String()
+		if allowed {
+			if status != 0 || len(env.runs) != 1 {
+				t.Errorf("allowed: status %d after %d ssh runs, want 0 after 1: %s", status, len(env.runs), output)
+			}
+			continue
+		}
+		if status == 0 || !strings.Contains(output, codeForwardDenied) || !strings.Contains(output, "organization") {
+			t.Errorf("denied: status %d, output %s; want %s naming the organization", status, output, codeForwardDenied)
+		}
+		if n := env.api.installs.Load(); n != 0 || len(env.runs) != 0 {
+			t.Errorf("denied: %d keys added and %d ssh runs, want none", n, len(env.runs))
+		}
 	}
 }

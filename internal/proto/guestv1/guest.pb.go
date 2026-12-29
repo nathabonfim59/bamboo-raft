@@ -1120,10 +1120,11 @@ func (x *ChmodFileRequest) GetMode() uint32 {
 }
 
 type AddSSHKeyRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	PublicKey     string                 `protobuf:"bytes,1,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"` // one authorized_keys line: type, base64, optional comment
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	PublicKey          string                 `protobuf:"bytes,1,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`                               // one authorized_keys line: type, base64, optional comment
+	DenyPortForwarding bool                   `protobuf:"varint,2,opt,name=deny_port_forwarding,json=denyPortForwarding,proto3" json:"deny_port_forwarding,omitempty"` // as in nodev1.AddSSHKeyRequest
+	unknownFields      protoimpl.UnknownFields
+	sizeCache          protoimpl.SizeCache
 }
 
 func (x *AddSSHKeyRequest) Reset() {
@@ -1163,14 +1164,22 @@ func (x *AddSSHKeyRequest) GetPublicKey() string {
 	return ""
 }
 
+func (x *AddSSHKeyRequest) GetDenyPortForwarding() bool {
+	if x != nil {
+		return x.DenyPortForwarding
+	}
+	return false
+}
+
 // AddSSHKeyResponse is the guest's half of nodev1.SSHAccess: the node adds
 // the externally reachable host and port itself.
 type AddSSHKeyResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	User          string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"`                      // "user"
-	HostKey       string                 `protobuf:"bytes,2,opt,name=host_key,json=hostKey,proto3" json:"host_key,omitempty"` // the guest's ed25519 host public key, OpenSSH format
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                protoimpl.MessageState `protogen:"open.v1"`
+	User                 string                 `protobuf:"bytes,1,opt,name=user,proto3" json:"user,omitempty"`                                                                // "user"
+	HostKey              string                 `protobuf:"bytes,2,opt,name=host_key,json=hostKey,proto3" json:"host_key,omitempty"`                                           // the guest's ed25519 host public key, OpenSSH format
+	PortForwardingDenied bool                   `protobuf:"varint,3,opt,name=port_forwarding_denied,json=portForwardingDenied,proto3" json:"port_forwarding_denied,omitempty"` // as in nodev1.SSHAccess
+	unknownFields        protoimpl.UnknownFields
+	sizeCache            protoimpl.SizeCache
 }
 
 func (x *AddSSHKeyResponse) Reset() {
@@ -1215,6 +1224,13 @@ func (x *AddSSHKeyResponse) GetHostKey() string {
 		return x.HostKey
 	}
 	return ""
+}
+
+func (x *AddSSHKeyResponse) GetPortForwardingDenied() bool {
+	if x != nil {
+		return x.PortForwardingDenied
+	}
+	return false
 }
 
 type EnsureDesktopRequest struct {
@@ -2294,13 +2310,15 @@ const file_bbraft_guest_v1_guest_proto_rawDesc = "" +
 	"\toverwrite\x18\x03 \x01(\bR\toverwrite\":\n" +
 	"\x10ChmodFileRequest\x12\x12\n" +
 	"\x04path\x18\x01 \x01(\tR\x04path\x12\x12\n" +
-	"\x04mode\x18\x02 \x01(\rR\x04mode\"1\n" +
+	"\x04mode\x18\x02 \x01(\rR\x04mode\"c\n" +
 	"\x10AddSSHKeyRequest\x12\x1d\n" +
 	"\n" +
-	"public_key\x18\x01 \x01(\tR\tpublicKey\"B\n" +
+	"public_key\x18\x01 \x01(\tR\tpublicKey\x120\n" +
+	"\x14deny_port_forwarding\x18\x02 \x01(\bR\x12denyPortForwarding\"x\n" +
 	"\x11AddSSHKeyResponse\x12\x12\n" +
 	"\x04user\x18\x01 \x01(\tR\x04user\x12\x19\n" +
-	"\bhost_key\x18\x02 \x01(\tR\ahostKey\"u\n" +
+	"\bhost_key\x18\x02 \x01(\tR\ahostKey\x124\n" +
+	"\x16port_forwarding_denied\x18\x03 \x01(\bR\x14portForwardingDenied\"u\n" +
 	"\x14EnsureDesktopRequest\x12/\n" +
 	"\x04view\x18\x01 \x01(\x0e2\x1b.bbraft.node.v1.DesktopViewR\x04view\x12,\n" +
 	"\x12chrome_profile_dir\x18\x02 \x01(\tR\x10chromeProfileDir\"\xf4\x02\n" +

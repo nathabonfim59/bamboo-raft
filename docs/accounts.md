@@ -113,6 +113,51 @@ What it closes on the sandboxes that keep running:
 An install admin cannot be suspended: take them out of the
 list first.
 
+### Policies
+
+A policy allows or denies one feature. An install admin sets it for the whole
+install, for an organization or for a person:
+
+```sh
+bbraft policy set ssh_forwarding deny                              # everybody
+bbraft policy set ssh_forwarding allow --account team_0190c3a4-1b2c-7d3e-8f40-000000000001
+bbraft policy set ssh_forwarding deny --account alice
+bbraft policy set ssh_forwarding inherit --account alice           # take it away
+bbraft policy list
+```
+
+The narrowest setting there is decides: the person's own, then that of the
+organization whose sandbox it is, then the install's. So an allowed person may
+use the feature in the sandboxes of a denied organization too. Without any setting
+a feature is allowed.
+
+| Operation | What it does |
+|---|---|
+| `GET /api/bbraft/admin/policies` | lists the features and their settings |
+| `PUT /api/bbraft/admin/policies/{feature}` `{policy}` | sets the install's: `allow`, `deny` or `inherit` |
+| `PUT /api/bbraft/admin/policies/{feature}/accounts/{account}` `{policy}` | sets a person's or an organization's |
+| `GET /api/bbraft/sandboxes/{sandboxId}/policies` | what the caller may use with a sandbox, and which setting says so; for anybody who may use the sandbox |
+
+**`ssh_forwarding`** is port forwarding over SSH: `bbraft forward`,
+`bbraft desktop --forward`, `bbraft browser --forward`, and `ssh -L`, `-R` and
+`-D`. SSH itself, `scp` and hosted ports go on.
+
+- A denied person's key is added with `no-port-forwarding`, so the sandbox's SSH
+  server refuses their forwards.
+- Denying takes the keys that allow forwarding off the running sandboxes at once,
+  and off a stopped one at its next start. `bbraft ssh` adds the key again by
+  itself; somebody who uses plain `ssh` runs it once.
+- After allowing it again, a key forwards once it was added again.
+- A session that is open, and its forwards, go on until it closes or the sandbox
+  stops.
+- A sandbox whose guest agent is older than this cannot refuse forwarding. A denied
+  person's key is then not kept (`403 forbidden`): make the sandbox from a newer
+  image.
+
+It is a rule for how people connect, not a wall around the sandbox. Whoever has a
+shell in a sandbox can carry data through it by other means, or edit
+`~/.ssh/authorized_keys`.
+
 ## Revoke a key
 
 Remove its entry from `bbraft_server_api_keys` and run the role again. After

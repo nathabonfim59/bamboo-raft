@@ -101,7 +101,9 @@ type sshTestStore struct {
 	lookupRow *db.Sandbox
 	setErr    error
 	returnRow *db.Sandbox
-	afterSet  func()
+	// denyForwarding is what the claim of a key says.
+	denyForwarding bool
+	afterSet       func()
 
 	lookupCalls int
 	setCalls    int
@@ -129,7 +131,7 @@ func (s *sshTestStore) Sandbox(_ context.Context, owner uuid.UUID, id string) (d
 }
 
 func (s *sshTestStore) BeginSSHKey(_ context.Context, add db.SSHKeyAdd) (db.SSHKeyClaim, error) {
-	return db.SSHKeyClaim{SSHKeyAdd: add}, nil
+	return db.SSHKeyClaim{SSHKeyAdd: add, DenyForwarding: s.denyForwarding}, nil
 }
 
 func (s *sshTestStore) SetSandboxSSHAccess(_ context.Context, p db.SetSSHAccessParams) (db.Sandbox, error) {
@@ -203,6 +205,7 @@ type sshTestNode struct {
 	nodev1.NodeClient
 	mu        sync.Mutex
 	calls     int
+	last      *nodev1.AddSSHKeyRequest
 	response  *nodev1.SSHAccess
 	err       error
 	started   chan struct{}
@@ -218,9 +221,10 @@ func newSSHTestBlockingNode(response *nodev1.SSHAccess) *sshTestNode {
 	return &sshTestNode{response: response, started: make(chan struct{}), release: make(chan struct{})}
 }
 
-func (n *sshTestNode) AddSSHKey(_ context.Context, _ *nodev1.AddSSHKeyRequest, _ ...grpc.CallOption) (*nodev1.SSHAccess, error) {
+func (n *sshTestNode) AddSSHKey(_ context.Context, req *nodev1.AddSSHKeyRequest, _ ...grpc.CallOption) (*nodev1.SSHAccess, error) {
 	n.mu.Lock()
 	n.calls++
+	n.last = req
 	n.mu.Unlock()
 	if n.started != nil {
 		n.startOnce.Do(func() { close(n.started) })
@@ -1086,5 +1090,44 @@ func TestSSHKeyHandlerRejectsUnusableHostKey(t *testing.T) {
 	sshTestAssertError(t, recorder, http.StatusBadGateway, apierr.CodeSandboxDirectFailed)
 	if _, set := store.calls(); set != 0 {
 		t.Errorf("unusable host key wrote metadata")
+	}
+}
+
+// TestSSHKeyForwardingPolicy: the policy reaches the node, its answer the store,
+// and a key that would allow a denied forwarding is no success.
+func TestSSHKeyForwardingPolicy(t *testing.T) {
+	for _, tt := range []struct {
+		name               string
+		deny, guest, wants bool
+		setErr             error
+		status             int
+	}{
+		{name: "allowed", status: http.StatusOK},
+		{name: "allowed, whatever the node says", guest: true, status: http.StatusOK},
+		{name: "denied", deny: true, guest: true, wants: true, status: http.StatusOK},
+		{name: "a guest that cannot deny it", deny: true, setErr: db.ErrSSHForwardingNotDenied, status: http.StatusForbidden},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newSSHTestStore(sshTestRow())
+			store.denyForwarding, store.setErr = tt.deny, tt.setErr
+			access := sshTestAccess(1, "192.0.2.10", 22)
+			access.PortForwardingDenied = tt.guest
+			node := newSSHTestNode(access)
+			handler := sshTestNewHandler(t, store, sshTestFactory(node, nil), nil)
+			recorder := sshTestServe(t, sshTestMux(handler),
+				sshTestRequest(t, sshTestOwnerID, sshTestSandboxID, sshTestBody(t, sshTestKeyLine(9, "me"))))
+			if recorder.Code != tt.status {
+				t.Fatalf("status %d, want %d (%s)", recorder.Code, tt.status, recorder.Body)
+			}
+			if tt.status != http.StatusOK {
+				sshTestAssertError(t, recorder, tt.status, apierr.CodeForbidden)
+			}
+			if got := node.last.GetDenyPortForwarding(); got != tt.deny {
+				t.Errorf("the node was asked to deny forwarding: %t, want %t", got, tt.deny)
+			}
+			if got := store.params()[0].ForwardingDenied; got != tt.wants {
+				t.Errorf("the store was told that it is denied: %t, want %t", got, tt.wants)
+			}
+		})
 	}
 }

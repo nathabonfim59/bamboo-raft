@@ -49,6 +49,9 @@ type sshKeyAccess struct {
 	User      string
 	Endpoint  string
 	HostKey   string
+	// ForwardingDenied is the guest's word that the key's line refuses port
+	// forwarding.
+	ForwardingDenied bool
 }
 
 // canonicalSSHPublicKey returns the canonical one-line form of an OpenSSH
@@ -261,6 +264,8 @@ func sshKeyAccessFromNode(response *nodev1.SSHAccess) (sshKeyAccess, *apierr.Err
 		User:      user,
 		Endpoint:  net.JoinHostPort(machineIP, strconv.FormatUint(uint64(port), 10)),
 		HostKey:   canonicalKey,
+
+		ForwardingDenied: response.GetPortForwardingDenied(),
 	}, nil
 }
 

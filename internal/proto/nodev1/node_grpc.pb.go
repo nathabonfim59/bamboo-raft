@@ -315,6 +315,14 @@ type NodeClient interface {
 	// node forwards to the VM's port 22. INVALID_ARGUMENT for a key that is not
 	// one valid public key line (no options, no newlines). UNAVAILABLE while the
 	// guest's host key does not exist yet.
+	//
+	// With deny_port_forwarding every line of the key refuses port forwarding
+	// afterwards, one that was there before too, and
+	// SSHAccess.port_forwarding_denied is true. A node or guest agent that
+	// predates the field ignores it and leaves the answer false: the key is in,
+	// and may forward. Without deny_port_forwarding a refusal that an earlier
+	// call put on the key's line is taken off, and one that the user wrote
+	// stays. Neither ends a session that is open.
 	AddSSHKey(ctx context.Context, in *AddSSHKeyRequest, opts ...grpc.CallOption) (*SSHAccess, error)
 	// SnapshotVM writes the VM's disk as it is now to the object store as one
 	// manifest, under manifests/<chain_id>/<generation>.json.zst, uploading only
@@ -1648,6 +1656,14 @@ type NodeServer interface {
 	// node forwards to the VM's port 22. INVALID_ARGUMENT for a key that is not
 	// one valid public key line (no options, no newlines). UNAVAILABLE while the
 	// guest's host key does not exist yet.
+	//
+	// With deny_port_forwarding every line of the key refuses port forwarding
+	// afterwards, one that was there before too, and
+	// SSHAccess.port_forwarding_denied is true. A node or guest agent that
+	// predates the field ignores it and leaves the answer false: the key is in,
+	// and may forward. Without deny_port_forwarding a refusal that an earlier
+	// call put on the key's line is taken off, and one that the user wrote
+	// stays. Neither ends a session that is open.
 	AddSSHKey(context.Context, *AddSSHKeyRequest) (*SSHAccess, error)
 	// SnapshotVM writes the VM's disk as it is now to the object store as one
 	// manifest, under manifests/<chain_id>/<generation>.json.zst, uploading only
