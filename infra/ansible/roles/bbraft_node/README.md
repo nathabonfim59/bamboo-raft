@@ -486,7 +486,7 @@ bbraft_node_binary_sha256: "<sha256 of bin/bbraft-node>"
 bbraft_node_token: "<token from the vault>"
 bbraft_node_server_addr: "127.0.0.1:7701"    # default; use a private address for a remote server
 bbraft_node_images:
-  - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v7') | realpath }}"
+  - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v8') | realpath }}"
 # Required production networking; placeholders below, real values in the
 # private inventory:
 bbraft_node_network_prefix: 10.42.0.0/16

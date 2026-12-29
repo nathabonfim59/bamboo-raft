@@ -5,7 +5,7 @@ as a jailed QEMU/KVM virtual machine and gives agents an HTTP API and a CLI to
 create sandboxes, run commands, move files, SSH in, stop, resume and snapshot
 them.
 
-**Status: 0.6.2, several nodes.** One control plane, any number of KVM nodes,
+**Status: 0.7.0, several nodes.** One control plane, any number of KVM nodes,
 an S3-compatible object store for snapshots, HTTPS URLs for what runs inside a
 sandbox, and coding agents that run in it. See
 [What works](#what-works) and [Not yet](#not-yet).
@@ -42,7 +42,7 @@ the release's `checksums.txt` and put one file in place: `~/.local/bin/bbraft`
 (`/usr/local/bin` as root; `--dir` and `--version X.Y.Z` after `sh -s --`), or
 `%LOCALAPPDATA%\Programs\bbraft\bbraft.exe`, added to your PATH. Read them
 first if you prefer: they are short, in
-[scripts/install](scripts/install/install.sh). They need a release of 0.3.1 or later, which 0.6.2 is.
+[scripts/install](scripts/install/install.sh). They need a release of 0.3.1 or later, which 0.7.0 is.
 
 Or pick a file from a
 [release](https://github.com/nathabonfim59/bamboo-raft/releases) yourself:
@@ -83,8 +83,8 @@ built from the Markdown below, read in place:
 - [docs/node.md](docs/node.md): running `bbraft-node` on a KVM host
 - [docs/deploy.md](docs/deploy.md): several nodes, the node link (SSH
   tunnel, Tailscale or a private network), tokens, backups, upgrades
-- [docs/upgrade-checklist.md](docs/upgrade-checklist.md): from 0.2.0, 0.3.x or 0.5.x to 0.6.2
-  (0.1.0 too), with a rehearsal on a copy of the database
+- [docs/upgrade-checklist.md](docs/upgrade-checklist.md): from 0.2.0, 0.3.x, 0.5.x or 0.6.2
+  to 0.7.0 (0.1.0 too), with a rehearsal on a copy of the database
 - [docs/edge.md](docs/edge.md): hosted ports and desktops over HTTPS
 - [docs/webhooks.md](docs/webhooks.md): webhooks and how to verify them
 - [docs/quotas.md](docs/quotas.md): account quotas and the request limit

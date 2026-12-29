@@ -20,13 +20,13 @@ fail() {
 	failures=$((failures + 1))
 }
 
-# 1. Immutable version bump: v7 (Phase 7: the snapshot inspector's initramfs)
-# is a new directory, never a rebuild of the published v1 to v6.
+# 1. Immutable version bump: v8 (an agent that can refuse a key port forwarding)
+# is a new directory, never a rebuild of the published v1 to v7.
 version=$(tr -d '[:space:]' <"$script_dir/version")
-if [ "$version" = "ubuntu-24.04-v7" ]; then
+if [ "$version" = "ubuntu-24.04-v8" ]; then
 	pass "image version is $version"
 else
-	fail "image version is '$version', want ubuntu-24.04-v7 (never mutate a published version)"
+	fail "image version is '$version', want ubuntu-24.04-v8 (never mutate a published version)"
 fi
 
 # 1b. The agent's unit delegates its cgroup subtree: the agent moves itself
@@ -198,7 +198,7 @@ fi
 # including the paths guest AddSSHKey consumers use.
 docs="$repo_root/docs/guest-image.md"
 for want in \
-	'ubuntu-24.04-v7' \
+	'ubuntu-24.04-v8' \
 	'inspector.cpio.zst' \
 	'ed25519' \
 	'/run/ssh/ssh_host_ed25519_key' \

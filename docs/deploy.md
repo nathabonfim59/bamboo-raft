@@ -329,10 +329,10 @@ try them on a copy:
 [`infra/rehearse-upgrade.sh`](../infra/rehearse-upgrade.sh) does steps 1 to 3 in one
 go, compares the data before and after, and cleans up. Copy it and the new binary to
 the control host, and run it as root with the migration numbers you come from and go
-to (0.3.1 is at 13, 0.5.0 and 0.5.1 at 70, 0.6.2 at 78):
+to (0.3.1 is at 13, 0.5.0 and 0.5.1 at 70, 0.6.2 at 78, 0.7.0 at 80):
 
 ```sh
-./rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 78
+./rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 80
 ```
 
 It only reads the live database. The [upgrade checklist](upgrade-checklist.md) explains
@@ -448,31 +448,32 @@ operator resolves that record ([Operator cleanup](node.md#operator-cleanup)).
 
 ## Upgrading from the previous release
 
-This is the way to 0.6.2, whose database is at migration 78, from 0.2.0, 0.3.0 or 0.3.1 (all at 13)
-and from 0.5.0 or 0.5.1 (both at 70). An inventory from any of them still works: every
+This is the way to 0.7.0, whose database is at migration 80, from 0.2.0, 0.3.0 or 0.3.1 (all at 13)
+from 0.5.0 or 0.5.1 (both at 70) and from 0.6.2 (78). An inventory from any of them still works: every
 new role variable has a default, and the new parts stay off until you set them. Work through the
 [upgrade checklist](upgrade-checklist.md): it has these steps with what to see after each, and
 when to stop. In short:
 
-1. **Rehearse** the migrations on a copy of the database, `--from 13 --to 78`, or `--from 70 --to 78`
+1. **Rehearse** the migrations on a copy of the database, `--from 13 --to 80`, `--from 70 --to 80` or
+   `--from 78 --to 80`
    ([Upgrading the server](#upgrading-the-server)).
 2. **Give PostgreSQL 300 connections or more.** That is the `postgres` role's default now; raise
    `postgres_max_connections` if your inventory sets less. Run
-   `ansible-playbook site.yml --tags postgres` (it restarts PostgreSQL). 0.6.2 holds more database
+   `ansible-playbook site.yml --tags postgres` (it restarts PostgreSQL). 0.6.2 and later hold more database
    connections than 0.3.1: the `bbraft_server` role adds up what its roles can open and
    **stops the play before installing** when PostgreSQL allows fewer (the old
    default of 200 is not enough on large hosts that run every role). `psql` must be installed on the control host
    for that check, or give `bbraft_server_postgres_max_connections` yourself
    ([Connections to PostgreSQL](#connections-to-postgresql)).
 3. **Get** the new binaries ([Getting the programs](#getting-the-programs)), build the
-   `ubuntu-24.04-v7` guest image, add it to
+   `ubuntu-24.04-v8` guest image, add it to
    `bbraft_node_images` next to the one you have, and name the default:
 
    ```yaml
    bbraft_node_images:
      - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v1') | realpath }}"
-     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v7') | realpath }}"
-   bbraft_node_default_image: ubuntu-24.04-v7
+     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v8') | realpath }}"
+   bbraft_node_default_image: ubuntu-24.04-v8
    ```
 
    Keep every image a sandbox still uses (the node refuses to start without it). The role refuses
@@ -488,12 +489,12 @@ Nothing in the roles asks an upgrading install for a new required variable. Sand
 the upgrade keep their old image (no agent server, desktop or `bbraft prompt` in them): create new
 ones.
 
-What is different for an install at 0.5.0 or 0.5.1, and what 0.6.2 adds, is in
+What is different for an install at 0.5.0, 0.5.1 or 0.6.2, and what 0.7.0 adds, is in
 [What this version adds](upgrade-checklist.md#what-this-version-adds).
 
 ### New settings since the previous release
 
-The table is for an install at 0.3.1. One at 0.5.0 or 0.5.1 has all of it already; the four settings
+The table is for an install at 0.3.1. One at 0.5.0 or later has all of it already; the four settings
 0.6.2 added are in [What this version adds](upgrade-checklist.md#what-this-version-adds).
 
 Role variables are in the roles' `defaults/main.yml` and READMEs; each renders the flag next to it
@@ -553,7 +554,7 @@ server still deletes it, so do stop what you cannot lose.
 
 1. **Rehearse** the migrations on a copy of the database
    ([Upgrading the server](#upgrading-the-server)).
-2. **Build** the new binaries and the `ubuntu-24.04-v7` guest image
+2. **Build** the new binaries and the `ubuntu-24.04-v8` guest image
    ([Guest image](guest-image.md)). In the node's inventory add the new image,
    keep the old one, and name the default. Without a name the first id in
    alphabetical order is the default, which is still `v1`:
@@ -561,14 +562,14 @@ server still deletes it, so do stop what you cannot lose.
    ```yaml
    bbraft_node_images:
      - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v1') | realpath }}"
-     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v7') | realpath }}"
-   bbraft_node_default_image: ubuntu-24.04-v7
+     - "{{ (playbook_dir ~ '/../../images/out/ubuntu-24.04-v8') | realpath }}"
+   bbraft_node_default_image: ubuntu-24.04-v8
    ```
 
-   Install the node binary and the `v7` image together, from the same build. A node
+   Install the node binary and the `v8` image together, from the same build. A node
    from before `v7` skips that image, and a node of this version needs the agent in
-   it to read snapshots, remove SSH keys and wipe a creator's logins. Build the
-   image again if you have a `v7` from a development build.
+   it to read snapshots, remove SSH keys, wipe a creator's logins and refuse a key
+   port forwarding.
 
 3. **Preview** both roles:
    `ansible-playbook site.yml --tags bbraft_server,bbraft_node --check --diff`.
