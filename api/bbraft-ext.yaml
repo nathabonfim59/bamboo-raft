@@ -1117,6 +1117,74 @@ components:
           required: [account]
           properties:
             account: { $ref: '#/components/schemas/AdminAccount' }
+    PolicyRequest:
+      type: object
+      required: [policy]
+      additionalProperties: false
+      properties:
+        policy:
+          type: string
+          enum: [allow, deny, inherit]
+          description: "`inherit` takes the setting away: the next wider one decides."
+    FeaturePolicy:
+      type: object
+      required: [feature, install, accounts]
+      additionalProperties: false
+      properties:
+        feature: { $ref: '#/components/schemas/PolicyFeature' }
+        install:
+          type: string
+          enum: [allow, deny, inherit]
+          description: The install's setting; `inherit` is none, which allows.
+        accounts:
+          type: array
+          description: The people and organizations with a setting of their own.
+          items:
+            type: object
+            required: [id, name, type, policy]
+            additionalProperties: false
+            properties:
+              id: { type: string, description: "An account id, or `team_` and an organization's uuid." }
+              name: { type: string }
+              type: { type: string, enum: [personal, org] }
+              policy: { type: string, enum: [allow, deny] }
+    PolicyFeature:
+      type: string
+      enum: [ssh_forwarding]
+      description: "`ssh_forwarding` is port forwarding over SSH."
+    PoliciesResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [policies]
+          properties:
+            policies: { type: array, items: { $ref: '#/components/schemas/FeaturePolicy' } }
+    PolicyUpdatedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [policy]
+          properties:
+            policy: { $ref: '#/components/schemas/FeaturePolicy' }
+    SandboxPoliciesResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [policies]
+          properties:
+            policies:
+              type: array
+              items:
+                type: object
+                required: [feature, allowed, source]
+                additionalProperties: false
+                properties:
+                  feature: { $ref: '#/components/schemas/PolicyFeature' }
+                  allowed: { type: boolean }
+                  source:
+                    type: string
+                    enum: [account, organization, install, default]
+                    description: The setting that decided; `default` when there is none.
 paths:
   /agent-settings:
     get:
@@ -2593,6 +2661,49 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/policies:
+    get:
+      tags: [Extensions]
+      summary: Read which features you may use with a sandbox
+      description: |
+        What the install's policies come to for the caller
+        and this sandbox. It needs the use of the sandbox.
+      operationId: bbraftSandboxPolicies
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Every feature.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SandboxPoliciesResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `sandbox_private`, or the key may not do this.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            No live sandbox with this id is visible to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
   /sandboxes/{sandboxId}/share:
     post:
       tags: [Extensions]
@@ -3576,6 +3687,152 @@ paths:
         '409':
           description: >-
             `save_in_progress` or `ambiguous_org` (two of your organizations share that name).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /admin/policies:
+    get:
+      tags: [Extensions]
+      summary: List the policies of the install
+      description: |
+        Install admins only. A person's own setting wins over that of the
+        organization whose sandbox it is, and that one over the install's.
+        A feature without a setting is allowed.
+      operationId: bbraftListPolicies
+      responses:
+        '200':
+          description: Every feature with its settings.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PoliciesResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` (not an install admin, or a key limited to sandboxes or environments), `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /admin/policies/{feature}:
+    parameters:
+      - name: feature
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/PolicyFeature' }
+    put:
+      tags: [Extensions]
+      summary: Allow or deny a feature for the whole install
+      description: |
+        Install admins only. Denying `ssh_forwarding` removes the SSH keys that
+        allow it from the running sandboxes; a key that is added again refuses
+        port forwarding. Sessions that are open go on.
+      operationId: bbraftSetPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyRequest' }
+      responses:
+        '200':
+          description: The feature's settings.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyUpdatedResponse' }
+        '400':
+          description: >-
+            `invalid_json`, or `invalid_request` for another policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` (not an install admin, or a key limited to sandboxes or environments), `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no such feature.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /admin/policies/{feature}/accounts/{account}:
+    parameters:
+      - name: feature
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/PolicyFeature' }
+      - name: account
+        in: path
+        required: true
+        description: An account id, a `team_` id or a person's name.
+        schema: { type: string }
+    put:
+      tags: [Extensions]
+      summary: Allow or deny a feature for a person or an organization
+      description: |
+        Install admins only. As for the install, for one account.
+      operationId: bbraftSetAccountPolicy
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyRequest' }
+      responses:
+        '200':
+          description: The feature's settings.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyUpdatedResponse' }
+        '400':
+          description: >-
+            `invalid_json`, or `invalid_request` for another policy.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` (not an install admin, or a key limited to sandboxes or environments), `api_key_org_forbidden` or `api_key_action_forbidden`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            `not_found`: no such feature or account.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }

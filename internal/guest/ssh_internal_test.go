@@ -1,6 +1,7 @@
 package guest
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
@@ -188,7 +189,49 @@ func TestIsAuthorizedKeyType(t *testing.T) {
 	}
 }
 
-func TestAuthorizedKeyPresent(t *testing.T) {
+// TestSetKeyForwarding: the refusal goes on every line of the key, once and as the
+// last option, and only a refusal that this put there comes off again.
+func TestSetKeyForwarding(t *testing.T) {
+	key, line := sshTestKey(t, "ssh-ed25519")
+	_, other := sshTestKey(t, "ssh-ed25519")
+	bare := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))
+	const mark = " " + forwardingDeniedMark
+	for _, tc := range []struct {
+		name, data, denied, allowed string
+	}{
+		{"bare", bare + " me@laptop\n", noForwardingOption + " " + bare + " me@laptop" + mark + "\n", bare + " me@laptop\n"},
+		{"no comment, no line break", bare, noForwardingOption + " " + bare + mark, bare},
+		{"options", `from="192.0.2.7, 192.0.2.8",no-pty ` + bare + " c\n",
+			`from="192.0.2.7, 192.0.2.8",no-pty,no-port-forwarding ` + bare + " c" + mark + "\n",
+			`from="192.0.2.7, 192.0.2.8",no-pty ` + bare + " c\n"},
+		{"allowed again after restrict", "restrict,port-forwarding " + bare + "\n",
+			"restrict,port-forwarding,no-port-forwarding " + bare + mark + "\n", "restrict,port-forwarding " + bare + "\n"},
+		{"twice", bare + " a\n# note\n" + bare + " b\n",
+			noForwardingOption + " " + bare + " a" + mark + "\n# note\n" + noForwardingOption + " " + bare + " b" + mark + "\n",
+			bare + " a\n# note\n" + bare + " b\n"},
+		{"the user's own refusal", "No-Port-Forwarding " + bare + " c\n", "No-Port-Forwarding " + bare + " c\n", "No-Port-Forwarding " + bare + " c\n"},
+		{"the user's own restrict", "restrict " + bare + "\n", "restrict " + bare + "\n", "restrict " + bare + "\n"},
+		{"another key", other + "\n", other + "\n", other + "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			denied, _ := setKeyForwarding([]byte(tc.data), key, true)
+			if string(denied) != tc.denied {
+				t.Errorf("denied:\n%s\nwant\n%s", denied, tc.denied)
+			}
+			if again, _ := setKeyForwarding(denied, key, true); !bytes.Equal(again, denied) {
+				t.Errorf("denied twice:\n%s\nwant\n%s", again, denied)
+			}
+			if allowed, _ := setKeyForwarding(denied, key, false); string(allowed) != tc.allowed {
+				t.Errorf("allowed again:\n%s\nwant\n%s", allowed, tc.allowed)
+			}
+		})
+	}
+	if !strings.HasPrefix(line, bare) {
+		t.Fatalf("test key line %q does not start with %q", line, bare)
+	}
+}
+
+func TestSetKeyForwardingPresent(t *testing.T) {
 	keyA, lineA := sshTestKey(t, "ssh-ed25519")
 	keyB, lineB := sshTestKey(t, "ssh-ed25519")
 	bareA := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(keyA)))
@@ -210,11 +253,15 @@ func TestAuthorizedKeyPresent(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := authorizedKeyPresent([]byte(tc.data), keyA); got != tc.want {
-				t.Fatalf("authorizedKeyPresent = %v, want %v", got, tc.want)
+			next, got := setKeyForwarding([]byte(tc.data), keyA, false)
+			if got != tc.want {
+				t.Fatalf("setKeyForwarding found the key = %v, want %v", got, tc.want)
 			}
-			if got := authorizedKeyPresent([]byte(tc.data), keyB); got == tc.want && tc.name != "different key" && tc.name != "garbage" && tc.name != "empty" {
-				t.Fatalf("authorizedKeyPresent(keyB) = %v, want the opposite", got)
+			if string(next) != tc.data {
+				t.Fatalf("setKeyForwarding without a refusal to take off changed %q to %q", tc.data, next)
+			}
+			if _, got := setKeyForwarding([]byte(tc.data), keyB, false); got == tc.want && tc.name != "different key" && tc.name != "garbage" && tc.name != "empty" {
+				t.Fatalf("setKeyForwarding(keyB) = %v, want the opposite", got)
 			}
 		})
 	}
@@ -542,7 +589,7 @@ func TestInstallAuthorizedKeyErrorPaths(t *testing.T) {
 	t.Run("missing ssh dir and mkdir fails", func(t *testing.T) {
 		ops := &sshFakeOps{dirErr: status.Error(codes.NotFound, "missing"), mkdirErr: boom}
 		svc := &Service{log: slog.New(slog.DiscardHandler), files: ops}
-		if err := svc.installAuthorizedKey(t.Context(), "line", key); status.Code(err) != codes.Internal {
+		if err := svc.installAuthorizedKey(t.Context(), "line", key, false); status.Code(err) != codes.Internal {
 			t.Fatalf("installAuthorizedKey = %v, want the mkdir error", err)
 		}
 	})
@@ -633,7 +680,7 @@ func TestInstallAuthorizedKeyTotalBound(t *testing.T) {
 		}
 		ops := &sshFakeOps{readData: []byte(content), readInfo: true}
 		svc := newSSHTestService(ops, "")
-		if err := svc.installAuthorizedKey(t.Context(), line, key); err != nil {
+		if err := svc.installAuthorizedKey(t.Context(), line, key, false); err != nil {
 			t.Fatalf("installAuthorizedKey at the bound: %v", err)
 		}
 		if ops.uploadCalls != 0 {
@@ -646,7 +693,7 @@ func TestInstallAuthorizedKeyTotalBound(t *testing.T) {
 		// cross it.
 		ops := &sshFakeOps{readData: []byte(strings.Repeat("#", limit-1)), readInfo: true}
 		svc := newSSHTestService(ops, "")
-		err := svc.installAuthorizedKey(t.Context(), line, key)
+		err := svc.installAuthorizedKey(t.Context(), line, key, false)
 		if status.Code(err) != codes.OutOfRange {
 			t.Fatalf("installAuthorizedKey = %v, want OutOfRange", err)
 		}

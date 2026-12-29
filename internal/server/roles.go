@@ -267,6 +267,10 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	if err != nil {
 		return err
 	}
+	policies, err := api.NewPolicyHandlers(store, logger)
+	if err != nil {
+		return err
+	}
 	core = limits.StartLimitHeaders(core)
 	lifecycleRoutes = limits.StartLimitHeaders(lifecycleRoutes)
 	forkSandbox = limits.StartLimitHeaders(api.Handlers{ForkSandbox: forkSandbox}).ForkSandbox
@@ -288,6 +292,7 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	api.RegisterLimits(protected, limits)
 	api.RegisterOrgs(protected, orgs)
 	api.RegisterMembers(protected, members)
+	api.RegisterPolicies(protected, policies)
 	api.Register(protected, core)
 	api.Register(protected, lifecycleRoutes)
 	api.Register(protected, api.Handlers{RecoverSandbox: recoverSandbox})
@@ -353,6 +358,7 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	for _, path := range []string{
 		api.PathExtOrgs, api.PathExtOrgs + "/", api.PathExtInviteAccept,
 		api.PathAdminAccounts, api.PathAdminAccounts + "/",
+		api.PathAdminPolicies, api.PathAdminPolicies + "/", api.PathSandboxPolicies,
 	} {
 		root.Mount(path, protectedStack)
 	}

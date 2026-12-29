@@ -429,6 +429,7 @@ message ChmodFileRequest {
 
 message AddSSHKeyRequest {
   string public_key = 1;  // one authorized_keys line: type, base64, optional comment
+  bool deny_port_forwarding = 2;  // as in nodev1.AddSSHKeyRequest
 }
 
 // AddSSHKeyResponse is the guest's half of nodev1.SSHAccess: the node adds
@@ -436,6 +437,7 @@ message AddSSHKeyRequest {
 message AddSSHKeyResponse {
   string user = 1;      // "user"
   string host_key = 2;  // the guest's ed25519 host public key, OpenSSH format
+  bool port_forwarding_denied = 3;  // as in nodev1.SSHAccess
 }
 
 // --- Phase 3 messages ---------------------------------------------------------

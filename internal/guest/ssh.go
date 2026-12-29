@@ -113,7 +113,9 @@ func (g sshGate) release() { g.token <- struct{}{} }
 // Installation is idempotent. A key that is already authorized is not written
 // again, including when its line carries authorized_keys options (from=,
 // command= and friends): a restricted key never gains an unrestricted
-// duplicate that would widen the user's own restriction. The request itself
+// duplicate that would widen the user's own restriction. Only the refusal of
+// port forwarding that deny_port_forwarding asks for changes a line that is
+// there (forwardingLine). The request itself
 // must be one bare key line — no options, no line breaks, one of the public
 // key types the frozen contract's reference implementation accepts — and is
 // written in canonical form, so its bytes cannot smuggle extra directives
@@ -131,14 +133,16 @@ func (s *Service) AddSSHKey(ctx context.Context, req *guestv1.AddSSHKeyRequest) 
 		return nil, err
 	}
 	defer s.ssh.gate.release()
-	if err := s.installAuthorizedKey(ctx, line, key); err != nil {
+	if err := s.installAuthorizedKey(ctx, line, key, req.GetDenyPortForwarding()); err != nil {
 		return nil, err
 	}
 	hostKey, err := readSSHHostKey(s.ssh.hostKeyFile)
 	if err != nil {
 		return nil, err
 	}
-	return &guestv1.AddSSHKeyResponse{User: sshUser, HostKey: hostKey}, nil
+	return &guestv1.AddSSHKeyResponse{
+		User: sshUser, HostKey: hostKey, PortForwardingDenied: req.GetDenyPortForwarding(),
+	}, nil
 }
 
 // parseAuthorizedKeyLine validates exactly one bare OpenSSH public key line
@@ -195,8 +199,9 @@ func isAuthorizedKeyType(t string) bool {
 }
 
 // installAuthorizedKey ensures a private .ssh directory and one key line,
-// rewriting authorized_keys only when the key is not authorized yet.
-func (s *Service) installAuthorizedKey(ctx context.Context, line string, key ssh.PublicKey) error {
+// rewriting authorized_keys only when the key is not authorized yet or its line
+// says something else of port forwarding.
+func (s *Service) installAuthorizedKey(ctx context.Context, line string, key ssh.PublicKey, denyForwarding bool) error {
 	if err := s.ensureSSHDir(ctx); err != nil {
 		return err
 	}
@@ -214,10 +219,14 @@ func (s *Service) installAuthorizedKey(ctx context.Context, line string, key ssh
 			return err
 		}
 	}
-	if authorizedKeyPresent(data, key) {
+	next, present := setKeyForwarding(data, key, denyForwarding)
+	if !present {
+		added, _ := forwardingLine([]byte(line), key, denyForwarding)
+		next = appendAuthorizedKey(data, string(added))
+	}
+	if bytes.Equal(next, data) {
 		return nil
 	}
-	next := appendAuthorizedKey(data, line)
 	if len(next) > maxSSHAuthorizedKeysBytes {
 		// The bound applies to the rewritten file too: writing past it would
 		// succeed once and then make every later call fail to read the file.
@@ -315,19 +324,76 @@ func (s *Service) readAuthorizedKeys(ctx context.Context) ([]byte, *nodev1.FileI
 	return data, info, nil
 }
 
-// authorizedKeyPresent reports whether data already authorizes key. Lines are
-// parsed with the canonical parser, so a line that restricts the same public
-// key with options counts as present: the parsed public material is compared,
-// not the text, comment or options.
-func authorizedKeyPresent(data []byte, key ssh.PublicKey) bool {
-	want := key.Marshal()
-	for line := range strings.SplitSeq(string(data), "\n") {
-		got, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line))
-		if err == nil && got != nil && bytes.Equal(got.Marshal(), want) {
-			return true
+// noForwardingOption refuses port forwarding for a key, and forwardingDeniedMark
+// ends the comment of a line on which AddSSHKey put it. The mark tells such a line
+// from one that the user restricted, and tells the user why it is there. sshd
+// ignores comments.
+const (
+	noForwardingOption   = "no-port-forwarding"
+	forwardingDeniedMark = "[bbraft: port forwarding denied]"
+)
+
+// setKeyForwarding returns data with every line of key made to refuse port
+// forwarding (deny) or without the refusal that an earlier call put there, and
+// whether there is such a line. Lines are parsed with the canonical parser, so a
+// line that restricts the same public key with options counts: the parsed public
+// material is compared, not the text, comment or options.
+func setKeyForwarding(data []byte, key ssh.PublicKey, deny bool) (next []byte, present bool) {
+	for line := range bytes.Lines(data) {
+		text, end := bytes.CutSuffix(line, []byte("\n"))
+		changed, ours := forwardingLine(text, key, deny)
+		present = present || ours
+		next = append(next, changed...)
+		if end {
+			next = append(next, '\n')
 		}
 	}
-	return false
+	return next, present
+}
+
+// forwardingLine is setKeyForwarding of one line without its line break. A line
+// that already says the right thing keeps its bytes, as does one of another key.
+func forwardingLine(line []byte, key ssh.PublicKey, deny bool) (changed []byte, ours bool) {
+	got, comment, options, _, err := ssh.ParseAuthorizedKey(line)
+	if err != nil || got == nil || !bytes.Equal(got.Marshal(), key.Marshal()) {
+		return line, false
+	}
+	switch bare, marked := strings.CutSuffix(comment, forwardingDeniedMark); {
+	case deny && !refusesForwarding(options):
+		// Last, because the last option about forwarding is the one that counts.
+		options = append(options, noForwardingOption)
+		comment = strings.TrimSpace(strings.TrimSpace(bare) + " " + forwardingDeniedMark)
+	case !deny && marked:
+		if n := len(options); n > 0 && options[n-1] == noForwardingOption {
+			options = options[:n-1]
+		}
+		comment = strings.TrimSpace(bare)
+	default:
+		return line, true
+	}
+	out := strings.TrimSpace(string(ssh.MarshalAuthorizedKey(got)))
+	if len(options) > 0 {
+		out = strings.Join(options, ",") + " " + out
+	}
+	if comment != "" {
+		out += " " + comment
+	}
+	return []byte(out), true
+}
+
+// refusesForwarding reports whether sshd refuses port forwarding to a key with
+// these options. It reads them in order, without regard to case.
+func refusesForwarding(options []string) bool {
+	refused := false
+	for _, option := range options {
+		switch strings.ToLower(option) {
+		case noForwardingOption, "restrict":
+			refused = true
+		case "port-forwarding":
+			refused = false
+		}
+	}
+	return refused
 }
 
 // appendAuthorizedKey returns existing plus one canonical key line, preserving

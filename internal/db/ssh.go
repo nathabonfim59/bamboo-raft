@@ -44,6 +44,9 @@ type SetSSHAccessParams struct {
 	// Key is the claim of the key that the node has just added
 	// ([Store.BeginSSHKey]). Nil is a write that added none.
 	Key *SSHKeyClaim
+	// ForwardingDenied is the node's word that the key's line in the guest refuses
+	// port forwarding.
+	ForwardingDenied bool
 }
 
 // ErrSSHAccessStale and ErrInvalidSSHAccess are returned unwrapped so callers
@@ -80,15 +83,16 @@ var (
 // bumps version or lifecycle_generation and writes no event.
 //
 // With a Key, a person who lost the use of the sandbox while the key was on its
-// way answers [ErrSSHKeyRefused]: the pair is not written, and the job that
-// removes the key is queued.
+// way answers [ErrSSHKeyRefused], and one whose key allows a port forwarding that
+// they may not use [ErrSSHForwardingNotDenied]: the pair is not written, and the
+// job that removes the key is queued.
 func (s *Store) SetSandboxSSHAccess(ctx context.Context, p SetSSHAccessParams) (Sandbox, error) {
 	if err := validateSSHAccess(p); err != nil {
 		return Sandbox{}, err
 	}
 	var (
 		out     Sandbox
-		refused bool
+		refused error
 	)
 	err := s.runTx(ctx, "set sandbox ssh access", func(ctx context.Context, tx pgx.Tx) error {
 		sbx, err := sandboxRowForUpdateTx(ctx, tx, p.Owner, p.SandboxID)
@@ -96,12 +100,11 @@ func (s *Store) SetSandboxSSHAccess(ctx context.Context, p SetSSHAccessParams) (
 			return err
 		}
 		if p.Key != nil {
-			allowed, err := endSSHKeyTx(ctx, tx, sbx, *p.Key)
+			refused, err = endSSHKeyTx(ctx, tx, sbx, *p.Key, p.ForwardingDenied)
 			if err != nil {
 				return err
 			}
-			if !allowed {
-				refused = true
+			if refused != nil {
 				return nil // commits the job
 			}
 		}
@@ -138,8 +141,8 @@ func (s *Store) SetSandboxSSHAccess(ctx context.Context, p SetSSHAccessParams) (
 	if err != nil {
 		return Sandbox{}, err
 	}
-	if refused {
-		return Sandbox{}, ErrSSHKeyRefused
+	if refused != nil {
+		return Sandbox{}, refused
 	}
 	return out, nil
 }

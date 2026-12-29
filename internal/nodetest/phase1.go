@@ -596,6 +596,29 @@ func (s *suite) testSSHKey(t *testing.T, id string) {
 	if got := strings.Count(r.Stdout, strings.Fields(key)[1]); got != 1 {
 		t.Fatalf("authorized_keys holds the key %d times, want 1:\n%s", got, r.Stdout)
 	}
+	before := r.Stdout
+	for _, step := range []struct {
+		deny bool
+		want int
+	}{{true, 1}, {true, 1}, {false, 0}} { // the same key, then with the refusal, then without
+		acc, err := s.c.AddSSHKey(ctx, &nodev1.AddSSHKeyRequest{SandboxId: id, PublicKey: key, DenyPortForwarding: step.deny})
+		if err != nil {
+			t.Fatalf("AddSSHKey(deny_port_forwarding=%t): %v", step.deny, err)
+		}
+		if acc.PortForwardingDenied != step.deny {
+			t.Errorf("AddSSHKey(deny_port_forwarding=%t).port_forwarding_denied = %t", step.deny, acc.PortForwardingDenied)
+		}
+		r = s.exec(t, id, "cat .ssh/authorized_keys")
+		if got := strings.Count(r.Stdout, "no-port-forwarding "); got != step.want {
+			t.Errorf("after deny_port_forwarding=%t %d lines refuse forwarding, want %d:\n%s", step.deny, got, step.want, r.Stdout)
+		}
+		if got := strings.Count(r.Stdout, strings.Fields(key)[1]); got != 1 {
+			t.Errorf("after deny_port_forwarding=%t the key is there %d times, want 1", step.deny, got)
+		}
+	}
+	if r.Stdout != before {
+		t.Errorf("authorized_keys after the refusal was taken off:\n%s\nwant\n%s", r.Stdout, before)
+	}
 	for _, bad := range []string{
 		"", "not a key", "ssh-ed25519", "ssh-ed25519 !!!notbase64",
 		`command="rm -rf ~" ` + key,

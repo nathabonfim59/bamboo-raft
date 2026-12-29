@@ -690,9 +690,9 @@ func (s *Store) SandboxNeedsEnvironment(ctx context.Context, owner uuid.UUID, sa
 }
 
 // needsHold reports whether something of a sandbox must go while its ingress is
-// held: its creator's logins, or the SSH key of someone who may not use it. older
-// is for a start that restores a generation, whose disk can have a key that was
-// removed since.
+// held: its creator's logins, or the SSH key of someone who may not use it or may
+// not forward ports. older is for a start that restores a generation, whose disk
+// can have a key that was removed since.
 func (s *Store) needsHold(ctx context.Context, sbx Sandbox, older bool) (bool, error) {
 	if sbx.WipesLogins() {
 		return true, nil
@@ -700,7 +700,8 @@ func (s *Store) needsHold(ctx context.Context, sbx Sandbox, older bool) (bool, e
 	var due bool
 	if err := s.pool.QueryRow(ctx, `
 		SELECT `+sshKeysDueSQL()+` OR $2 AND EXISTS (
-			SELECT 1 FROM sandbox_ssh_keys k WHERE k.sandbox_id = s.id AND NOT `+sshKeyAllowedSQL("k")+`)
+			SELECT 1 FROM sandbox_ssh_keys k WHERE k.sandbox_id = s.id AND NOT (`+sshKeyAllowedSQL("k")+`
+				AND `+policyAllowedSQL(PolicySSHForwarding, "k.added_by")+`))
 		FROM sandboxes s WHERE s.id = $1`, sbx.ID, older).Scan(&due); err != nil {
 		return false, errNoRows("read what a start must remove", err)
 	}

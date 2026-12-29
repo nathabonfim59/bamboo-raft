@@ -203,10 +203,10 @@ func TestGetProcessRequestOffsetsAreOptional(t *testing.T) {
 }
 
 // TestAddSSHKeyResponseShape: the guest returns only what it knows; the node
-// adds host and port.
+// adds host and port. The bool says that the asked refusal of forwarding holds.
 func TestAddSSHKeyResponseShape(t *testing.T) {
 	m := guestv1.File_bbraft_guest_v1_guest_proto.Messages().ByName("AddSSHKeyResponse")
-	if got, want := sigs(m), []string{"user:string", "host_key:string"}; !slices.Equal(got, want) {
+	if got, want := sigs(m), []string{"user:string", "host_key:string", "port_forwarding_denied:bool"}; !slices.Equal(got, want) {
 		t.Errorf("AddSSHKeyResponse fields %v, want %v", got, want)
 	}
 }

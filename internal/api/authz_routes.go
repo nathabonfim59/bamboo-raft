@@ -65,6 +65,13 @@ func AuthzRoutes() authz.Table {
 		"POST " + PathAdminAccountSuspend:   {Action: authz.AccountAdmin, Level: authz.InstallAdmin},
 		"POST " + PathAdminAccountUnsuspend: {Action: authz.AccountAdmin, Level: authz.InstallAdmin},
 
+		// Policies: an install admin sets them, and who may use a sandbox reads
+		// what they come to for it.
+		"GET " + PathAdminPolicies:      {Action: authz.AccountAdmin, Level: authz.InstallAdmin},
+		"PUT " + PathAdminPolicy:        {Action: authz.AccountAdmin, Level: authz.InstallAdmin},
+		"PUT " + PathAdminAccountPolicy: {Action: authz.AccountAdmin, Level: authz.InstallAdmin},
+		"GET " + PathSandboxPolicies:    {Action: authz.SandboxRead, Level: authz.SandboxUse},
+
 		// API keys. Reading them is account.read; making, revoking and
 		// rotating them is account.admin.
 		"GET " + PathAPIKeys:        {Action: authz.AccountRead, Level: authz.Account},

@@ -52,7 +52,9 @@ func (m *Manager) AddSSHKey(ctx context.Context, req *nodev1.AddSSHKeyRequest) (
 	if _, ok := network.SSHEndpoint(id); !ok {
 		return nil, status.Error(codes.Unavailable, "sandbox SSH endpoint is not allocated")
 	}
-	resp, err := client.AddSSHKey(ctx, &guestv1.AddSSHKeyRequest{PublicKey: req.GetPublicKey()})
+	resp, err := client.AddSSHKey(ctx, &guestv1.AddSSHKeyRequest{
+		PublicKey: req.GetPublicKey(), DenyPortForwarding: req.GetDenyPortForwarding(),
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -78,6 +80,8 @@ func (m *Manager) AddSSHKey(ctx context.Context, req *nodev1.AddSSHKeyRequest) (
 		Host:    endpoint.Addr().String(),
 		Port:    uint32(endpoint.Port()),
 		HostKey: hostKey,
+		// False from a guest agent that predates the field.
+		PortForwardingDenied: req.GetDenyPortForwarding() && resp.GetPortForwardingDenied(),
 	}, nil
 }
 

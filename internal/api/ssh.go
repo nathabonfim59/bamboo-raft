@@ -185,7 +185,7 @@ func (h *sshKeyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	access, apiErr := h.addKey(ctx, client, sandboxID, request.Key)
+	access, apiErr := h.addKey(ctx, client, sandboxID, request.Key, claim.DenyForwarding)
 	if apiErr != nil {
 		if ctx.Err() == nil {
 			apierr.WriteError(w, r, apiErr)
@@ -341,12 +341,13 @@ func (h *sshKeyHandler) begin(ctx context.Context, owner uuid.UUID, sandboxID, k
 
 // addKey installs the public key on the node and validates the returned
 // connection metadata. The node's error text and the key never reach a log.
-func (h *sshKeyHandler) addKey(ctx context.Context, client nodev1.NodeClient, sandboxID, key string) (sshKeyAccess, *apierr.Error) {
+func (h *sshKeyHandler) addKey(ctx context.Context, client nodev1.NodeClient, sandboxID, key string, denyForwarding bool) (sshKeyAccess, *apierr.Error) {
 	callCtx, cancel := context.WithTimeout(ctx, sshKeyAddTimeout)
 	defer cancel()
 	response, err := client.AddSSHKey(callCtx, &nodev1.AddSSHKeyRequest{
-		SandboxId: sandboxID,
-		PublicKey: key,
+		SandboxId:          sandboxID,
+		PublicKey:          key,
+		DenyPortForwarding: denyForwarding,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -370,6 +371,8 @@ func (h *sshKeyHandler) persist(ctx context.Context, owner uuid.UUID, row db.San
 		Endpoint:   access.Endpoint,
 		HostKey:    access.HostKey,
 		Key:        claim,
+
+		ForwardingDenied: claim.DenyForwarding && access.ForwardingDenied,
 	})
 	if err != nil {
 		if ctx.Err() != nil {
@@ -378,6 +381,8 @@ func (h *sshKeyHandler) persist(ctx context.Context, owner uuid.UUID, row db.San
 		switch {
 		case errors.Is(err, db.ErrSSHKeyRefused):
 			return db.Sandbox{}, sshKeyRefused()
+		case errors.Is(err, db.ErrSSHForwardingNotDenied):
+			return db.Sandbox{}, sshKeyForwardingNotDenied()
 		case errors.Is(err, db.ErrNotFound):
 			return db.Sandbox{}, sshKeyNotFound()
 		case errors.Is(err, db.ErrSSHAccessStale):
@@ -480,6 +485,13 @@ func sshKeyNotFound() *apierr.Error {
 // the access step let the request in. It names nothing of the sandbox.
 func sshKeyRefused() *apierr.Error {
 	return apierr.New(http.StatusForbidden, apierr.CodeSandboxPrivate, "you may not use this sandbox any more")
+}
+
+// sshKeyForwardingNotDenied is the answer when the policy denies port forwarding
+// and the sandbox's guest did not refuse it for the key, which is taken out again.
+func sshKeyForwardingNotDenied() *apierr.Error {
+	return apierr.New(http.StatusForbidden, apierr.CodeForbidden,
+		"SSH port forwarding is denied to you and this sandbox cannot refuse it, so your key was not kept; use a sandbox made from a newer image")
 }
 
 // sshKeyMachineNotRunning is the pinned SSH state and stale-fence answer. The
