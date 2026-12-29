@@ -216,8 +216,10 @@ func TestSinkDown(t *testing.T) {
 			}
 
 			slices.Sort(durations)
-			if p99 := durations[len(durations)*99/100]; p99 > time.Millisecond {
-				t.Errorf("Push p99 = %v, want under 1ms", p99)
+			// Far above a push on a loaded CI machine (1.2 ms seen), below the 30 ms that a
+			// hung attempt takes: a Push that waits for the store still fails.
+			if p99 := durations[len(durations)*99/100]; p99 > 10*time.Millisecond {
+				t.Errorf("Push p99 = %v, want under 10ms", p99)
 			}
 			if worst := durations[len(durations)-1]; worst > 50*time.Millisecond {
 				t.Errorf("Push worst = %v", worst)
