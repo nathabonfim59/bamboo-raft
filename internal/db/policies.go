@@ -28,9 +28,13 @@ type PolicyFeature string
 // leave the guest (sshKeyDueSQL): adding it again gives it the line that refuses.
 const PolicySSHForwarding PolicyFeature = "ssh_forwarding"
 
+// PolicyQuickTunnels is giving a port a public address with a Cloudflare quick
+// tunnel (tunnels.go).
+const PolicyQuickTunnels PolicyFeature = "quick_tunnels"
+
 // PolicyFeatures returns every feature with a policy, in the order they are shown.
 func PolicyFeatures() []PolicyFeature {
-	return []PolicyFeature{PolicySSHForwarding}
+	return []PolicyFeature{PolicySSHForwarding, PolicyQuickTunnels}
 }
 
 // PolicySource is the setting that decided about a feature.
@@ -78,6 +82,8 @@ func featureDueSQL(feature PolicyFeature) string {
 	switch feature {
 	case PolicySSHForwarding:
 		return sshKeysDueSQL()
+	case PolicyQuickTunnels:
+		return tunnelsDueSQL()
 	}
 	return `false`
 }

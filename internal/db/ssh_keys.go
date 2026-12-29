@@ -329,7 +329,7 @@ func enqueueAccessJobsTx(ctx context.Context, tx pgx.Tx, condition string, accou
 }
 
 // AccessDue lists the running sandboxes of a node whose guest or publications
-// are not what they should be: a key that must go, a raw port that is published
+// are not what they should be: a key or a quick tunnel that must go, a raw port that is published
 // for a suspended account, or one that is not published for any other, and an
 // SSH ingress that is open for a suspended account or closed for any other.
 // rawPorts and sshIngress say whether the node has raw ports and SetSSHIngress
@@ -342,7 +342,7 @@ func (s *Store) AccessDue(ctx context.Context, nodeID string, rawPorts, sshIngre
 	rows, err := s.pool.Query(ctx, `
 		SELECT `+sandboxCols+` FROM sandboxes s
 		WHERE s.node_id = $1 AND s.deleted_at IS NULL AND s.state IN ('ready', 'idle', 'running') AND (
-			`+sshKeysDueSQL()+`
+			`+sshKeysDueSQL()+` OR `+tunnelsDueSQL()+`
 			OR $2 AND EXISTS (SELECT 1 FROM raw_ports r
 				WHERE r.sandbox_id = s.id AND (r.host IS NOT NULL) <> (`+walletOpenSQL+`))
 			OR $3 AND (s.id = ANY($4::text[])) = (`+walletOpenSQL+`))

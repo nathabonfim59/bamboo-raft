@@ -237,8 +237,11 @@ built from the Markdown below, read in place:
   them roles, share a sandbox after it was made and take it back; sandboxes,
   snapshots and environments of an organization use its wallet
   ([docs/orgs.md](docs/orgs.md)).
-- **Policies**: an install admin allows or denies SSH port forwarding for the
-  whole install, an organization or a person
+- **Quick tunnels**: `bbraft tunnel open` gives a sandbox's port a public address
+  with a Cloudflare quick tunnel, without an account
+  ([docs/cli.md](docs/cli.md#quick-tunnels)).
+- **Policies**: an install admin allows or denies SSH port forwarding and quick
+  tunnels for the whole install, an organization or a person
   ([docs/accounts.md](docs/accounts.md#policies)).
 - **Machine time**: the server records how long each sandbox is up, by size.
   The API reports it per sandbox, per key and per organization member, and

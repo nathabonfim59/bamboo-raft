@@ -161,6 +161,7 @@ invalid usage. Cancellation is transport-specific: a foreground `exec`
 | `webhook create\|list\|rotate\|remove` | Manage [webhooks](#webhooks). |
 | `api-key create\|list\|usage\|rotate\|revoke` | Manage scoped [API keys](#api-keys). |
 | `org list\|create\|delete\|transfer\|members\|set-member\|remove\|invite\|invites\|revoke-invite\|accept\|reassign\|snapshots\|delete-snapshot` | Manage [organizations](#organizations). |
+| `tunnel open\|list\|close ID [PORT]` | Public addresses with [Cloudflare quick tunnels](#quick-tunnels). |
 | `policy list` / `policy set FEATURE allow\|deny\|inherit [--account A]` | Allow or deny a feature for the install, an organization or a person; install admins only ([Policies](accounts.md#policies)). |
 | `env list\|show\|create\|rename\|default\|delete\|flags\|var\|secret-file\|repo\|upgrade` | Manage [environments](#environments-secrets-and-git-credentials). |
 | `secrets show\|set` | The default environment's variables and secret files, pushed to running sandboxes. |
@@ -324,6 +325,31 @@ A raw port is reachable on the address of the machine that runs the sandbox,
 with **no authentication** in front of it; use `host` for HTTP. On a sandbox
 that is not running the port is stored and published at the next start, and the
 address can change between starts. Closing is idempotent.
+
+## Quick tunnels
+
+```sh
+bbraft tunnel open bx_23456789 3000      # https://<words>.trycloudflare.com
+bbraft tunnel list bx_23456789           # PORT, ADDRESS
+bbraft tunnel close bx_23456789 3000
+```
+
+A [quick tunnel](https://try.cloudflare.com/) gives a port of the sandbox a public
+https address through Cloudflare, without an account, a domain or an edge on your
+install. The sandbox runs `cloudflared`, which it downloads from GitHub the first
+time (a pinned release, checked against its SHA-256).
+
+- **Everybody who has the address reaches the port.** There is no authentication in
+  front of it.
+- It is for tests and demos. Cloudflare gives no guarantee, answers `429` above 200
+  requests at once, does not carry server-sent events, and its terms apply.
+- The address can take some seconds to work, and is a new one for each tunnel.
+- The sandbox has to run, and its tunnels end when it stops: open them again after a
+  resume. `list` shows a dash for one that does not run.
+- A sandbox can have 8.
+
+An install admin can deny quick tunnels for the install, an organization or a person
+([policies](accounts.md#policies)).
 
 ## Port forwarding
 

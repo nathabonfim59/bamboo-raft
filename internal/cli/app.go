@@ -219,6 +219,7 @@ func NewApp(opts Options) *App {
 		newDesktopCommand(a),
 		newBrowserCommand(a),
 		newPortCommand(a),
+		newTunnelCommand(a),
 	)
 	root.AddCommand(newEventsCommand(a), newWebhookCommand(a), newLimitsCommand(a), newAPIKeyCommand(a))
 	root.AddCommand(newEnvCommand(a), newSecretsCommand(a), newGitCommand(a), newRepoCommand(a))

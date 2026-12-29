@@ -392,6 +392,13 @@ func runAPI(ctx context.Context, cfg *config.Config, logger *slog.Logger, option
 	api.RegisterRawPorts(protected, rawPorts)
 	root.Mount(api.PathSandboxPorts, protectedStack)
 	root.Mount(api.PathSandboxPort, protectedStack)
+	tunnels, err := api.NewTunnelHandlers(api.TunnelOptions{Store: store, Clients: clients, Logger: logger})
+	if err != nil {
+		return err
+	}
+	api.RegisterTunnels(protected, tunnels)
+	root.Mount(api.PathSandboxTunnels, protectedStack)
+	root.Mount(api.PathSandboxTunnel, protectedStack)
 	root.Mount("POST "+api.PathSnapshotFork, protectedStack)
 	// Memory snapshots: the suspend, and the read and erase of a sandbox's memory.
 	root.Mount(api.PathSandboxSuspend, protectedStack)

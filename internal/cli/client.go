@@ -90,6 +90,7 @@ type APIClient interface {
 
 	OrgClient
 	PolicyClient
+	TunnelClient
 
 	// API keys. The answers of CreateAPIKey and RotateAPIKey hold a secret: print
 	// it only where apikey.go says.

@@ -175,7 +175,9 @@ func (s *Store) SetSuspended(ctx context.Context, id uuid.UUID, suspended bool) 
 		}
 		return enqueueAccessJobsTx(ctx, tx, `s.owner_id = $1 OR EXISTS (
 			SELECT 1 FROM sandbox_ssh_keys mine WHERE mine.sandbox_id = s.id AND mine.added_by = $1)
-			AND `+sshKeysDueSQL(), id)
+			AND `+sshKeysDueSQL()+` OR EXISTS (
+			SELECT 1 FROM sandbox_tunnels mine WHERE mine.sandbox_id = s.id AND mine.added_by = $1)
+			AND `+tunnelsDueSQL(), id)
 	})
 	if err != nil {
 		return AccountInfo{}, err

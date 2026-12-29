@@ -1117,6 +1117,49 @@ components:
           required: [account]
           properties:
             account: { $ref: '#/components/schemas/AdminAccount' }
+    TunnelRequest:
+      type: object
+      required: [port]
+      additionalProperties: false
+      properties:
+        port: { type: integer, minimum: 1, maximum: 65535, description: The port inside the sandbox. }
+    Tunnel:
+      type: object
+      required: [port, url, running]
+      additionalProperties: false
+      properties:
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        url:
+          type: [string, 'null']
+          description: The public address; null while the tunnel does not run.
+        running: { type: boolean }
+    TunnelResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, tunnel]
+          properties:
+            type: { type: string, const: tunnel.opened }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            tunnel: { $ref: '#/components/schemas/Tunnel' }
+    TunnelListResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, tunnels]
+          properties:
+            type: { type: string, const: tunnels.list }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            tunnels: { type: array, maxItems: 8, items: { $ref: '#/components/schemas/Tunnel' } }
+    TunnelClosedResponse:
+      allOf:
+        - $ref: '#/components/schemas/SuccessBase'
+        - type: object
+          required: [sandboxId, port]
+          properties:
+            type: { type: string, const: tunnel.closed }
+            sandboxId: { type: string, pattern: '^bx_[23456789abcdefghjkmnpqrstuvwxyz]{8}$' }
+            port: { type: integer, minimum: 1, maximum: 65535 }
     PolicyRequest:
       type: object
       required: [policy]
@@ -1150,8 +1193,8 @@ components:
               policy: { type: string, enum: [allow, deny] }
     PolicyFeature:
       type: string
-      enum: [ssh_forwarding]
-      description: "`ssh_forwarding` is port forwarding over SSH."
+      enum: [ssh_forwarding, quick_tunnels]
+      description: "`ssh_forwarding` is port forwarding over SSH, `quick_tunnels` opening Cloudflare quick tunnels."
     PoliciesResponse:
       allOf:
         - $ref: '#/components/schemas/SuccessBase'
@@ -2661,6 +2704,192 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/tunnels:
+    get:
+      tags: [Extensions]
+      summary: List a sandbox's quick tunnels
+      description: |
+        The quick tunnels that were opened here, and whether each runs now. One
+        that ended with a stop of the sandbox is listed until it is closed.
+      operationId: bbraftListTunnels
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: The tunnels, by port.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TunnelListResponse' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `sandbox_private`, or the key may not do this.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            No live sandbox with this id is visible to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: >-
+            The sandbox could not do it (code `sandbox_direct_failed`); retrying is safe.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    post:
+      tags: [Extensions]
+      summary: Open a Cloudflare quick tunnel
+      description: |
+        Gives a port of the sandbox's loopback a public
+        `https://….trycloudflare.com` address, without a Cloudflare account.
+        cloudflared runs in the sandbox, which downloads it on first use.
+        Everybody who has the address reaches the port, and it can take some
+        seconds to work. Cloudflare gives no guarantee for these tunnels, and its
+        terms apply.
+
+        A tunnel that runs already answers with the address it has. The tunnel
+        ends with a stop of the sandbox, and when the caller loses the sandbox or
+        a policy denies `quick_tunnels`. A sandbox can have at most 8.
+      operationId: bbraftOpenTunnel
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TunnelRequest' }
+      responses:
+        '200':
+          description: The tunnel runs.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TunnelResponse' }
+        '400':
+          description: >-
+            `invalid_json`, `invalid_port`, or `too_many_ports` for a ninth tunnel.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `forbidden` when a policy denies `quick_tunnels`; `sandbox_private`, or the key may not do this.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            No live sandbox with this id is visible to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            The sandbox is not running (code `sandbox_not_ready`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: >-
+            The sandbox could not do it (code `sandbox_direct_failed`); retrying is safe.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  /sandboxes/{sandboxId}/tunnels/{port}:
+    delete:
+      tags: [Extensions]
+      summary: Close a quick tunnel
+      description: |
+        Ends the tunnel to a port. Closing one that is not open succeeds.
+      operationId: bbraftCloseTunnel
+      parameters:
+        - name: sandboxId
+          in: path
+          required: true
+          schema: { type: string }
+        - name: port
+          in: path
+          required: true
+          schema: { type: integer, minimum: 1, maximum: 65535 }
+      responses:
+        '200':
+          description: The port has no tunnel.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TunnelClosedResponse' }
+        '400':
+          description: >-
+            `invalid_port`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '401':
+          description: >-
+            Missing or invalid bearer token.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '403':
+          description: >-
+            `sandbox_private`, or the key may not do this.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '404':
+          description: >-
+            No live sandbox with this id is visible to the caller (code `not_found`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '409':
+          description: >-
+            The sandbox is not running (code `sandbox_not_ready`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '500':
+          description: >-
+            Internal error.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        '502':
+          description: >-
+            The sandbox could not do it (code `sandbox_direct_failed`); retrying is safe.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
   /sandboxes/{sandboxId}/policies:
     get:
       tags: [Extensions]
@@ -3741,7 +3970,8 @@ paths:
       description: |
         Install admins only. Denying `ssh_forwarding` removes the SSH keys that
         allow it from the running sandboxes; a key that is added again refuses
-        port forwarding. Sessions that are open go on.
+        port forwarding. Sessions that are open go on. Denying `quick_tunnels`
+        ends the tunnels that run.
       operationId: bbraftSetPolicy
       requestBody:
         required: true

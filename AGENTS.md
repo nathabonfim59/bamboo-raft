@@ -48,6 +48,7 @@ is nothing else to install.
 | `internal/memkey/` | memory snapshot keys sealed to a node (HPKE), shared by the server and the node's helper |
 | `internal/logsink/` | optional best-effort copy of log entries to a Loki-compatible store (parkana) |
 | `internal/outbound/` | HTTPS client and URL rules for addresses users give us (webhook and telemetry targets): no proxy, no redirect, every address checked when dialed |
+| `internal/quicktunnel/` | Cloudflare quick tunnels: the script that runs a pinned cloudflared in a sandbox |
 | `internal/ids/` | `bx_` sandbox ids |
 | `internal/machinetype/` | sandbox sizes (small/default/large/xlarge) |
 | `internal/version/` | build version |
