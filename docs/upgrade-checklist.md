@@ -1,9 +1,9 @@
-# Upgrade checklist: to 0.6.2
+# Upgrade checklist: to 0.7.0
 
 For one control host with its node, installed with the Ansible roles from 0.2.0, 0.3.0, 0.3.1,
-0.5.0 or 0.5.1. You can go straight to 0.6.2 from any of them
-(0.6.0 and 0.6.1 are tags with the same programs, but nothing to download). The steps are written for 0.3.1;
-[What this version adds](#what-this-version-adds) says what is different when you come from 0.5.0 or 0.5.1.
+0.5.0, 0.5.1 or 0.6.2. You can go straight to 0.7.0 from any of them
+(0.6.0 and 0.6.1 are tags with the programs of 0.6.2, but nothing to download). The steps are written for 0.3.1;
+[What this version adds](#what-this-version-adds) says what is different when you come from 0.5.0, 0.5.1 or 0.6.2.
 [The deploy guide](deploy.md#upgrading-from-the-previous-release) explains the steps; this page is the list to
 work through. Steps 2 to 10 say what you must see to go on (**GO**). If you see anything else, stop,
 and do what the step says after **STOP**.
@@ -16,9 +16,10 @@ and do what the step says after **STOP**.
 | 0.2.0, 0.3.0, 0.3.1 | 13 |
 | 0.5.0, 0.5.1 | 70 (the files from 54 to 69 do not exist, on purpose) |
 | 0.6.0, 0.6.1, 0.6.2 | 78 |
+| 0.7.0 | 80 |
 
-An install at 13 takes `--from 13 --to 78`, whichever of the three releases it runs, and one at 70
-`--from 70 --to 78`: where a step below says 0.3.1 and 13, read yours. An install from 0.1.0 follows the same steps with `--from 6`; read
+An install at 13 takes `--from 13 --to 80`, whichever of the three releases it runs, and one at 70
+`--from 70 --to 80`, one at 78 `--from 78 --to 80`: where a step below says 0.3.1 and 13, read yours. An install from 0.1.0 follows the same steps with `--from 6`; read
 [Upgrading from the first release](deploy.md#upgrading-from-the-first-release) for what 0.1.0 lacks.
 
 **What is new for an install that comes from 0.3.1 or older**, before you start:
@@ -30,7 +31,7 @@ An install at 13 takes `--from 13 --to 78`, whichever of the three releases it r
   enables and **fails the play before it installs anything** when PostgreSQL allows fewer. Step 6
   does it. The check reads `max_connections` with `psql` on the control host, so `psql` must be
   installed there ([connections](deploy.md#connections-to-postgresql)).
-- **A new guest image**, `ubuntu-24.04-v7`: build it, add it to `bbraft_node_images` next to the old
+- **A new guest image**, `ubuntu-24.04-v8`: build it, add it to `bbraft_node_images` next to the old
   one and name the default in `bbraft_node_default_image` ([the deploy guide](deploy.md#upgrading-from-the-previous-release)).
 - **Every other new variable has a default and needs no change**, and the new parts (TLS on the node
   link, the edge, raw ports, the credentials proxy, memory snapshots, the warm pool, the log sink)
@@ -71,10 +72,10 @@ which can stay in use.
    ```
 
 2. **Rehearse.** `--from` is the number the live database is at (`13` on 0.3.1), `--to` the highest
-   number in `internal/db/migrations/` of the version you go to (`78`):
+   number in `internal/db/migrations/` of the version you go to (`80`):
 
    ```sh
-   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 78
+   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 80
    ```
 
    **GO** when the last line starts with `PASS`. Note how many seconds it took in all: step 8 does the
@@ -145,7 +146,7 @@ which can stay in use.
    took:
 
    ```sh
-   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 78 \
+   /root/rehearse-upgrade.sh --server-binary /root/bbraft-server.new --from 13 --to 80 \
      --dump /root/bbraft-before-upgrade.dump --time-limit 600
    ```
 
@@ -159,7 +160,7 @@ which can stay in use.
    sudo -u postgres psql -At -d bbraft -c "SELECT max(version_id) FROM goose_db_version WHERE is_applied"
    ```
 
-   **GO** when they answer `active` and `78`. **STOP** otherwise: take the [way back](#the-way-back).
+   **GO** when they answer `active` and `80`. **STOP** otherwise: take the [way back](#the-way-back).
 
 **This is the last point to go back.** The next step changes the node.
 
@@ -243,14 +244,28 @@ node takes over virtual machines of a 0.3.1 node, is not rehearsed.
 
 ## What this version adds
 
-An install at 0.5.0 or 0.5.1 takes the same steps, read with its number where they say 0.3.1, and `--from 70`.
-The rest of this list holds for every install:
+An install at 0.5.0, 0.5.1 or 0.6.2 takes the same steps, read with its number where they say 0.3.1, and
+`--from 70` or `--from 78`.
+
+**New in 0.7.0**, for every install:
+
+- **Policies** ([accounts](accounts.md#policies)): an install admin allows or denies SSH port forwarding and
+  quick tunnels for the install, an organization or a person. Without a setting both are allowed, so
+  **everybody who may use a sandbox can open a public address to it** with `bbraft tunnel open`. If you don't
+  want that, run `bbraft policy set quick_tunnels deny` right after the upgrade.
+- **A new guest image**, `ubuntu-24.04-v8`: build it and name it as in step 1. Sandboxes from an older image go
+  on, but cannot refuse port forwarding for one key: a person who is denied it has no SSH to them.
+- **The node** must be 0.7.0 too before a denied person has SSH without forwarding.
+- **Migration 79 cannot be taken back while a denial is stored.** The way back of this list is the dump, so
+  it is not affected.
+
+**New in 0.6.2**, for an install that comes from an older one:
 
 - **Machine time** is measured from migration 77 on, for the sandboxes that are up when it runs; time before
   it is not counted.
 - **The rehearsal of 0.5.0 and 0.5.1 was wrong about itself:** their `rehearse-upgrade.sh` ended every run
   with "not every migration is recorded exactly once" and "do not upgrade", because it did not know that the
-  numbers 54 to 69 are not used. Nothing was wrong with the data. Use the script of 0.6.2.
+  numbers 54 to 69 are not used. Nothing was wrong with the data. Use the script of 0.7.0.
 - **Desktop and browser-view links stop working** once migration 76 has run: a ticket now names the
   person it was issued to, and an older one names nobody. An open view is closed at its next check.
   Request a new link (`bbraft desktop ID`, `bbraft browser ID`). Hosted-port URLs keep working.
@@ -261,9 +276,9 @@ The rest of this list holds for every install:
   ([Getting the programs](deploy.md#getting-the-programs)).
 - **Check mode names the node binary**: step 3 prints `would be replaced` with both sha256 sums.
 - **The desktop without a domain:** `bbraft desktop ID --forward` opens it through SSH
-  ([Without an edge domain](edge.md#without-an-edge-domain)). It needs a server and a CLI of 0.6.2.
-- **A new guest image**, `ubuntu-24.04-v7`: build it and name it as in step 1. Only an image from
-  v7 on can be used to inspect snapshots (`bbraft_node_inspectors_max`, 4 by default).
+  ([Without an edge domain](edge.md#without-an-edge-domain)). It needs a server and a CLI of 0.6.2 or later.
+- **Inspecting snapshots** needs an image from `ubuntu-24.04-v7` on (`bbraft_node_inspectors_max`, 4 by
+  default).
 - **New node variables with defaults:** `bbraft_node_console_log_max` (2 MiB) and
   `bbraft_node_inspectors_max` (4). They need no change.
 - **A new server variable with a default:** `bbraft_server_logs_usage_retention_days` (365, at least

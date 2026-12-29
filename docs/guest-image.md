@@ -85,7 +85,9 @@ and is the only part that touches `/dev/kvm` and `/dev/vhost-vsock`.
 `images/pins.sh` is the place tool and input pins live; `build.sh` asserts
 that the duplicate `Snapshot=` in `images/mkosi.conf` matches it.
 `images/version` names the output directory and the manifest id; bump it when
-content changes (current content: `ubuntu-24.04-v7`, Phase 7: the fifth
+content changes (current content: `ubuntu-24.04-v8`: an agent that
+can add an SSH key without port forwarding, for the `ssh_forwarding`
+[policy](accounts.md#policies); `ubuntu-24.04-v7`, Phase 7: the fifth
 artifact `inspector.cpio.zst`, whose agent lists and reads a snapshot's files, see
 [Inspector initramfs](#inspector-initramfs), an agent that answers
 `RemoveSSHKeys` and wipes a creator's logins (see
@@ -299,7 +301,7 @@ paths:
 ```json
 {
   "schemaVersion": 1,
-  "id": "ubuntu-24.04-v7",
+  "id": "ubuntu-24.04-v8",
   "features": ["desktop"],
   "createdAt": "2026-11-08T00:00:00Z",
   "sourceDateEpoch": 1735689600,
@@ -1111,7 +1113,7 @@ built again, so a release can carry the one that was tested. `images/pack.sh` pa
 a built directory, in parts that a GitHub release accepts, and uploads nothing:
 
 ```sh
-images/pack.sh images/out/ubuntu-24.04-v7 /srv/release
+images/pack.sh images/out/ubuntu-24.04-v8 /srv/release
 images/chromium_fetch.sh mirror /srv/release     # the pinned Chromium, for those who build
 ```
 
@@ -1122,9 +1124,9 @@ package with its version.
 To use a packed image, download its files into an empty directory and:
 
 ```sh
-sha256sum -c bbraft-image_ubuntu-24.04-v7.sha256
-cat bbraft-image_ubuntu-24.04-v7.tar.zst* | tar --zstd -xf -
-images/verify.sh --no-qemu-img ubuntu-24.04-v7    # from a checkout
+sha256sum -c bbraft-image_ubuntu-24.04-v8.sha256
+cat bbraft-image_ubuntu-24.04-v8.tar.zst* | tar --zstd -xf -
+images/verify.sh --no-qemu-img ubuntu-24.04-v8    # from a checkout
 ```
 
 Then name the directory in `bbraft_node_images`.
