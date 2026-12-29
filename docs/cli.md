@@ -347,6 +347,9 @@ time (a pinned release, checked against its SHA-256).
 - The sandbox has to run, and its tunnels end when it stops: open them again after a
   resume. `list` shows a dash for one that does not run.
 - A sandbox can have 8.
+- `cloudflared` logs to `~/.cache/bbraft/tunnels/PORT/cloudflared.log` in the sandbox
+  and rotates it at 1 MB, with five old files, so about 6 MB for each tunnel at most.
+  Closing the tunnel deletes its log.
 
 An install admin can deny quick tunnels for the install, an organization or a person
 ([policies](accounts.md#policies)).

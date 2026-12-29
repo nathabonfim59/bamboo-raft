@@ -23,15 +23,16 @@ stop() {
 		done
 	done
 	! pids "$1" >/dev/null || return 1
-	rm -f -- "$dir/$1.log"
+	rm -rf -- "${dir:?}/${1:?}"
 }
 
-address() {
-	grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" 2>/dev/null | grep -v '//api\.' | head -n 1
-}
-
+# The address is kept beside the log, which loses it when it is rotated.
 ready() {
-	grep -q 'Registered tunnel connection' "$log" 2>/dev/null && [ -n "$(address)" ]
+	[ -s "$own/address" ] && return
+	grep -q 'Registered tunnel connection' "$own/cloudflared.log" 2>/dev/null || return
+	grep -oE 'https://[a-z0-9-]+\.trycloudflare\.com' "$own/cloudflared.log" |
+		grep -v '//api\.' | head -n 1 >"$own/address"
+	[ -s "$own/address" ]
 }
 
 pinned() {
@@ -40,9 +41,9 @@ pinned() {
 
 start() {
 	local port=$1 bin=$dir/cloudflared-$BBRAFT_TUNNEL_VERSION tmp
-	log=$dir/$port.log
+	own=$dir/$port
 	if pids "$port" >/dev/null && ready; then
-		address
+		cat -- "$own/address"
 		return 0
 	fi
 	stop "$port" || return 92
@@ -54,14 +55,18 @@ start() {
 		fi
 		chmod 700 "$tmp" && mv -f -- "$tmp" "$bin" || return 90
 	fi
+	mkdir -p -- "$own" || return 90
+	# Visitors can make cloudflared log without end. In a --log-directory it rotates
+	# its log: 1 MB, and five old ones. Its stderr says the same and is dropped.
+	#
 	# An empty config: with one of the user's own, cloudflared would not do what
 	# --url says. A clean environment, because it reads TUNNEL_* from it.
 	env -i HOME="$HOME" PATH="$PATH" setsid "$bin" --config /dev/null tunnel --no-autoupdate \
-		--url "http://localhost:$port" </dev/null >"$log" 2>&1 9>&- &
+		--log-directory "$own" --url "http://localhost:$port" </dev/null >/dev/null 2>&1 9>&- &
 	for try in {1..150}; do
 		sleep 0.2
 		if ready; then
-			address
+			cat -- "$own/address"
 			return 0
 		fi
 		kill -0 $! 2>/dev/null || break

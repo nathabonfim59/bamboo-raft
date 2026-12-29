@@ -18,13 +18,22 @@ import (
 	"github.com/nathabonfim59/bamboo-raft/internal/quicktunnel"
 )
 
-// What the stand-in does. It prints what cloudflared prints, the address of the
-// service it asks among it.
+// What the stand-in does. It logs what cloudflared logs, the address of the
+// service it asks among it, to its --log-directory and to stderr.
 const (
 	Works = `#!/bin/bash
-echo "INF Requesting https://api.trycloudflare.com/tunnel" >&2
-echo "INF |  https://port-${*: -1:1}-test.trycloudflare.com  |" | sed 's|http://localhost:||' >&2
-echo "INF Registered tunnel connection connIndex=0" >&2
+while [ $# -gt 1 ]; do
+	case $1 in
+	--log-directory) log=$2/cloudflared.log ;;
+	--url) port=${2##*:} ;;
+	esac
+	shift
+done
+{
+	echo "INF Requesting https://api.trycloudflare.com/tunnel"
+	echo "INF |  https://port-$port-test.trycloudflare.com  |"
+	echo "INF Registered tunnel connection connIndex=0"
+} | tee -a "$log" >&2
 while :; do sleep 0.2; done
 `
 	Fails = `#!/bin/bash
