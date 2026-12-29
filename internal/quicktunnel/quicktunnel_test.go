@@ -63,6 +63,62 @@ func TestTunnel(t *testing.T) {
 	}
 }
 
+// TestLogRotates: cloudflared writes only to the log that it rotates itself, and a
+// tunnel keeps its address and its process when the log no longer has the address.
+func TestLogRotates(t *testing.T) {
+	client := node(t)
+	release := quicktunneltest.Release(t, quicktunneltest.Works)
+	quicktunneltest.StopAtEnd(t, client, sandbox, 3000)
+	first, err := release.Start(t.Context(), client, sandbox, 3000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pid = `pgrep -f -- "$HOME/.cache/bbraft/tunnels/cloudflared-test .*:3000$"`
+	before := guest(t, client, pid)
+	if before == "" {
+		t.Fatal("no process")
+	}
+	files := guest(t, client, `cd ~/.cache/bbraft/tunnels && ls 3000 && grep -rl --exclude='cloudflared-*' Registered . && : >3000/cloudflared.log`)
+	if want := "address\ncloudflared.log\n./3000/cloudflared.log\n"; files != want {
+		t.Errorf("files = %q, want %q", files, want)
+	}
+	if again, err := release.Start(t.Context(), client, sandbox, 3000); err != nil || again != first {
+		t.Errorf("a start after the rotation = %q, %v; want %q", again, err, first)
+	}
+	if after := guest(t, client, pid); after != before {
+		t.Errorf("process = %q, want %q still", after, before)
+	}
+	if err := quicktunnel.Stop(t.Context(), client, sandbox, 3000); err != nil {
+		t.Fatal(err)
+	}
+	if left := guest(t, client, `ls -d ~/.cache/bbraft/tunnels/3000 2>/dev/null || :`); left != "" {
+		t.Errorf("left after the stop: %q", left)
+	}
+}
+
+// guest returns what a command in the sandbox prints.
+func guest(t *testing.T, client nodev1.NodeClient, command string) string {
+	t.Helper()
+	stream, err := client.Exec(t.Context(), &nodev1.ExecRequest{SandboxId: sandbox, Command: command, TimeoutSeconds: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	for {
+		event, err := stream.Recv()
+		if err != nil {
+			t.Fatalf("%s: %v", command, err)
+		}
+		out.Write(event.GetStdout())
+		if exit := event.GetExit(); exit != nil {
+			if exit.ExitCode == nil || exit.GetExitCode() != 0 {
+				t.Fatalf("%s: %v", command, exit)
+			}
+			return out.String()
+		}
+	}
+}
+
 // TestStartFails: no tunnel is left behind, and the error says whose fault it is.
 func TestStartFails(t *testing.T) {
 	wrong := quicktunneltest.Release(t, quicktunneltest.Works)
